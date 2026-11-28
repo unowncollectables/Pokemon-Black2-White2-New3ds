@@ -103,6 +103,154 @@
 #define SEQ_LOOP_DEPTH 4
 #define SEQ_TICKS_PER_QUARTER 48
 
+/* ---- The Nitro sound driver's voice envelope ----
+ * The previous model (piecewise-linear segments in linear gain:
+ * attack a/127*0.02 s, decay/release d/127*0.30 s, sustain s/127)
+ * was a placeholder shape invented when sampled-note ADSR landed;
+ * it matches the real driver at no point except the sustain level.
+ * The documented driver (kiwi.ds's Nitro Composer SDAT
+ * specification, section 4.2, from the reverse-engineered SEQ
+ * player; the same text is mirrored by OpenKh's SBNK doc) works
+ * in a decibel domain: the level runs from -92544 (= -723*128,
+ * silence) to 0 (full), in units of 1/1280 dB. Per driver cycle:
+ *   attack:  level *= attackMultiplier/255 (geometric approach)
+ *   decay:   level -= decayRate, stopping at the sustain level
+ *   release: level -= releaseRate (same table as decay), from
+ *            wherever the level is when the gate ends
+ * The driver cycle is the ARM7 sound timer tick, 2728*64 /
+ * 33513982 s = ~5.21 ms (the constant VGMTrans's hardware
+ * conversion uses as INTR_FREQUENCY). The two tables below are
+ * the cycle counts implied by the published articulation times
+ * (kiwi's tables, as charted in milliseconds by NitroStudio2):
+ * attack byte -> cycles to full level (byte 127 is instant);
+ * decay/release byte -> cycles for a full-range fall (byte 0
+ * falls exactly 92544 cycles at 1 unit per tick, byte 127 falls
+ * in one tick). The attack multiplier for a byte is recovered
+ * from its cycle count so the geometric approach completes
+ * within 0.05 dB of full at the charted tick.
+ * The sustain byte converts through the SDK's own volume table
+ * (SNDi_DecibelTable, tenths of a dB, x128 into driver units) —
+ * the same conversion every other gain stage in
+ * seq_final_volume uses; byte 0 is the table's silence sentinel
+ * and maps to the floor. This makes sustain gains land within
+ * ~0.3 dB of the old s/127 model, so the swap changes envelope
+ * SHAPES and TIMES, not the mix's sustain balance. */
+#define SEQ_ENV_TICK_SECONDS (174592.0f / 33513982.0f)
+#define SEQ_ENV_AMP_RANGE 92544.0f /* 723 * 128 */
+#define SEQ_ENV_ATTACK_DONE (-64.0f) /* 0.05 dB below full */
+
+static const u16 s_envAttackCycles[128] = {
+    1652, 913, 641, 498, 409, 347, 302, 269,
+    241, 219, 201, 185, 172, 161, 151, 143,
+    135, 128, 121, 115, 111, 105, 101, 97,
+    93, 90, 86, 84, 80, 78, 76, 74,
+    71, 69, 67, 65, 63, 62, 60, 59,
+    57, 56, 55, 53, 52, 51, 50, 49,
+    48, 47, 46, 45, 44, 43, 42, 41,
+    41, 40, 39, 39, 38, 38, 37, 37,
+    35, 35, 34, 34, 33, 33, 33, 32,
+    31, 31, 30, 30, 29, 29, 28, 28,
+    28, 28, 27, 27, 27, 25, 25, 25,
+    24, 24, 24, 24, 23, 23, 23, 22,
+    22, 22, 22, 21, 21, 21, 21, 21,
+    20, 20, 20, 20, 19, 18, 17, 16,
+    15, 14, 13, 12, 11, 10, 9, 8,
+    7, 6, 5, 4, 3, 2, 2, 0,
+};
+
+static const u32 s_envFallCycles[128] = {
+    92544, 30848, 18508, 13220, 10282, 8413, 7118, 6169,
+    5443, 4870, 4406, 4023, 3701, 3427, 3191, 2985,
+    2804, 2644, 2501, 2372, 2257, 2152, 2056, 1969,
+    1888, 1814, 1746, 1682, 1623, 1568, 1517, 1468,
+    1423, 1381, 1341, 1303, 1267, 1233, 1201, 1171,
+    1142, 1114, 1088, 1063, 1039, 1016, 995, 974,
+    954, 934, 915, 903, 891, 879, 867, 855,
+    843, 831, 819, 807, 795, 783, 771, 759,
+    747, 735, 723, 710, 698, 686, 674, 662,
+    650, 638, 626, 614, 602, 590, 578, 566,
+    554, 542, 530, 518, 506, 494, 482, 469,
+    457, 445, 433, 421, 409, 397, 385, 373,
+    361, 349, 337, 325, 313, 301, 289, 277,
+    265, 253, 241, 228, 216, 204, 192, 180,
+    168, 156, 144, 132, 120, 108, 96, 84,
+    72, 60, 48, 36, 24, 12, 6, 1,
+};
+
+enum {
+    SEQ_ENV_ATTACK = 0,
+    SEQ_ENV_DECAY,
+    SEQ_ENV_SUSTAIN,
+    SEQ_ENV_RELEASE,
+};
+
+typedef struct {
+    float amp;     /* level in driver units: -92544 .. 0 */
+    float atkMul;  /* attack: per-tick multiplier toward 0 */
+    float decRate; /* decay: per-tick subtract, driver units */
+    float relRate; /* release: per-tick subtract */
+    float susAmp;  /* sustain level in driver units */
+    u16 atkLeft;   /* attack ticks remaining (charted count) */
+    u8 phase;      /* SEQ_ENV_* */
+} SeqEnv;
+
+static void seq_env_init(SeqEnv *env, int attack, int decay, int sustain, int release) {
+    u32 atkCycles = s_envAttackCycles[attack & 127];
+    env->decRate = SEQ_ENV_AMP_RANGE / (float)s_envFallCycles[decay & 127];
+    env->relRate = SEQ_ENV_AMP_RANGE / (float)s_envFallCycles[release & 127];
+    env->susAmp = sustain == 0 ? -SEQ_ENV_AMP_RANGE
+                               : (float)SNDi_DecibelTable[sustain & 127] * 128.0f;
+    if (atkCycles == 0) {
+        /* Attack byte 127: the charted time is 0 — full level at
+         * note-on, straight into the decay phase. */
+        env->amp = 0.0f;
+        env->atkMul = 0.0f;
+        env->atkLeft = 0;
+        env->phase = SEQ_ENV_DECAY;
+    } else {
+        env->amp = -SEQ_ENV_AMP_RANGE;
+        env->atkMul = powf(64.0f / SEQ_ENV_AMP_RANGE, 1.0f / (float)atkCycles);
+        env->atkLeft = (u16)atkCycles;
+        env->phase = SEQ_ENV_ATTACK;
+    }
+}
+
+/* One driver tick (~5.21 ms) of the envelope state machine. */
+static void seq_env_step(SeqEnv *env) {
+    switch (env->phase) {
+    case SEQ_ENV_ATTACK:
+        env->amp *= env->atkMul;
+        /* The charted tick count is the authority: float rounding
+         * in the multiplier must not stretch the attack a tick
+         * past it, and an early crossing ends it early. */
+        if (env->amp >= SEQ_ENV_ATTACK_DONE || (env->atkLeft > 0 && --env->atkLeft == 0)) {
+            env->amp = 0.0f;
+            env->phase = SEQ_ENV_DECAY;
+        }
+        break;
+    case SEQ_ENV_DECAY:
+        env->amp -= env->decRate;
+        if (env->amp <= env->susAmp) {
+            env->amp = env->susAmp;
+            env->phase = SEQ_ENV_SUSTAIN;
+        }
+        break;
+    case SEQ_ENV_RELEASE:
+        env->amp -= env->relRate;
+        if (env->amp < -SEQ_ENV_AMP_RANGE) env->amp = -SEQ_ENV_AMP_RANGE;
+        break;
+    default: /* SEQ_ENV_SUSTAIN: hold */
+        break;
+    }
+}
+
+/* Linear gain for a driver-domain level. */
+static float seq_env_gain(float amp) {
+    if (amp <= -SEQ_ENV_AMP_RANGE) return 0.0f;
+    if (amp >= 0.0f) return 1.0f;
+    return powf(10.0f, amp / 25600.0f); /* amp/1280 = dB, /20 for gain */
+}
+
 typedef struct {
     NNSSndWaveOutHandle wave;
     int dsCh; /* host voice slot (see SEQ_VOICE_SLOTS); -1 when the
@@ -117,15 +265,17 @@ typedef struct {
     /* ADSR envelope (sampled notes; the synth bakes its own into the
      * generated buffer). attack/decay/sustain/release are the
      * instrument's SNDInstParam bytes after track overrides. The
-     * curve is the synth's model (seq_synth_envelope): attack
-     * a/127*0.02 s, decay d/127*0.30 s, release r/127*0.30 s,
-     * sustain s/127 as a gain. envTime and gateSeconds are
-     * wall-clock seconds (gate records the age at note-off). At the
+     * curve is the Nitro sound driver's own envelope (SeqEnv
+     * below): a level in the driver's decibel domain, stepped on
+     * the driver's ~5.21 ms tick on the audio thread's wall clock.
+     * envTickAcc carries sub-tick remainders between steps. At the
      * gate end the voice enters the release phase instead of
      * cutting off, keeps its channel through the tail like the
-     * real player, and is freed at releaseEndTick. */
+     * real player, and is freed when the envelope reaches silence
+     * (releaseEndTick is the sequence-tick backstop for that). */
     u8 attack, decay, sustain, release;
-    float envTime, gateSeconds, releaseSeconds, envLevel;
+    SeqEnv env;
+    float envTickAcc, releaseSeconds, envLevel;
     u32 releaseEndTick;
     bool enveloped, releasing;
     BOOL active;
@@ -659,30 +809,6 @@ static void seq_update_track_pitch(SeqTrack *track) {
     }
 }
 
-static float seq_synth_envelope(float time, float noteSeconds, float attack, float decay, float release,
-                                float sustain) {
-    float heldTime = noteSeconds < 0 || time < noteSeconds ? time : noteSeconds;
-    float gain = sustain;
-    if (heldTime < attack) gain = heldTime / attack;
-    else if (heldTime < attack + decay) gain = 1.0f - (1.0f - sustain) * (heldTime - attack) / decay;
-    if (noteSeconds < 0 || time < noteSeconds) return gain;
-    float elapsed = time - noteSeconds;
-    if (elapsed >= release) return 0.0f;
-    return gain * (1.0f - elapsed / release);
-}
-
-/* Live envelope gain for a sampled note at `time` seconds after
- * note-on, using the same curve and time constants as the synth's
- * baked envelope (seq_synth_envelope). Follow the sequencer's actual
- * note-off so ties and tempo changes preserve the sustain phase. */
-static float seq_note_envelope(const SeqNote *note, float time) {
-    float gate = note->releasing ? note->gateSeconds : -1.0f;
-    return seq_synth_envelope(time, gate, (float)note->attack / 127.0f * 0.02f,
-                              (float)note->decay / 127.0f * 0.30f,
-                              (float)note->release / 127.0f * 0.30f,
-                              (float)note->sustain / 127.0f);
-}
-
 static void seq_synth_apply_overrides(SeqWave *wave, const SeqTrack *track) {
     if (track->attack != 0xff) wave->attack = track->attack;
     if (track->decay != 0xff) wave->decay = track->decay;
@@ -693,23 +819,44 @@ static void seq_synth_apply_overrides(SeqWave *wave, const SeqTrack *track) {
 static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSeconds,
                           float *releaseSeconds) {
     float freq = 440.0f * powf(2.0f, (float)((note - 69) * 64 + pitch) / (12 * 64));
-    float atkTime = (float)wave->attack / 127.0f * 0.02f;
-    float decTime = (float)wave->decay / 127.0f * 0.30f;
-    float relTime = (float)wave->release / 127.0f * 0.30f;
-    float sustain = (float)wave->sustain / 127.0f;
     float duty = (float)((wave->duty < 0 ? 0 : wave->duty > 7 ? 7 : wave->duty) + 1) / 8.0f;
-    float total = noteSeconds + relTime;
-    u32 samples = (u32)(total * (float)SEQ_SYNTH_RATE);
+    /* The baked envelope is the driver envelope (SeqEnv), stepped
+     * at the driver's tick: the gate spans a whole number of
+     * ticks, then the release falls from the level the gate
+     * reached. The release length is simulated, not tabled,
+     * because it starts from that level, not from full. */
+    SeqEnv env;
+    u32 gateTicks = (u32)(noteSeconds / SEQ_ENV_TICK_SECONDS + 0.5f);
+    u32 relTicks = 0;
+    u32 samples;
     u32 i;
     float phase = 0.0f;
     u32 lfsr = 0xACE1u | ((u32)(note + 1) << 16);
+    int curTick = 0;
+    seq_env_init(&env, wave->attack, wave->decay, wave->sustain, wave->release);
+    {
+        SeqEnv probe = env;
+        u32 k;
+        for (k = 0; k < gateTicks; ++k) seq_env_step(&probe);
+        if (probe.amp > -SEQ_ENV_AMP_RANGE && probe.relRate > 0.0f) {
+            relTicks = (u32)((probe.amp + SEQ_ENV_AMP_RANGE) / probe.relRate) + 1;
+        }
+    }
+    *releaseSeconds = (float)relTicks * SEQ_ENV_TICK_SECONDS;
+    samples = (u32)((noteSeconds + *releaseSeconds) * (float)SEQ_SYNTH_RATE);
     if (samples > SEQ_SYNTH_MAX_SAMPLES) samples = SEQ_SYNTH_MAX_SAMPLES;
     if (samples == 0) return 0;
-    *releaseSeconds = relTime;
     for (i = 0; i < samples; ++i) {
         float t = (float)i / (float)SEQ_SYNTH_RATE;
-        float env = seq_synth_envelope(t, noteSeconds, atkTime, decTime, relTime, sustain);
+        int tickIdx = (int)(t / SEQ_ENV_TICK_SECONDS);
+        float envGain;
         float v;
+        while (curTick < tickIdx) {
+            ++curTick;
+            if (curTick >= (int)gateTicks) env.phase = SEQ_ENV_RELEASE;
+            seq_env_step(&env);
+        }
+        envGain = seq_env_gain(env.amp);
         if (wave->kind == 1) {
             phase += freq / (float)SEQ_SYNTH_RATE;
             if (phase >= 1.0f) phase -= 1.0f;
@@ -719,7 +866,7 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
             lfsr = (lfsr >> 1) ^ (-(s32)(lfsr & 1u) & 0x6000u);
             v = (lfsr & 1u) ? 1.0f : -1.0f;
         }
-        s_synthBuf[i] = (s16)(v * env * 32767.0f);
+        s_synthBuf[i] = (s16)(v * envGain * 32767.0f);
     }
     return samples;
 }
@@ -826,7 +973,12 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         loopStart = (int)wave.loopStart;
         samples = (int)wave.samples;
         rate = wave.rate;
-        releaseSeconds = (float)wave.release / 127.0f * 0.30f;
+        /* The release tail's sequence-tick backstop: a full-range
+         * fall at this byte's rate is the longest the driver's
+         * release can run from any level; the envelope step frees
+         * the voice at the true silence point, which is earlier
+         * whenever the gate ended below full level. */
+        releaseSeconds = SEQ_ENV_TICK_SECONDS * (float)s_envFallCycles[wave.release & 127];
     } else {
         /* PSG and noise bake the envelope into the generated buffer. */
         int pitch = track->transpose * 64 + seq_track_pitch(track);
@@ -860,7 +1012,10 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         .releaseEndTick = endTick + (u32)(releaseSeconds * (float)slot->tempo * 0.8f),
         .enveloped = wave.kind == 0,
     };
-    if (voice->enveloped) voice->envLevel = seq_note_envelope(voice, 0.0f);
+    if (voice->enveloped) {
+        seq_env_init(&voice->env, wave.attack, wave.decay, wave.sustain, wave.release);
+        voice->envLevel = seq_env_gain(voice->env.amp);
+    }
     if (!Audio_IsNdspReady()) {
         /* Track timing still advances in the absence of a DSP. */
         if (!s_ndspDownLogged) {
@@ -1131,8 +1286,10 @@ static void seq_advance(SeqSlot *slot, float ticks) {
                 if (note->enveloped && !note->releasing && note->releaseSeconds > 0.0f) {
                     /* Gate end: enter the release phase. The voice
                      * keeps sounding (and keeps its channel, like
-                     * the real player) until the tail ends. */
-                    note->gateSeconds = note->envTime;
+                     * the real player) until the tail ends. The
+                     * envelope step picks the phase up from the
+                     * releasing flag and falls from the current
+                     * level, as the driver does. */
                     note->releasing = TRUE;
                     note->endTick = note->releaseEndTick;
                 } else {
@@ -1189,11 +1346,15 @@ static void seq_start_fade(SeqSlot *slot, int target, int frames, BOOL stopAtEnd
     slot->stopAtFadeEnd = stopAtEnd;
 }
 
-/* Advance every sampled note's ADSR envelope by dt wall-clock
- * seconds and re-apply its channel volume when the gain moved.
- * Runs on the audio thread's tick cadence (the ~5 ms polls), the
- * same cadence the sequence fades use. Synth notes are skipped:
- * their envelope is baked into the generated buffer. */
+/* Advance every sampled note's driver envelope by dt wall-clock
+ * seconds, in whole driver ticks (~5.21 ms), and re-apply its
+ * channel volume when the gain moved. Runs on the audio thread
+ * (the ~5 ms polls), so the envelope is paced by the audio clock
+ * alone, never by rendered frames. A note whose release reaches
+ * the driver's silence floor is freed here, at the exact tick —
+ * releaseEndTick in seq_advance is only the backstop. Synth
+ * notes are skipped: their envelope is baked into the generated
+ * buffer. */
 static void seq_envelope_step(SeqSlot *slot, float dt) {
     int t, n;
     if (dt <= 0.0f) return;
@@ -1203,8 +1364,20 @@ static void seq_envelope_step(SeqSlot *slot, float dt) {
             SeqNote *note = &track->notes[n];
             float gain;
             if (!note->active || !note->enveloped || !note->wave) continue;
-            note->envTime += dt;
-            gain = seq_note_envelope(note, note->envTime);
+            if (note->releasing && note->env.phase != SEQ_ENV_RELEASE)
+                note->env.phase = SEQ_ENV_RELEASE;
+            note->envTickAcc += dt;
+            while (note->envTickAcc >= SEQ_ENV_TICK_SECONDS) {
+                note->envTickAcc -= SEQ_ENV_TICK_SECONDS;
+                seq_env_step(&note->env);
+                if (note->env.phase == SEQ_ENV_RELEASE &&
+                    note->env.amp <= -SEQ_ENV_AMP_RANGE) {
+                    seq_note_off(slot, t, n);
+                    break;
+                }
+            }
+            if (!note->active) continue;
+            gain = seq_env_gain(note->env.amp);
             if (gain != note->envLevel) {
                 note->envLevel = gain;
                 seq_apply_note_volume(slot, track, note);

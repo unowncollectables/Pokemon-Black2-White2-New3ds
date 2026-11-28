@@ -416,6 +416,15 @@ void Settings_Init(const char *dir) {
     derive_display();
     Log_Line("CFG", "display flags loaded: %02lx", (unsigned long)s_display);
     apply_display();
+#ifdef PBW2_GPU_GEOMETRY
+    /* Boot self-report: PbW2_PicaSetAsync logs only when the value
+     * changes, so a run that never toggles gpu_async says nothing
+     * about the state its frame-time numbers were produced under
+     * (Run 17's log could not say the test was never armed). State
+     * it once, here, either way. Diagnostics only. */
+    Log_Line("GPU", "async readback: %s (setting gpu_async, LOOK tab)",
+             (s_display & DISPLAY_PICA_ASYNC) ? "on" : "off");
+#endif
 }
 
 bool Settings_FpsCounterOn(void) {

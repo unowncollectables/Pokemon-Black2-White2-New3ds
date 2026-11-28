@@ -1276,7 +1276,11 @@ PXI FS callback, **no** CARD worker thread).
 
 ### Remaining compatibility work
 
-- Timing and instrument-envelope parity for SDAT music and effects.
+- Timing parity for SDAT music and effects. (Instrument-envelope
+  parity: the sequence player now steps the documented Nitro
+  driver envelope — decibel-domain attack/decay/sustain/release
+  on the driver's ~5.21 ms tick — instead of the placeholder
+  linear model. See the SeqEnv block in n3ds/nitro/seq_player.c.)
 - DS 3D dual-layer coverage and exact display capture blending.
 - DSi/TWL and the two DSP firmware images (`rom/dsp/*.inc`, ROM-backed,
   not in git).
