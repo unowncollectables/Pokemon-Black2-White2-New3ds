@@ -133,7 +133,11 @@ typedef enum {
 static Worker *s_composeWorker;
 static bool s_composeTried;
 static Handle s_jobKick, s_jobDone;
-static volatile ComposeJobKind s_jobKind = CJ_NONE;
+/* Written by ComposeJob_Kick before the kick event, claimed by the
+ * worker with an atomic exchange, and exchanged again by the join's
+ * reclaim path; the events and fences order the plain accesses. */
+static ComposeJobKind s_jobKind = CJ_NONE;
+static bool s_composeDead;
 static u16 *s_jobTop, *s_jobBottom;
 static u32 *s_jobTopInk, *s_jobBottomInk;
 
@@ -144,16 +148,21 @@ static void Compose_WorkerMain(void *arg) {
          * without signaling, so the idle wait must expire on its own.
          * 50 ms of shutdown latency; kicks wake it immediately. */
         if (R_FAILED(svcWaitSynchronization(s_jobKick, 50000000LL))) continue;
-        ComposeJobKind kind = s_jobKind;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        /* Claim the job atomically. Clearing s_jobKind here, before the
+         * work, is what lets ComposeJob_Join prove on a timeout whether
+         * the job was ever taken: an unclaimed job is still sitting in
+         * s_jobKind and can be reclaimed and run inline, while a claimed
+         * one is in this thread's hands and must never be run twice. */
+        ComposeJobKind kind = __atomic_exchange_n(&s_jobKind, CJ_NONE, __ATOMIC_ACQUIRE);
         if (kind == CJ_SUB) {
             PbW2_ComposeSubScreen(s_jobTop, s_jobBottom, s_jobTopInk, s_jobBottomInk);
         } else if (kind == CJ_FULL) {
             PbW2_ComposeScreensWithText(s_jobTop, s_jobBottom, s_jobTopInk, s_jobBottomInk);
         }
-        s_jobKind = CJ_NONE;
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        svcSignalEvent(s_jobDone);
+        if (kind != CJ_NONE) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            svcSignalEvent(s_jobDone);
+        }
     }
 }
 
@@ -176,6 +185,7 @@ static bool ComposeWorker_Ensure(void) {
 /* Submits a job to the compose worker. Returns false (job NOT
  * submitted; caller runs it inline) when no worker is available. */
 static bool ComposeJob_Kick(ComposeJobKind kind, u16 *top, u16 *bottom, u32 *topInk, u32 *bottomInk) {
+    if (s_composeDead) return false;
     if (!ComposeWorker_Ensure()) return false;
     s_jobTop = top;
     s_jobBottom = bottom;
@@ -189,6 +199,33 @@ static bool ComposeJob_Kick(ComposeJobKind kind, u16 *top, u16 *bottom, u32 *top
 }
 
 static void ComposeJob_Join(void) {
+    if (R_SUCCEEDED(svcWaitSynchronization(s_jobDone, 150000000LL))) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return;
+    }
+    /* 150 ms without a done signal. Platinum's engine-B worker hit this
+     * class twice — a collapsed ONESHOT signal and a frame-0 stall; its
+     * answer (bWaitDone in render3ds.cpp, itself inherited from a
+     * SoulSilver boot stall) is to reclaim an untaken job, run it
+     * inline, and stop trusting the worker for the rest of the boot.
+     * The atomic claim in Compose_WorkerMain makes "untaken" provable
+     * here: the job is still sitting in s_jobKind. Take it back with
+     * the same exchange, so a worker waking inside the race window
+     * sees CJ_NONE and runs nothing twice. */
+    ComposeJobKind kind = __atomic_exchange_n(&s_jobKind, CJ_NONE, __ATOMIC_ACQUIRE);
+    if (kind != CJ_NONE) {
+        s_composeDead = true;
+        Log_Line("GX", "compose worker unresponsive (150 ms): job reclaimed inline, worker disabled for this boot");
+        if (kind == CJ_SUB) {
+            PbW2_ComposeSubScreen(s_jobTop, s_jobBottom, s_jobTopInk, s_jobBottomInk);
+        } else {
+            PbW2_ComposeScreensWithText(s_jobTop, s_jobBottom, s_jobTopInk, s_jobBottomInk);
+        }
+        return;
+    }
+    /* The worker claimed the job and is merely slow: the compose
+     * buffers are in its hands, so the only safe move is to wait for
+     * it to finish, exactly as before this watchdog existed. */
     svcWaitSynchronization(s_jobDone, U64_MAX);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }

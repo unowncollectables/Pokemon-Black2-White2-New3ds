@@ -11,6 +11,7 @@
 #include "present.h"
 #include "save_shim.h"
 #include "settings.h"
+#include "speedcheck.h"
 #ifdef PBW2_GPU_GEOMETRY
 #include "g3_pica.h"
 #endif
@@ -191,6 +192,9 @@ int main(int argc, char **argv) {
 
     Save_Init();
     Settings_Init(PBW2_SD_DIR);
+    /* Measure the 804 MHz speed-up main asked for above (the log line
+     * only ever said "requested"); config is live from Settings_Init. */
+    PbW2_SpeedCheck();
     Input_Init();
     Audio_Start();
     Io_Start();

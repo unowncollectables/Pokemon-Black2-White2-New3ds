@@ -52,7 +52,7 @@ SHIM :=
 endif
 
 SHELL_SRC := source/main.c source/log.c source/workers.c source/audio.c source/save_shim.c \
-	source/settings.c source/config.c source/save_backup.c source/fps_overlay.c source/present.c source/input.c source/io_thread.c source/game_present.c \
+	source/settings.c source/config.c source/speedcheck.c source/save_backup.c source/fps_overlay.c source/present.c source/input.c source/io_thread.c source/game_present.c \
 	nitro/os_host.c nitro/rtc_host.c nitro/fs_host.c nitro/gx_host.c nitro/host.c \
 	nitro/title_pic.c $(SHIM)
 
