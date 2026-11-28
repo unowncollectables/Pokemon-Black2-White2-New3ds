@@ -121,6 +121,7 @@ static FrameRecord s_frame[2];
 static unsigned s_write;       /* pool being recorded */
 static bool s_frameOpen;       /* recording into s_write */
 static bool s_pendingEligible; /* the open frame's swap published replay-eligible */
+static bool s_replaying;       /* replay_frame is re-executing a recorded stream */
 static bool s_tainted;         /* the open frame saw an out-of-stream state change */
 static bool s_disabled;        /* state-size check failed at init */
 static bool s_loggedActive;
@@ -159,6 +160,10 @@ static bool replay_armed(void) {
 
 bool PbW2_G3ReplayRecording(void) {
     return s_frameOpen && !s_disabled;
+}
+
+bool PbW2_G3ReplayReplaying(void) {
+    return s_replaying;
 }
 
 void PbW2_G3ReplayRecord(u32 opcode, const u32 *args, unsigned argc) {
@@ -210,6 +215,7 @@ static void replay_frame(unsigned index) {
     PbW2_G3InterceptReplayBegin(shift);
     bool ok = true;
     u32 offset = 0;
+    s_replaying = true;
     while (offset < frame->words) {
         u32 header = pool[offset++];
         unsigned argc = (header >> 8) & 0x3f;
@@ -220,6 +226,7 @@ static void replay_frame(unsigned index) {
         PbW2_G3Command(header & 0xff, pool + offset);
         offset += argc;
     }
+    s_replaying = false;
     if (ok) PbW2_G3RasterPublishReplay();
     PbW2_G3InterceptReplayEnd();
 

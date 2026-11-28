@@ -40,11 +40,13 @@ void PbW2_G3RasterCommand(u32 opcode, const u32 *args, const MtxFx44 *clip,
  * stay at screen depth. */
 bool PbW2_G3RasterComposite(u16 *rgb565, const u8 *window, u8 *planes, u16 *rawColors, u16 *sides, u16 backdrop,
                             const u16 **native, u32 *ink, int eyeShiftPx);
-/* Stereo composite: like PbW2_G3RasterComposite, but when the GX
- * record/replay layer holds a right-eye geometry frame for the
- * currently published generation, the eye passes use it (right eye:
- * the replayed frame; left eye: the live frame unshifted) instead of
- * reprojecting. Any mismatch falls back to the reprojection above. */
+/* Stereo composite: like PbW2_G3RasterComposite, but with true
+ * per-eye geometry when a right-eye frame is published for the
+ * current generation. Precedence: the parallax transform frame
+ * (both eyes rendered with per-vertex shifts; each eye sampled
+ * unshifted from its own render) over the GX record/replay frame
+ * (right eye: the replayed frame; left eye: the live frame
+ * unshifted). Any mismatch falls back to the reprojection above. */
 bool PbW2_G3RasterCompositeStereo(u16 *rgb565, const u8 *window, u8 *planes, u16 *rawColors, u16 *sides,
                                   u16 backdrop, const u16 **native, u32 *ink, int eyeShiftPx);
 /* GX record/replay support (g3_replay.c): opaque save/restore of the
@@ -58,6 +60,38 @@ void PbW2_G3RasterPublishReplay(void);
  * colour frame at swap time (CPU Z-buffer frames only). Off by
  * default; present enables it only while the 3D slider is up. */
 void PbW2_G3RasterSetDepthPublish(bool enabled);
+
+/* Stereo parallax (the SoulSilver per-vertex model, port-mining find
+ * #3): when enabled and the 3D slider is up, every triangle is drawn
+ * twice — once per eye — with each vertex shifted in screen x by
+ * sd * parOf(z), parOf(z) = 0.3 + 0.7 * z^8 over the post-divide
+ * depth, so disparity is born at the vertex instead of reprojected
+ * from a published picture. The right-eye frame is published beside
+ * the live frame and PbW2_G3RasterCompositeStereo prefers it over
+ * both the record/replay frame and the reprojection. Default OFF
+ * (the stereo_parallax settings toggle); with it off, or with the
+ * slider at zero, every frame takes the historical path unchanged.
+ * SetParallaxEnabled / SetStereo2dMode are written by settings,
+ * SetStereoShift by present on every present (0 = slider down). */
+void PbW2_G3RasterSetParallaxEnabled(bool enabled);
+bool PbW2_G3RasterParallaxEnabled(void);
+void PbW2_G3RasterSetStereoShift(int px);
+/* 2D-layer depth mode for the parallax model family (SoulSilver's
+ * stereo_2d): 0 = off, 1 = gentle per-priority shifts, 2 = FOE
+ * DEEPER (SS's shipped mode 4: gentle + the battle foe offset and
+ * the priority-3 row split). Consumed by the rasterizer (battle foe
+ * offset) and by the compositor (PbW2_ComposeSetStereo2dMode). */
+void PbW2_G3RasterSetStereo2dMode(int mode);
+/* Game-thread scene signals for the parallax model: battle entry /
+ * exit (BtlMain_ProcInit / ProcExit) and field-frame advancement
+ * (the follower feed's publication point in fieldmap.c). */
+void PbW2_G3RasterNoteBattle(bool inBattle);
+void PbW2_G3RasterNoteFieldFrame(void);
+/* Scene classes, published with each frame: the compositor's
+ * stereo_2d gate keys off the class of the frame on screen, not the
+ * game's current state. */
+enum { PBW2_G3_SCENE_OTHER = 0, PBW2_G3_SCENE_FIELD = 1, PBW2_G3_SCENE_BATTLE = 2 };
+int PbW2_G3PublishedScene(void);
 /* Monotonic counter of published-frame replacements. While it is
  * unchanged, the published 3D layer (PbW2_G3RasterComposite's source)
  * is unchanged. */

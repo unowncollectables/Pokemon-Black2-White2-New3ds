@@ -33,6 +33,9 @@
 #include "gfl/sound.h"
 #include "gfl/std.h"
 #include "gfl/str.h"
+#ifdef PBW2_N3DS
+#include "g3_raster.h"
+#endif
 #include "nitro/hw.h"
 #include "pml/poke_party.h"
 #include "save/bag.h"
@@ -173,6 +176,13 @@ BOOL BtlMain_ProcInit(GameProc *proc, u32 *state, void *param, void *work) {
     BOOL isSet;
     BOOL flag;
 
+#ifdef PBW2_N3DS
+    /* Stereo parallax scene signal: the rasterizer's battle lock
+     * keys off this note for every frame the battle proc is alive.
+     * The proc functions are state machines called until they
+     * finish, so the note is idempotent by construction. */
+    PbW2_G3RasterNoteBattle(TRUE);
+#endif
     switch (*state) {
     case BTL_MAIN_INIT_SEQ_INIT:
         GFL_HeapCreateChild(HEAPID_USER, HEAPID_BATTLE, 0x20000);
@@ -323,6 +333,11 @@ BOOL BtlMain_ProcExit(GameProc *proc, u32 *state, void *param, void *work) {
     BtlMainModule *mainModule = work;
     s32 brightness;
 
+#ifdef PBW2_N3DS
+    /* Stereo parallax scene signal: battle over (the exit is a
+     * master-brightness fade; the lock releases with the proc). */
+    PbW2_G3RasterNoteBattle(FALSE);
+#endif
     switch (*state) {
     case BTL_MAIN_EXIT_SEQ_START_FADE:
         if (!mainModule->skipExitBgmFadeOut) {

@@ -14,6 +14,7 @@ enum {
     DISPLAY_PICA_GEOMETRY = 1u << 3,
     DISPLAY_PICA_NO_EDGES = 1u << 4,
     DISPLAY_PICA_ASYNC = 1u << 7,
+    DISPLAY_STEREO_PARALLAX = 1u << 8,
 };
 
 /* Load preferences from the game's SD directory (config.txt inside
@@ -26,11 +27,11 @@ bool Settings_Open(void);
  * fps_counter config key. */
 bool Settings_FpsCounterOn(void);
 uint32_t Settings_DisplayFlags(void);
-/* Re-push the derived display state (wide enable, PICA options) into the
- * renderer. Called at boot (Settings_Init), on settings close, on the
- * scale hotkey, and on every field entry (GFL_G3DSysCreate) so the
- * boot -> field path applies exactly what a menu round-trip applies.
- * Idempotent: two atomic stores. */
+/* Re-push the derived display state (wide enable, PICA options, the
+ * stereo parallax toggle and 2D mode) into the renderer. Called at
+ * boot (Settings_Init), on settings close, on the scale hotkey, and
+ * on every field entry (GFL_G3DSysCreate) so the boot -> field path
+ * applies exactly what a menu round-trip applies. Idempotent. */
 void Settings_ApplyDisplay(void);
 struct Font;
 void Settings_CacheGameFont(struct Font *font);

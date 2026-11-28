@@ -43,6 +43,11 @@ void PbW2_G3ReplaySetShiftPx(int px);
  * Invalidate drops all retained state (zone change / renderer reset):
  * a frame spanning one is never replayed. */
 bool PbW2_G3ReplayRecording(void);
+/* True while replay_frame is re-executing a recorded stream. The
+ * rasterizer's stereo parallax model checks this: replayed vertices
+ * arrive already shifted by the replay projection, so the model must
+ * not shift them a second time. */
+bool PbW2_G3ReplayReplaying(void);
 void PbW2_G3ReplayRecord(u32 opcode, const u32 *args, unsigned argc);
 void PbW2_G3ReplayFrameSwapped(void);
 void PbW2_G3ReplayNotePublish(bool eligible, bool afterVBlank);

@@ -280,6 +280,10 @@ void GxShim_Present(uint32_t flags) {
                 Log_Line("GX", "stereo %s", wantStereo ? "on" : "off");
             }
             int eyeShift = s_stereoOn ? (int)(6.0f * slider + 0.5f) : 0;
+            /* The parallax transform samples its sd from this
+             * present-written value every frame (0 while stereo is
+             * off, which keeps the flat path untouched). */
+            PbW2_G3RasterSetStereoShift(s_stereoOn ? eyeShift : 0);
             if (s_stereoOn) PbW2_G3ReplaySetShiftPx(2 * eyeShift);
             if (s_stereoOn) PbW2_ComposeSetEyeShift(-eyeShift);
             /* Compose in phases (Build 19): Begin samples the frame's

@@ -658,6 +658,10 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
     }
 #ifdef PBW2_N3DS
     PbW2_FollowerPublish(gsys, field);
+    /* Stereo parallax scene signal: one note per field update, at
+     * the follower feed's publication point, so the rasterizer can
+     * classify the frames this update produces as field frames. */
+    PbW2_G3RasterNoteFieldFrame();
 #endif
     Field_UpdateGimmick(field);
     FieldEffects_Update(field->fieldEffects);

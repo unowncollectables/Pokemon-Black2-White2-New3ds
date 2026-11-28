@@ -31,6 +31,22 @@ void PbW2_ComposeSetEyeShift(int shiftPx) {
     s_eyeShiftSetting = shiftPx;
 }
 
+/* Stereo 2D depth (settings-pushed mode; see the header). The
+ * effective mode is decided per main compose in
+ * PbW2_ComposeMainScreen and folded into the main cache key;
+ * s_stereo2dSplitE is armed only for the duration of a right-eye
+ * battle compose, where compose_text_bg applies it per row to
+ * priority-3 layers. */
+static int s_stereo2dMode;
+static int s_stereo2dEffective;
+static int s_stereo2dSplitE;
+
+void PbW2_ComposeSetStereo2dMode(int mode) {
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+    s_stereo2dMode = mode;
+}
+
 static u16 rgb555_to_565(u16 c) {
     u32 r = c & 0x1f;
     u32 g = (c >> 5) & 0x1f;
@@ -340,11 +356,18 @@ static void compose_text_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmo
     u16 colors[256];
     for (unsigned i = 0; i < 256; i++) colors[i] = rgb555_to_565(pltt[i]);
     for (unsigned y = 0; y < 192; y++) {
+        /* FOE DEEPER row split (SoulSilver stereo_2d mode 4): while
+         * armed for a right-eye battle compose, priority-3 layers
+         * sit e px deeper above the split row and e px shallower
+         * below it. The split row is HGSS's 128. */
+        u32 hofs_row = hofs_base;
+        if (s_stereo2dSplitE && !is_sub && (cnt & 3) == 3)
+            hofs_row = (u32)((int)hofs_base + (y < 128 ? -s_stereo2dSplitE : s_stereo2dSplitE)) & 0x1ffu;
         u32 vofs = (y + vofs_base) & (ph * 8 - 1);
         u32 row = vofs / 8;
         const u16 *mapRow = map + (row >> 5) * (pw >> 5) * 1024 + (row & 31) * 32;
         for (unsigned x = 0; x < 256;) {
-            u32 hofs = (x + hofs_base) & (pw * 8 - 1);
+            u32 hofs = (x + hofs_row) & (pw * 8 - 1);
             /* Large text maps are laid out in 32-by-32 tile screen blocks. */
             u16 sc = mapRow[(hofs >> 8) * 1024 + ((hofs >> 3) & 31)];
             unsigned begin = hofs & 7;
@@ -1295,7 +1318,8 @@ static void compose_sub(const u8 *regs, u16 *out, u32 *ink) {
  * wide/native side outputs declined (they are produced inside
  * compose_engine, so a hit must never skip them). The 3D layer is
  * keyed on the rasterizer's published-frame generation. The stereo
- * eye shift is part of the key.
+ * eye shift and the effective stereo_2d mode are part of the key
+ * (the register snapshot itself carries the applied HOFS offsets).
  *
  * Store discipline differs from the sub cache in one respect: the sub
  * cache composes from a replay snapshot because vram_ptr() redirects
@@ -1311,6 +1335,7 @@ typedef struct {
     u32 regs[0x70 / sizeof(u32)];
     u32 bgAddress, bgBytes, objAddress, textRevision, hasText, generation, hasGeneration;
     s32 eyeShift;
+    s32 stereo2d;
 } MainInputs;
 
 static struct {
@@ -1374,6 +1399,7 @@ static bool main_inputs(MainInputs *in, const u8 *regs, bool hasText) {
     in->hasText = hasText;
     in->textRevision = hasText ? PbW2_TextVramRevision() : 0;
     in->eyeShift = s_mainEyeShift;
+    in->stereo2d = s_stereo2dEffective;
     return true;
 }
 
@@ -1470,7 +1496,42 @@ void PbW2_ComposeMainScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u3
         /* The eye shift applies only when the main engine lands on
          * the top screen; a swapped or capture-only compose is flat. */
         s_mainEyeShift = (s_eyeShiftSetting && main_upper && top_rgb565) ? s_eyeShiftSetting : 0;
-        compose_main(pbw2_io + 0, main_fb, main_upper ? topInk : bottomInk);
+        const u8 *regs = pbw2_io + 0;
+        /* Stereo 2D depth: right eye only, and only alongside the
+         * parallax transform — the gate keys off the PUBLISHED
+         * frame's scene class, and field frames are excluded (the
+         * field's flat layers ride the 3D layer's depth). The
+         * offsets are applied as HOFS -= d in a COPY of the engine
+         * registers (SoulSilver's construction): the live registers
+         * and the left eye never see them, and the main cache keys
+         * on the copy, so the two eyes can never share a cached
+         * frame. Per priority: 3 -> (sd+1)/2, 2 -> (sd+2)/4,
+         * <= 1 -> 0. BG0 is never offset (it carries the 3D layer
+         * or the scene's base plane). */
+        s_stereo2dEffective = 0;
+        s_stereo2dSplitE = 0;
+        u8 regsCopy[0x70];
+        if (s_mainEyeShift > 0 && s_stereo2dMode > 0 && PbW2_G3RasterParallaxEnabled() &&
+            PbW2_G3PublishedScene() != PBW2_G3_SCENE_FIELD) {
+            int sd = s_mainEyeShift;
+            memcpy(regsCopy, regs, sizeof regsCopy);
+            u32 dc = reg_u32(regsCopy, 0);
+            for (int bg = 1; bg < 4; ++bg) {
+                if (!(dc & (0x100u << bg))) continue;
+                unsigned prio = reg_u16(regsCopy, 8 + bg * 2) & 3u;
+                int d = prio == 3 ? (sd + 1) / 2 : prio == 2 ? (sd + 2) / 4 : 0;
+                if (!d) continue;
+                u16 *hofs = (u16 *)(void *)(regsCopy + 0x10 + bg * 4);
+                *hofs = (u16)((*hofs - d) & 0x1ff);
+            }
+            if (s_stereo2dMode == 2 && PbW2_G3PublishedScene() == PBW2_G3_SCENE_BATTLE)
+                s_stereo2dSplitE = (sd + 1) / 3;
+            s_stereo2dEffective = s_stereo2dMode;
+            regs = regsCopy;
+        }
+        compose_main(regs, main_fb, main_upper ? topInk : bottomInk);
+        s_stereo2dSplitE = 0;
+        s_stereo2dEffective = 0;
         s_mainEyeShift = 0;
     } else if (reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK) {
         /* A hidden main LCD still drives the DS capture unit. */

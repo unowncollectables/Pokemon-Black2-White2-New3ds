@@ -25,6 +25,13 @@ void PbW2_ComposeFinishWide(u16 *top_rgb565, u16 *bottom_rgb565);
  * composed for the top screen. Set before each compose; the flat
  * default is 0 and present restores 0 after its eye passes. */
 void PbW2_ComposeSetEyeShift(int shiftPx);
+/* Stereo 2D depth mode (SoulSilver's stereo_2d), pushed by settings:
+ * 0 = off, 1 = gentle per-priority shifts, 2 = FOE DEEPER (gentle +
+ * the battle priority-3 row split). Applied to the right-eye main
+ * compose only, as HOFS offsets in a copy of the engine registers,
+ * and only while the rasterizer's parallax model is enabled and the
+ * published frame is not a field frame. */
+void PbW2_ComposeSetStereo2dMode(int mode);
 const u16 *PbW2_TopSides(void);
 const u16 *PbW2_NativeTop(void);
 /* 320x192 wide-layout pictures for the current frame (wide_layout.c),

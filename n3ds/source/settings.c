@@ -7,6 +7,8 @@
 #include "pbw2_port.h"
 #if defined(PBW2_LINK_GAME)
 #include "system/gf_font.h"
+#include "ds2d_compose.h"
+#include "g3_raster.h"
 #endif
 #include "save_backup.h"
 #ifdef PBW2_GPU_GEOMETRY
@@ -124,12 +126,13 @@ static const struct {
     {"GPU 3D without outlines", "gpu_no_edges", DISPLAY_PICA_NO_EDGES, "Skip polygon outlines to keep more scenes on the GPU."},
     {"GPU async readback (exp.)", "gpu_async", DISPLAY_PICA_ASYNC, "Let the GPU draw ahead: frame rate up, the 3D layer shows one frame late."},
     {"Widescreen 3D", "wide_field", DISPLAY_WIDE_FIELD, "Extend supported 3D scenes to the sides of the top LCD."},
+    {"Stereo parallax 3D (exp.)", "stereo_parallax", DISPLAY_STEREO_PARALLAX, "True per-vertex depth when the 3D slider is up (SoulSilver's model). Off keeps the current stereo."},
 #endif
 };
 
 enum {
     ROWS = sizeof s_options / sizeof s_options[0],
-    DISPLAY_MASK = DISPLAY_SHARP_TEXT | DISPLAY_WIDE_FIELD | DISPLAY_LCD_FIT | DISPLAY_TOP_FIT | DISPLAY_SHARP_PIXELS | DISPLAY_PICA_GEOMETRY | DISPLAY_PICA_NO_EDGES | DISPLAY_PICA_ASYNC,
+    DISPLAY_MASK = DISPLAY_SHARP_TEXT | DISPLAY_WIDE_FIELD | DISPLAY_LCD_FIT | DISPLAY_TOP_FIT | DISPLAY_SHARP_PIXELS | DISPLAY_PICA_GEOMETRY | DISPLAY_PICA_NO_EDGES | DISPLAY_PICA_ASYNC | DISPLAY_STEREO_PARALLAX,
 };
 
 /* ------------------------- row model ------------------------- */
@@ -159,13 +162,18 @@ typedef struct {
 
 static const char *const kBoolLabels[] = { "OFF", "ON" };
 static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
+static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
 static const char *const kExportLabels[] = { "A: EXPORT", "EXPORT ON CLOSE" };
 static const char *const kLogModeLabels[] = { "QUIET", "VERBOSE" };
 
 enum {
     TAB_LOOK = 0, TAB_BATTLE = 1, TAB_PLAY = 2, TAB_SYSTEM = 3, TAB_DEBUG = 4,
     TAB_COUNT = 5,
-    MAX_ROWS = 8,
+    /* Capacity for the widest tab's staged values. LOOK is the
+     * widest (ROWS display rows + Scale + the stereo_2d row = 11
+     * with GPU geometry); the old 8 silently aliased LOOK's rows
+     * past index 7 into the next tab's stage cells. */
+    MAX_ROWS = 12,
 };
 static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
 
@@ -178,7 +186,7 @@ static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SY
  * must-NOT-copy list binds (no SELECT=reset, no skip-intro, no shiny
  * odds, no no-wild-battles). PLAY row #1 is the follower toggle
  * (Followers Stage 1); further PLAY rows arrive with their features. */
-static RowDef s_lookRows[ROWS + 1];
+static RowDef s_lookRows[ROWS + 2];
 static const RowDef s_battleRows[] = {
     { "Battle settings come later", NULL, NULL, 0, ROW_NOTE, ROW_SPECIAL_NONE, "This build has no battle toggles." },
 };
@@ -214,7 +222,7 @@ static const RowDef s_debugRows[] = {
 
 static const RowDef *tab_def(unsigned tab, unsigned *count) {
     switch (tab) {
-    case TAB_LOOK: *count = ROWS + 1; return s_lookRows;
+    case TAB_LOOK: *count = ROWS + 2; return s_lookRows;
     case TAB_BATTLE: *count = sizeof s_battleRows / sizeof s_battleRows[0]; return s_battleRows;
     case TAB_PLAY: *count = sizeof s_playRows / sizeof s_playRows[0]; return s_playRows;
     case TAB_SYSTEM: *count = sizeof s_systemRows / sizeof s_systemRows[0]; return s_systemRows;
@@ -340,6 +348,17 @@ static void apply_display(void) {
                         (s_display & DISPLAY_PICA_NO_EDGES) != 0);
     PbW2_PicaSetAsync((s_display & DISPLAY_PICA_ASYNC) != 0);
 #endif
+#if defined(PBW2_LINK_GAME)
+    /* Stereo parallax pushes: the rasterizer samples the toggle and
+     * the 2D mode once per frame; the compositor reads the mode for
+     * its right-eye register offsets. Guarded to the game link —
+     * the input-capture test build compiles this file without the
+     * rasterizer/compositor. */
+    PbW2_G3RasterSetParallaxEnabled((s_display & DISPLAY_STEREO_PARALLAX) != 0);
+    int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
+    PbW2_G3RasterSetStereo2dMode(stereo2d);
+    PbW2_ComposeSetStereo2dMode(stereo2d);
+#endif
 }
 
 void Settings_ApplyDisplay(void) {
@@ -381,11 +400,30 @@ void Settings_Init(const char *dir) {
     s_lookRows[ROWS].kind = ROW_VALUE;
     s_lookRows[ROWS].special = ROW_SPECIAL_SCALE;
     s_lookRows[ROWS].description = "Choose original size, fit both screens, or fit the top only.";
+    /* Stereo 2D depth: SoulSilver's stereo_2d for the flat layers —
+     * a plain config-backed cycle (key stereo_2d: 0 OFF, 1 GENTLE,
+     * 2 FOE DEEPER), staged and committed by the generic row path.
+     * It only takes effect alongside the parallax toggle: the
+     * compositor's per-eye register offsets need the published
+     * scene class the transform path provides. */
+    s_lookRows[ROWS + 1].label = "Stereo 2D depth";
+    s_lookRows[ROWS + 1].key = "stereo_2d";
+    s_lookRows[ROWS + 1].labels = kStereo2dLabels;
+    s_lookRows[ROWS + 1].nLabels = 3;
+    s_lookRows[ROWS + 1].kind = ROW_VALUE;
+    s_lookRows[ROWS + 1].special = ROW_SPECIAL_NONE;
+    s_lookRows[ROWS + 1].description = "Depth for 2D layers in stereo: off, gentle, or foe-deeper (SoulSilver's shipped mode).";
 
     snprintf(s_cfgPath, sizeof s_cfgPath, "%s/config.txt", dir);
     snprintf(s_loggerPath, sizeof s_loggerPath, "%s/logger.cfg", dir);
     snprintf(s_oldPath, sizeof s_oldPath, "%s/display.cfg", dir);
     PbW2_ConfigInit(s_cfgPath);
+    /* stereo_2d seed: SoulSilver ships its mode 4 (FOE DEEPER) in
+     * kCfgDefaults even though its menu labels 3 as the gentle
+     * default; B2W2 seeds the same effective value (2 here) the
+     * first time the key is absent. FLAGGED taste call — see the
+     * stereo branch report. */
+    if (!PbW2_ConfigHas("stereo_2d")) PbW2_ConfigSetInt("stereo_2d", 2);
     /* One-way migration: if the config store has none of the display
      * keys, carry the old display.cfg value across once. Afterwards
      * the keys exist and this never runs again; display.cfg itself is

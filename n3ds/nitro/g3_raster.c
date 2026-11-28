@@ -57,6 +57,7 @@ static bool s_nativeFrame, s_haveNative;
  * at the next publish. */
 static unsigned s_pendingAsyncWidth, s_pendingAsyncNativeDraw;
 static bool s_pendingAsyncNative;
+static int s_pendingAsyncScene;
 #endif
 static unsigned s_width = WIDTH, s_displayWidth = WIDTH;
 static bool s_frameCapture, s_publishedCapture;
@@ -76,7 +77,25 @@ bool PbW2_G3WideEnabled(void) {
     return __atomic_load_n(&s_wideEnabled, __ATOMIC_RELAXED) != 0;
 }
 
-static Frame s_drawing;
+/* The drawing frame(s). Buffer 0 is the canonical (left-eye) frame
+ * every pre-stereo path knows; buffer 1 is the parallax model's
+ * right-eye frame, drawn only while a frame's stereo state is active
+ * and published into s_displayRight at swap time. s_drawing points
+ * at the buffer the rasterizer is currently writing — buffer 0 at
+ * every frame boundary and outside the right-eye sub-pass of
+ * draw_triangle / replay_on_cpu, which restore it before returning. */
+static Frame s_frameBuffers[2];
+static Frame *s_drawing = &s_frameBuffers[0];
+/* The shadow-mask run flag belongs to the frame being drawn (see
+ * raster_triangle); buffer 1 gets its own so the two eyes' polygon
+ * sequences cannot clear each other's mask. The canonical flag is
+ * s_previousShadowMask (part of the replay state snapshot). */
+static bool s_prevShadowRight;
+static bool s_previousShadowMask;
+
+static bool *prev_shadow_flag(void) {
+    return s_drawing == &s_frameBuffers[1] ? &s_prevShadowRight : &s_previousShadowMask;
+}
 static u16 s_display[MAX_PIXELS];
 /* Stereo (present-driven): the published frame's depth, for the
  * compositor's per-eye sampling. Only filled at swap time when
@@ -98,12 +117,82 @@ static u16 s_displayRight[MAX_PIXELS];
 static unsigned s_rightWidth = WIDTH;
 static unsigned s_rightGeneration;
 static bool s_rightValid;
+/* Stereo parallax (SoulSilver per-vertex model): the transform
+ * publish — the right-eye frame rendered from the same triangle
+ * stream with per-vertex parallax shifts, paired with the publish
+ * generation like the replay frame but tracked separately, because
+ * CompositeStereo's precedence (transform > replay > reprojection)
+ * must know which producer owns s_displayRight. Written only in
+ * publish_swap's locked copy, only for frames whose sampled stereo
+ * state was active. */
+static unsigned s_xformWidth = WIDTH;
+static unsigned s_xformGeneration;
+static bool s_xformValid;
+/* Parallax inputs. The enabled flag and the 2D mode are written by
+ * settings (apply_display), the shift by present on every present;
+ * all three are atomics the game thread samples once per frame in
+ * start_frame. The battle flag and the field-frame counter are
+ * written on the game thread itself (battle proc hooks, the
+ * follower feed's publication point), so they need no atomics. */
+static unsigned char s_parallaxEnabled;
+static int s_stereo2dMode;
+static unsigned char s_stereoShiftPx;
+static unsigned char s_battleNote;
+static unsigned s_fieldFrameNotes;
+static unsigned s_fieldNotesSeen;
+/* The frame's sampled stereo state (start_frame): constant for the
+ * whole frame, so a mid-frame slider move cannot tear a frame
+ * between two disparities. s_frameStereoActive is the master gate —
+ * when it is false, no shift is computed or applied anywhere and
+ * every path below is the pre-parallax one. */
+static bool s_frameStereoActive;
+static int s_frameSd;
+static bool s_frameBattle;
+static int s_frameScene = PBW2_G3_SCENE_OTHER;
+static int s_frameStereo2d;
+/* The published frame's scene class (publish_swap, under the display
+ * lock): the compositor's stereo_2d gate reads this. */
+static int s_displayScene = PBW2_G3_SCENE_OTHER;
+
+void PbW2_G3RasterSetParallaxEnabled(bool enabled) {
+    __atomic_store_n(&s_parallaxEnabled, enabled ? 1 : 0, __ATOMIC_RELAXED);
+}
+
+bool PbW2_G3RasterParallaxEnabled(void) {
+    return __atomic_load_n(&s_parallaxEnabled, __ATOMIC_RELAXED) != 0;
+}
+
+void PbW2_G3RasterSetStereoShift(int px) {
+    if (px < 0) px = 0;
+    if (px > 6) px = 6;
+    __atomic_store_n(&s_stereoShiftPx, (unsigned char)px, __ATOMIC_RELAXED);
+}
+
+void PbW2_G3RasterSetStereo2dMode(int mode) {
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+    __atomic_store_n(&s_stereo2dMode, mode, __ATOMIC_RELAXED);
+}
+
+void PbW2_G3RasterNoteBattle(bool inBattle) {
+    s_battleNote = inBattle ? 1 : 0;
+}
+
+void PbW2_G3RasterNoteFieldFrame(void) {
+    ++s_fieldFrameNotes;
+}
+
+int PbW2_G3PublishedScene(void) {
+    return s_displayScene;
+}
+
 /* Stereo path instrumentation (Build 23): the last (mode, magnitude)
  * PbW2_G3RasterCompositeStereo logged — 0 uniform reprojection,
- * 1 depth-graded reprojection, 2 record/replay — so the log names
- * the active stereo path once per change instead of once per frame.
- * Reset when depth publish is switched off (the slider-down
- * transition), so the next engagement logs its path again. */
+ * 1 depth-graded reprojection, 2 record/replay, 3 parallax
+ * transform — so the log names the active stereo path once per
+ * change instead of once per frame. Reset when depth publish is
+ * switched off (the slider-down transition), so the next engagement
+ * logs its path again. */
 static int s_stereoLogMode = -1, s_stereoLogMag = -1;
 /* Bumps on every publish that replaces s_display (and on reset).
  * The compositor's main-engine frame cache keys on it: while the
@@ -141,7 +230,6 @@ static u32 s_polygon, s_texture, s_palette, s_viewport;
 static u32 s_clearColor;
 static unsigned s_clearDepth;
 static bool s_requestedWBuffer, s_wBuffer;
-static bool s_previousShadowMask;
 static bool s_alphaTest;
 static unsigned s_alphaRef;
 static bool s_highlight;
@@ -160,6 +248,12 @@ enum { FOG_ENABLED = 0x80, FOG_CLEAR_DEPTH = 0x40 };
 enum { GPU_TRIANGLES_MAX = 8192, GPU_TEXTURES_MAX = 256 };
 typedef struct {
     Vertex vertex[3];
+    /* Stereo parallax: the per-vertex eye shifts submit_triangle
+     * computed for this triangle (screen pixels; zero while the
+     * model is inactive). Part of the struct on purpose: the
+     * frame-reuse memcmp in render_with_pica covers them, so a
+     * slider move invalidates reuse exactly like a geometry change. */
+    float shL[3], shR[3];
     u32 polygon;
     unsigned material;
 } GpuTriangle;
@@ -246,6 +340,8 @@ void PbW2_G3RasterReset(void) {
     s_displayWidth = WIDTH;
     s_publishedCapture = false;
     s_rightValid = false;
+    s_xformValid = false;
+    s_displayScene = PBW2_G3_SCENE_OTHER;
 #ifdef PBW2_GPU_GEOMETRY
     s_haveNative = false;
     s_previousGpuFrame = false;
@@ -434,7 +530,7 @@ void PbW2_G3RasterPublishReplay(void) {
     apply_fog();
     lock_display();
     s_rightWidth = s_width;
-    memcpy(s_displayRight, s_drawing.color, s_width * HEIGHT * sizeof(*s_displayRight));
+    memcpy(s_displayRight, s_drawing->color, s_width * HEIGHT * sizeof(*s_displayRight));
     s_rightGeneration = s_publishGeneration;
     s_rightValid = true;
     unlock_display();
@@ -460,18 +556,18 @@ static void clear_software_frame(void) {
     u16 color = s_clearColor & 0x7fff;
     if ((s_clearColor >> 16) & 31) color |= 0x8000;
     float depth = software_clear_depth();
-    memset(s_drawing.translucentId, 0, s_width * HEIGHT);
-    memset(s_drawing.opaqueId, (s_clearColor >> 24) & 63, s_width * HEIGHT);
-    memset(s_drawing.shadowMask, 0, s_width * HEIGHT);
-    s_previousShadowMask = false;
+    memset(s_drawing->translucentId, 0, s_width * HEIGHT);
+    memset(s_drawing->opaqueId, (s_clearColor >> 24) & 63, s_width * HEIGHT);
+    memset(s_drawing->shadowMask, 0, s_width * HEIGHT);
+    *prev_shadow_flag() = false;
     if (s_fog.enabled) {
         unsigned fogAlpha = ((s_clearColor >> 16) & 31) | FOG_CLEAR_DEPTH;
         if (s_clearColor & REG_G3X_CLEAR_COLOR_F_MASK) fogAlpha |= FOG_ENABLED;
-        memset(s_drawing.fogAlpha, fogAlpha, s_width * HEIGHT);
+        memset(s_drawing->fogAlpha, fogAlpha, s_width * HEIGHT);
     }
     for (unsigned i = 0; i < s_width * HEIGHT; ++i) {
-        s_drawing.color[i] = color;
-        s_drawing.depth[i] = depth;
+        s_drawing->color[i] = color;
+        s_drawing->depth[i] = depth;
     }
 }
 
@@ -503,6 +599,36 @@ static void start_frame(void) {
     }
     s_frameStarted = 1;
     s_wBuffer = s_requestedWBuffer;
+    /* Stereo parallax: sample the frame's stereo state once, here,
+     * so it is constant for every triangle of the frame. The model
+     * stays inactive unless the toggle is on, the slider is up
+     * (present's shift > 0), the frame is not a DS capture (the game
+     * reads those back — a shifted capture would corrupt the game's
+     * own transitions) and the GX replay is not re-executing the
+     * frame (its vertices arrive already shifted by the replay
+     * projection; shifting them again would double the disparity).
+     * The scene class is sampled unconditionally: it is published
+     * with the frame for the compositor's stereo_2d gate. */
+    s_frameBattle = s_battleNote != 0;
+    if (s_frameBattle) {
+        s_frameScene = PBW2_G3_SCENE_BATTLE;
+    } else if (s_fieldFrameNotes != s_fieldNotesSeen) {
+        s_frameScene = PBW2_G3_SCENE_FIELD;
+    } else {
+        s_frameScene = PBW2_G3_SCENE_OTHER;
+    }
+    s_fieldNotesSeen = s_fieldFrameNotes;
+    s_frameStereo2d = __atomic_load_n(&s_stereo2dMode, __ATOMIC_RELAXED);
+    s_frameSd = 0;
+    s_frameStereoActive = false;
+    if (__atomic_load_n(&s_parallaxEnabled, __ATOMIC_RELAXED) && !s_frameCapture &&
+        !PbW2_G3ReplayReplaying()) {
+        int sd = __atomic_load_n(&s_stereoShiftPx, __ATOMIC_RELAXED);
+        if (sd > 0) {
+            s_frameSd = sd;
+            s_frameStereoActive = true;
+        }
+    }
 #ifdef PBW2_GPU_GEOMETRY
     s_reusedFrame = false;
     s_gpuFrame = PbW2_PicaEnabled();
@@ -519,6 +645,12 @@ static void start_frame(void) {
     if (s_gpuFrame) return;
 #endif
     clear_software_frame();
+    if (s_frameStereoActive) {
+        /* The right eye starts from the same clear as the left. */
+        s_drawing = &s_frameBuffers[1];
+        clear_software_frame();
+        s_drawing = &s_frameBuffers[0];
+    }
 }
 
 static void add_texture_bank(TextureSlot *slot, const u8 *bank) {
@@ -732,9 +864,26 @@ static u16 sample_texture(const Texture *t, float s, float v, unsigned *alpha) {
     return texture_pixel(t, x, y, alpha);
 }
 
+/* The x clip limit for one vertex: the wide camera's 1.25 factor,
+ * widened further while the parallax model is active so a vertex
+ * whose shifted position crosses the screen edge is clipped by the
+ * same planes in both eyes instead of vanishing from one of them.
+ * The shift is at most sd screen pixels = sd/128 of clip range,
+ * scaled by w like every clip-space x. Inactive, this is exactly
+ * the historical limit. Shared by plane_distance and emit_vertex's
+ * outside classification so the two can never disagree. */
+static float clip_limit_x(const Vertex *v) {
+    float limit = s_widePrimitive ? 1.25f * v->w : v->w;
+    if (s_frameStereoActive) {
+        float stereo = v->w + (float)s_frameSd * (v->w * (1.0f / 128.0f));
+        if (stereo > limit) limit = stereo;
+    }
+    return limit;
+}
+
 static float plane_distance(const Vertex *v, unsigned plane) {
     float coordinate = plane < 2 ? v->x : (plane < 4 ? v->y : v->z);
-    float limit = plane < 2 && s_widePrimitive ? 1.25f * v->w : v->w;
+    float limit = plane < 2 ? clip_limit_x(v) : v->w;
     return limit + ((plane & 1) ? -coordinate : coordinate);
 }
 
@@ -802,7 +951,7 @@ static unsigned fog_density(unsigned depth) {
 }
 
 static bool edge_against(unsigned i, unsigned id, float depth) {
-    return s_drawing.opaqueId[i] != id && s_drawing.depth[i] > depth;
+    return s_drawing->opaqueId[i] != id && s_drawing->depth[i] > depth;
 }
 
 static void apply_edge_colors(void) {
@@ -819,16 +968,16 @@ static void apply_edge_colors(void) {
     for (unsigned y = 0; y < HEIGHT; ++y) {
         for (unsigned x = 0; x < s_width; ++x) {
             unsigned i = y * s_width + x;
-            if (!(s_drawing.color[i] & 0x8000)) continue;
-            unsigned id = s_drawing.opaqueId[i];
-            float depth = s_drawing.depth[i];
+            if (!(s_drawing->color[i] & 0x8000)) continue;
+            unsigned id = s_drawing->opaqueId[i];
+            float depth = s_drawing->depth[i];
             bool perimeter = !x || !y || x == s_width - 1 || y == HEIGHT - 1;
             if ((perimeter && id != clearId && clearDepth > depth) ||
                 (x && edge_against(i - 1, id, depth)) ||
                 (x + 1 < s_width && edge_against(i + 1, id, depth)) ||
                 (y && edge_against(i - s_width, id, depth)) ||
                 (y + 1 < HEIGHT && edge_against(i + s_width, id, depth))) {
-                s_drawing.color[i] = 0x8000 | s_edgeColors[id >> 3];
+                s_drawing->color[i] = 0x8000 | s_edgeColors[id >> 3];
             }
         }
     }
@@ -837,16 +986,16 @@ static void apply_edge_colors(void) {
 static void apply_fog(void) {
     if (!s_fog.enabled) return;
     for (unsigned i = 0; i < s_width * HEIGHT; ++i) {
-        unsigned attr = s_drawing.fogAlpha[i];
+        unsigned attr = s_drawing->fogAlpha[i];
         if (!(attr & FOG_ENABLED)) continue;
         unsigned z;
         if (attr & FOG_CLEAR_DEPTH) z = (s_clearDepth << 9) | 511;
-        else if (s_wBuffer) z = (unsigned)(4096.0f * s_drawing.depth[i]);
-        else z = (unsigned)fmaxf(0.0f, s_drawing.depth[i] * 16777216.0f - 512.0f);
+        else if (s_wBuffer) z = (unsigned)(4096.0f * s_drawing->depth[i]);
+        else z = (unsigned)fmaxf(0.0f, s_drawing->depth[i] * 16777216.0f - 512.0f);
         unsigned density = fog_density(z);
         unsigned keep = 128 - density;
         unsigned alpha = ((attr & 31) * keep + ((s_fog.color >> 16) & 31) * density) >> 7;
-        u16 color = s_drawing.color[i] & 0x7fff;
+        u16 color = s_drawing->color[i] & 0x7fff;
         if (!s_fog.alphaOnly) {
             u16 shaded = 0;
             for (unsigned shift = 0; shift < 15; shift += 5) {
@@ -856,7 +1005,7 @@ static void apply_fog(void) {
             }
             color = shaded;
         }
-        s_drawing.color[i] = color | (alpha != 0 ? 0x8000 : 0);
+        s_drawing->color[i] = color | (alpha != 0 ? 0x8000 : 0);
     }
 }
 
@@ -871,9 +1020,9 @@ static void raster_triangle(Vertex a, Vertex b, Vertex c, const Texture *texture
     bool shadow = mode == GX_POLYGONMODE_SHADOW;
     unsigned polygonId = (polygon >> 24) & 63;
     bool shadowMask = shadow && polygonId == 0;
-    if (shadowMask && !s_previousShadowMask)
-        memset(s_drawing.shadowMask, 0, s_width * HEIGHT);
-    s_previousShadowMask = shadowMask;
+    if (shadowMask && !*prev_shadow_flag())
+        memset(s_drawing->shadowMask, 0, s_width * HEIGHT);
+    *prev_shadow_flag() = shadowMask;
     unsigned translucentId = translucent_id(polygon);
     int left = (int)fmaxf(0, floorf(fminf(a.x, fminf(b.x, c.x))));
     int right = (int)fminf(s_width - 1, ceilf(fmaxf(a.x, fmaxf(b.x, c.x))));
@@ -901,15 +1050,15 @@ static void raster_triangle(Vertex a, Vertex b, Vertex c, const Texture *texture
             } else {
                 depth = a.z * u + b.z * v + c.z * w;
             }
-            bool depthPass = depth <= s_drawing.depth[pixel];
+            bool depthPass = depth <= s_drawing->depth[pixel];
             if (shadowMask) {
-                if (!depthPass) s_drawing.shadowMask[pixel] = 1;
+                if (!depthPass) s_drawing->shadowMask[pixel] = 1;
                 continue;
             }
             if (!depthPass) continue;
             if (shadow) {
-                unsigned last = s_drawing.translucentId[pixel];
-                if (!s_drawing.shadowMask[pixel] || (last ? last & 63 : s_drawing.opaqueId[pixel]) == polygonId)
+                unsigned last = s_drawing->translucentId[pixel];
+                if (!s_drawing->shadowMask[pixel] || (last ? last & 63 : s_drawing->opaqueId[pixel]) == polygonId)
                     continue;
             }
 
@@ -922,7 +1071,7 @@ static void raster_triangle(Vertex a, Vertex b, Vertex c, const Texture *texture
             }
             unsigned alpha = decal ? polygonAlpha : ((ta + 1) * (polygonAlpha + 1) - 1) >> 5;
             if (alpha <= s_alphaRef) continue;
-            if (alpha < 31 && s_drawing.translucentId[pixel] == translucentId) continue;
+            if (alpha < 31 && s_drawing->translucentId[pixel] == translucentId) continue;
 
             float red = (a.r * u + b.r * v + c.r * w) * clipW;
             unsigned r = (unsigned)(red + 0.5f);
@@ -942,11 +1091,11 @@ static void raster_triangle(Vertex a, Vertex b, Vertex c, const Texture *texture
             } else {
                 color = r | (g << 5) | (bl << 10);
             }
-            u16 below = s_drawing.color[pixel];
+            u16 below = s_drawing->color[pixel];
             if (alpha < 31 && (below & 0x8000)) color = weighted_color(color, below, alpha + 1, 31 - alpha, 5);
             bool depthWrite = alpha == 31 || (polygon & (1u << 11));
             if (s_fog.enabled) {
-                unsigned old = s_drawing.fogAlpha[pixel];
+                unsigned old = s_drawing->fogAlpha[pixel];
                 unsigned coverage = alpha;
                 bool fog = (polygon & GX_POLYGON_ATTR_MISC_FOG) != 0;
                 if (alpha < 31) {
@@ -954,12 +1103,12 @@ static void raster_triangle(Vertex a, Vertex b, Vertex c, const Texture *texture
                     if ((old & 31) > coverage) coverage = old & 31;
                 }
                 unsigned clearDepth = depthWrite ? 0 : old & FOG_CLEAR_DEPTH;
-                s_drawing.fogAlpha[pixel] = coverage | clearDepth | (fog ? FOG_ENABLED : 0);
+                s_drawing->fogAlpha[pixel] = coverage | clearDepth | (fog ? FOG_ENABLED : 0);
             }
-            s_drawing.color[pixel] = color | 0x8000;
-            s_drawing.translucentId[pixel] = alpha < 31 ? translucentId : 0;
-            if (alpha == 31) s_drawing.opaqueId[pixel] = polygonId;
-            if (depthWrite) s_drawing.depth[pixel] = depth;
+            s_drawing->color[pixel] = color | 0x8000;
+            s_drawing->translucentId[pixel] = alpha < 31 ? translucentId : 0;
+            if (alpha == 31) s_drawing->opaqueId[pixel] = polygonId;
+            if (depthWrite) s_drawing->depth[pixel] = depth;
         }
     }
 }
@@ -968,8 +1117,33 @@ static void raster_triangle(Vertex a, Vertex b, Vertex c, const Texture *texture
 static void replay_on_cpu(void) {
     clear_software_frame();
     for (unsigned i = 0; i < s_gpuCount; ++i) {
-        const Vertex *v = s_gpuTriangles[i].vertex;
-        raster_triangle(v[0], v[1], v[2], &s_gpuMaterials[s_gpuTriangles[i].material], s_gpuTriangles[i].polygon);
+        const GpuTriangle *tri = &s_gpuTriangles[i];
+        const Vertex *v = tri->vertex;
+        if (s_frameStereoActive) {
+            Vertex a = v[0], b = v[1], c = v[2];
+            a.x += tri->shL[0];
+            b.x += tri->shL[1];
+            c.x += tri->shL[2];
+            raster_triangle(a, b, c, &s_gpuMaterials[tri->material], tri->polygon);
+        } else {
+            raster_triangle(v[0], v[1], v[2], &s_gpuMaterials[tri->material], tri->polygon);
+        }
+    }
+    if (s_frameStereoActive) {
+        /* The batch carries the eye shifts, so a GPU frame that fell
+         * back to software still produces its right eye. */
+        s_drawing = &s_frameBuffers[1];
+        clear_software_frame();
+        for (unsigned i = 0; i < s_gpuCount; ++i) {
+            const GpuTriangle *tri = &s_gpuTriangles[i];
+            const Vertex *v = tri->vertex;
+            Vertex a = v[0], b = v[1], c = v[2];
+            a.x += tri->shR[0];
+            b.x += tri->shR[1];
+            c.x += tri->shR[2];
+            raster_triangle(a, b, c, &s_gpuMaterials[tri->material], tri->polygon);
+        }
+        s_drawing = &s_frameBuffers[0];
     }
     s_gpuCount = 0;
     s_gpuFrame = false;
@@ -1110,10 +1284,135 @@ static float repeat_shift(float a, float b, float c, float period) {
     return min < 0.0f ? ceilf(-min / period) * period : 0.0f;
 }
 
+/* One eye's PICA render of the current batch into target (a drawing
+ * buffer's colour array). The batch holds the reference (unshifted)
+ * geometry; the right eye adds each vertex's stored parallax shift
+ * before the clip-space reconstruction, so the GPU path gets the
+ * same per-vertex model as the CPU rasterizer with no shader
+ * change. Texture uploads are content-keyed, so the second eye's
+ * uploads are all cache hits. */
+static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *textures, bool wBuffer,
+                                 float depthScale, float clearDepth, bool trace) {
+    if (!PbW2_PicaBegin(s_alphaRef)) return false;
+    int gpuSlots[GPU_TEXTURES_MAX];
+    float invWidth[GPU_TEXTURES_MAX], invHeight[GPU_TEXTURES_MAX];
+    unsigned formats = 0, textured = 0, blank = 0;
+    for (unsigned i = 0; i < s_gpuMaterialCount; ++i) {
+        const Texture *tex = &s_gpuMaterials[i];
+        gpuSlots[i] = -1;
+        /* GX dimensions are powers of two, so their reciprocals are exact. */
+        invWidth[i] = 1.0f / tex->width;
+        invHeight[i] = 1.0f / tex->height;
+        if (tex->format) {
+            PicaTexture image = {tex->width, tex->height, tex->param, tex, gpu_texel, textures[i]};
+            gpuSlots[i] = PbW2_PicaUpload(&image);
+            if (gpuSlots[i] < 0) return false;
+            if (trace) {
+                formats |= 1u << tex->format;
+                ++textured;
+                if (!PbW2_PicaTextureAlpha(gpuSlots[i])) ++blank;
+            }
+        }
+    }
+    for (unsigned i = 0; i < s_gpuCount; ++i) {
+        const GpuTriangle *tri = &s_gpuTriangles[i];
+        unsigned material = tri->material;
+        const Texture *tex = &s_gpuMaterials[material];
+        u32 polygon = tri->polygon;
+        unsigned alpha = (polygon >> 16) & 31;
+        float alphaFloat = alpha / 31.0f;
+        PicaVertex vertex[3];
+        for (unsigned j = 0; j < 3; ++j) {
+            const Vertex *p = &tri->vertex[j];
+            /* Recreate clip-space coordinates so PICA performs the same
+             * perspective division for colors and texture coordinates. */
+            float w = 1.0f / p->w;
+            float px = p->x;
+            if (s_frameStereoActive) px += eye ? tri->shR[j] : tri->shL[j];
+            vertex[j] = (PicaVertex){
+                (px / (s_width / 2.0f) - 1.0f) * w, (p->y / (HEIGHT / 2.0f) - 1.0f) * w,
+                /* After division this gives depth 1 - scale / W. PICA
+                 * interpolates 1/W in screen space, preserving W order. */
+                wBuffer ? depthScale - w : -p->z * w, w,
+                p->s * w * invWidth[material], p->t * w * invHeight[material],
+                p->r * w / 31.0f, p->g * w / 31.0f, p->b * w / 31.0f, alphaFloat,
+            };
+        }
+        /* Keep repeating coordinates nonnegative. Moving an entire
+         * triangle by a whole repeat period preserves perspective and
+         * the DS floor rule for texels at negative coordinates. */
+        if (tex->param & (1u << 16)) {
+            float shift = repeat_shift(vertex[0].s, vertex[1].s, vertex[2].s,
+                                       tex->param & (1u << 18) ? 2.0f : 1.0f);
+            for (unsigned j = 0; j < 3; ++j) vertex[j].s += shift;
+        }
+        if (tex->param & (1u << 17)) {
+            float shift = repeat_shift(vertex[0].t, vertex[1].t, vertex[2].t,
+                                       tex->param & (1u << 19) ? 2.0f : 1.0f);
+            for (unsigned j = 0; j < 3; ++j) vertex[j].t += shift;
+        }
+        int slot = gpuSlots[material];
+        unsigned textureAlpha = PbW2_PicaTextureAlpha(slot);
+        bool translucentDepth = (polygon & (1u << 11)) != 0;
+        unsigned translucentId = translucent_id(polygon);
+        if (textured_decal(tex, polygon)) {
+            /* PICA interpolation agrees at the endpoints. Fractional GX decals
+             * need the software path for their fixed-point color rounding. */
+            if (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL) return false;
+            if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, true, alpha < 31 ? translucentId : 0,
+                                   alpha == 31 || translucentDepth)) return false;
+            continue;
+        }
+        if (!textureAlpha) continue;
+        /* GX truncates the product in five bits. An active alpha test
+         * needs the software result if both factors can be fractional. */
+        if (s_alphaTest && alpha < 31 && (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL)) return false;
+        bool blend = alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL);
+        if (alpha == 31 &&
+            textureAlpha == (PICA_TEX_ALPHA_OPAQUE | PICA_TEX_ALPHA_FRACTIONAL)) {
+            /* Reject alpha zero in the first pass. The opaque pass replaces
+             * full-alpha pixels and resets their stencil even if they drew
+             * in the first pass. */
+            if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, false, translucentId, translucentDepth)
+                || !PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_OPAQUE, false, 0, true)) return false;
+        } else if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, false, blend ? translucentId : 0,
+                                     !blend || translucentDepth)) {
+            return false;
+        }
+    }
+    u32 clear = s_clearColor;
+    u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
+                | (((clear >> 10) & 31) * 255 / 31) << 8 | ((clear >> 16) & 31) * 255 / 31;
+    if (eye == 0 && s_nativeFrame) {
+        lock_display();
+        for (s_nativeDraw = 0; s_nativeDraw < NATIVE_BUFFERS; ++s_nativeDraw) {
+            if (s_nativeDraw != s_nativeDisplayed && s_nativeDraw != s_nativeReader) break;
+        }
+        unlock_display();
+    }
+    PbW2_PicaSetFrameWidth(s_width, eye == 0 && s_nativeFrame ? s_nativeFrames[s_nativeDraw] : NULL);
+    /* A capture frame must read back its own pixels, not the previous
+     * frame's: force this finish synchronous under async readback.
+     * Stereo frames force it too: the async queue holds a single
+     * frame, and an eye pair must publish together at this swap —
+     * async stays in force for flat frames. */
+    PbW2_PicaSetForceSync(s_frameCapture || s_frameStereoActive);
+    if (trace && eye == 0) {
+        Log_Line("GPU", "scene frame %u: %u triangles, %u/%u materials textured (%u transparent), formats=%02x, width=%u%s",
+                 s_sceneSwaps + 1, s_gpuCount, textured, s_gpuMaterialCount, blank, formats, s_width,
+                 s_nativeFrame ? " native" : "");
+    }
+    return PbW2_PicaFinish(color, clearDepth, target);
+}
+
 static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
     if (!s_gpuCount) return false;
     PicaTextureKey textures[GPU_TEXTURES_MAX] = {0};
-    s_nativeFrame = s_width == WIDE_WIDTH && !(reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK);
+    /* Stereo frames render both eyes at DS resolution into the two
+     * drawing buffers: the native frame is a single-viewpoint render
+     * (Build 23's scoped exclusion), so it stays flat-only. */
+    s_nativeFrame = s_width == WIDE_WIDTH && !(reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK) &&
+                    !s_frameStereoActive;
     PicaFrameKey frame = {
         s_gpuCount, s_gpuMaterialCount, s_width, s_alphaRef, s_alphaTest | (s_nativeFrame << 1) | ((swapFlags & 3) << 2),
         s_clearColor, s_clearDepth,
@@ -1172,110 +1471,11 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
         clearDepth = 1.0f - depthScale / clearW;
     }
 
-    if (!PbW2_PicaBegin(s_alphaRef)) return false;
-    int gpuSlots[GPU_TEXTURES_MAX];
-    float invWidth[GPU_TEXTURES_MAX], invHeight[GPU_TEXTURES_MAX];
-    unsigned formats = 0, textured = 0, blank = 0;
-    for (unsigned i = 0; i < s_gpuMaterialCount; ++i) {
-        const Texture *tex = &s_gpuMaterials[i];
-        gpuSlots[i] = -1;
-        /* GX dimensions are powers of two, so their reciprocals are exact. */
-        invWidth[i] = 1.0f / tex->width;
-        invHeight[i] = 1.0f / tex->height;
-        if (tex->format) {
-            PicaTexture image = {tex->width, tex->height, tex->param, tex, gpu_texel, textures[i]};
-            gpuSlots[i] = PbW2_PicaUpload(&image);
-            if (gpuSlots[i] < 0) return false;
-            if (trace) {
-                formats |= 1u << tex->format;
-                ++textured;
-                if (!PbW2_PicaTextureAlpha(gpuSlots[i])) ++blank;
-            }
-        }
-    }
-    for (unsigned i = 0; i < s_gpuCount; ++i) {
-        unsigned material = s_gpuTriangles[i].material;
-        const Texture *tex = &s_gpuMaterials[material];
-        u32 polygon = s_gpuTriangles[i].polygon;
-        unsigned alpha = (polygon >> 16) & 31;
-        float alphaFloat = alpha / 31.0f;
-        PicaVertex vertex[3];
-        for (unsigned j = 0; j < 3; ++j) {
-            const Vertex *p = &s_gpuTriangles[i].vertex[j];
-            /* Recreate clip-space coordinates so PICA performs the same
-             * perspective division for colors and texture coordinates. */
-            float w = 1.0f / p->w;
-            vertex[j] = (PicaVertex){
-                (p->x / (s_width / 2.0f) - 1.0f) * w, (p->y / (HEIGHT / 2.0f) - 1.0f) * w,
-                /* After division this gives depth 1 - scale / W. PICA
-                 * interpolates 1/W in screen space, preserving W order. */
-                wBuffer ? depthScale - w : -p->z * w, w,
-                p->s * w * invWidth[material], p->t * w * invHeight[material],
-                p->r * w / 31.0f, p->g * w / 31.0f, p->b * w / 31.0f, alphaFloat,
-            };
-        }
-        /* Keep repeating coordinates nonnegative. Moving an entire
-         * triangle by a whole repeat period preserves perspective and
-         * the DS floor rule for texels at negative coordinates. */
-        if (tex->param & (1u << 16)) {
-            float shift = repeat_shift(vertex[0].s, vertex[1].s, vertex[2].s,
-                                       tex->param & (1u << 18) ? 2.0f : 1.0f);
-            for (unsigned j = 0; j < 3; ++j) vertex[j].s += shift;
-        }
-        if (tex->param & (1u << 17)) {
-            float shift = repeat_shift(vertex[0].t, vertex[1].t, vertex[2].t,
-                                       tex->param & (1u << 19) ? 2.0f : 1.0f);
-            for (unsigned j = 0; j < 3; ++j) vertex[j].t += shift;
-        }
-        int slot = gpuSlots[material];
-        unsigned textureAlpha = PbW2_PicaTextureAlpha(slot);
-        bool translucentDepth = (polygon & (1u << 11)) != 0;
-        unsigned translucentId = translucent_id(polygon);
-        if (textured_decal(tex, polygon)) {
-            /* PICA interpolation agrees at the endpoints. Fractional GX decals
-             * need the software path for their fixed-point color rounding. */
-            if (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL) return false;
-            if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, true, alpha < 31 ? translucentId : 0,
-                                   alpha == 31 || translucentDepth)) return false;
-            continue;
-        }
-        if (!textureAlpha) continue;
-        /* GX truncates the product in five bits. An active alpha test
-         * needs the software result if both factors can be fractional. */
-        if (s_alphaTest && alpha < 31 && (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL)) return false;
-        bool blend = alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL);
-        if (alpha == 31 &&
-            textureAlpha == (PICA_TEX_ALPHA_OPAQUE | PICA_TEX_ALPHA_FRACTIONAL)) {
-            /* Reject alpha zero in the first pass. The opaque pass replaces
-             * full-alpha pixels and resets their stencil even if they drew
-             * in the first pass. */
-            if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, false, translucentId, translucentDepth)
-                || !PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_OPAQUE, false, 0, true)) return false;
-        } else if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, false, blend ? translucentId : 0,
-                                     !blend || translucentDepth)) {
-            return false;
-        }
-    }
-    u32 clear = s_clearColor;
-    u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
-                | (((clear >> 10) & 31) * 255 / 31) << 8 | ((clear >> 16) & 31) * 255 / 31;
-    if (s_nativeFrame) {
-        lock_display();
-        for (s_nativeDraw = 0; s_nativeDraw < NATIVE_BUFFERS; ++s_nativeDraw) {
-            if (s_nativeDraw != s_nativeDisplayed && s_nativeDraw != s_nativeReader) break;
-        }
-        unlock_display();
-    }
-    PbW2_PicaSetFrameWidth(s_width, s_nativeFrame ? s_nativeFrames[s_nativeDraw] : NULL);
-    /* A capture frame must read back its own pixels, not the previous
-     * frame's: force this finish synchronous under async readback. */
-    PbW2_PicaSetForceSync(s_frameCapture);
-    if (trace) {
-        Log_Line("GPU", "scene frame %u: %u triangles, %u/%u materials textured (%u transparent), formats=%02x, width=%u%s",
-                 s_sceneSwaps + 1, s_gpuCount, textured, s_gpuMaterialCount, blank, formats, s_width,
-                 s_nativeFrame ? " native" : "");
-    }
-    if (!PbW2_PicaFinish(color, clearDepth, s_drawing.color)) return false;
+    if (!render_eye_with_pica(0, s_frameBuffers[0].color, textures, wBuffer, depthScale, clearDepth, trace))
+        return false;
+    if (s_frameStereoActive &&
+        !render_eye_with_pica(1, s_frameBuffers[1].color, textures, wBuffer, depthScale, clearDepth, trace))
+        return false;
     s_previousGpuFrame = true;
     s_previousFrame = frame;
     memcpy(s_previousTextures, textures, s_gpuMaterialCount * sizeof(*textures));
@@ -1286,7 +1486,34 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
 }
 #endif
 
-static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *textureReady) {
+/* The CPU path's draw: while the parallax model is inactive this is
+ * exactly the historical single raster_triangle call on the caller's
+ * vertices. While active, the left eye is rasterized into buffer 0
+ * with the shL shifts and the right eye into buffer 1 with shR; the
+ * drawing pointer is restored before returning, so every other
+ * consumer keeps seeing buffer 0. */
+static void raster_cpu_pair(Vertex a, Vertex b, Vertex c, const Texture *texture, u32 polygon,
+                            const float shL[3], const float shR[3]) {
+    if (!s_frameStereoActive) {
+        raster_triangle(a, b, c, texture, polygon);
+        return;
+    }
+    Vertex la = a, lb = b, lc = c;
+    la.x += shL[0];
+    lb.x += shL[1];
+    lc.x += shL[2];
+    raster_triangle(la, lb, lc, texture, polygon);
+    Vertex ra = a, rb = b, rc = c;
+    ra.x += shR[0];
+    rb.x += shR[1];
+    rc.x += shR[2];
+    s_drawing = &s_frameBuffers[1];
+    raster_triangle(ra, rb, rc, texture, polygon);
+    s_drawing = &s_frameBuffers[0];
+}
+
+static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *textureReady,
+                          const float shL[3], const float shR[3]) {
 #ifdef PBW2_GPU_GEOMETRY
     if (s_gpuFrame) {
         float area = edge(a, b, c.x, c.y);
@@ -1307,7 +1534,7 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
             else if (mode == GX_POLYGONMODE_SHADOW) report_gpu_fallback(GPU_FALLBACK_SHADOW, "shadow polygons");
             else report_gpu_fallback(GPU_FALLBACK_FOG, "fog");
             replay_on_cpu();
-            raster_triangle(a, b, c, texture, s_polygon);
+            raster_cpu_pair(a, b, c, texture, s_polygon, shL, shR);
             return;
         }
         unsigned material = gpu_material(texture);
@@ -1316,6 +1543,12 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
             s_gpuTriangles[i].vertex[0] = a;
             s_gpuTriangles[i].vertex[1] = b;
             s_gpuTriangles[i].vertex[2] = c;
+            s_gpuTriangles[i].shL[0] = shL[0];
+            s_gpuTriangles[i].shL[1] = shL[1];
+            s_gpuTriangles[i].shL[2] = shL[2];
+            s_gpuTriangles[i].shR[0] = shR[0];
+            s_gpuTriangles[i].shR[1] = shR[1];
+            s_gpuTriangles[i].shR[2] = shR[2];
             s_gpuTriangles[i].material = material;
             s_gpuTriangles[i].polygon = s_polygon;
             return;
@@ -1324,7 +1557,7 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
         replay_on_cpu();
     }
 #endif
-    raster_triangle(a, b, c, texture, s_polygon);
+    raster_cpu_pair(a, b, c, texture, s_polygon, shL, shR);
 }
 
 static void submit_triangle(const ClipVertex *a, const ClipVertex *b, const ClipVertex *c) {
@@ -1375,10 +1608,81 @@ static void submit_triangle(const ClipVertex *a, const ClipVertex *b, const Clip
         v->r *= v->w; v->g *= v->w; v->b *= v->w;
     }
     start_frame();
+    /* Stereo parallax (SoulSilver's g3soft model): per-vertex eye
+     * shifts from the post-divide depth — after the viewport
+     * transform above, input[i].z IS zf = 0.5 * (z / w) + 0.5 (0
+     * near, 1 far) and 1 / input[i].w recovers the clip w. Computed
+     * once here so the CPU rasterizer and the PICA batch consume the
+     * same numbers. While the model is inactive the shifts stay
+     * exactly zero and no consumer's behaviour changes. */
+    float shL[12] = {0}, shR[12] = {0};
+    if (s_frameStereoActive) {
+        if (s_frameBattle) {
+            /* Battle lock: parallax 0.25 expressed as an integer
+             * split — the left eye is the reference and the right
+             * eye takes (sd + 1) / 2 px, the same shift stereo_2d
+             * gives the priority-3 backdrop, so battlers sit on
+             * their platforms. FOE DEEPER adds a per-draw offset
+             * from the draw's mean screen x (foe side deeper). SS
+             * rounds the offset to whole pixels per draw; B2W2
+             * submits per triangle, where rounding would seam a
+             * quad's two halves by a pixel at the rounding
+             * boundary, so the offset stays fractional — the float
+             * pipeline carries it exactly. */
+            float base = (float)((s_frameSd + 1) / 2);
+            float meanX = 0.0f;
+            for (unsigned i = 0; i < count; ++i) meanX += input[i].x;
+            meanX /= (float)count;
+            float e = 0.0f;
+            if (s_frameStereo2d == 2) {
+                float t = (meanX - 128.0f) / 48.0f;
+                if (t < -1.0f) t = -1.0f;
+                if (t > 1.0f) t = 1.0f;
+                e = t * (float)(s_frameSd + 1) / 3.0f;
+            }
+            for (unsigned i = 0; i < count; ++i) shR[i] = base + e;
+        } else {
+            float par[12];
+            bool degenerate = false;
+            for (unsigned i = 0; i < count; ++i) {
+                float zf = input[i].z;
+                float wClip = 1.0f / input[i].w;
+                if (wClip < 1e-3f || zf < -0.001f || zf > 1.001f) degenerate = true;
+                float z2 = zf * zf, z4 = z2 * z2;
+                par[i] = 0.3f + 0.7f * z4 * z4;
+            }
+            if (degenerate) {
+                /* One bad vertex flattens the whole triangle to the
+                 * uniform 0.65 parallax so it cannot shear between
+                 * the eyes. */
+                for (unsigned i = 0; i < count; ++i) par[i] = 0.65f;
+            } else if ((s_texture >> 26) & 7) {
+                /* Sprite rule: a small textured quad (<= 64 x 64
+                 * texels) takes one parallax from its feet — the
+                 * lowest vertex on screen — so the sprite cannot
+                 * shear against the ground it stands on. */
+                unsigned texWidth = 8u << ((s_texture >> 20) & 7);
+                unsigned texHeight = 8u << ((s_texture >> 23) & 7);
+                if (texWidth <= 64 && texHeight <= 64) {
+                    unsigned feet = 0;
+                    for (unsigned i = 1; i < count; ++i)
+                        if (input[i].y > input[feet].y) feet = i;
+                    for (unsigned i = 0; i < count; ++i) par[i] = par[feet];
+                }
+            }
+            for (unsigned i = 0; i < count; ++i) {
+                shL[i] = -(float)s_frameSd * par[i];
+                shR[i] = (float)s_frameSd * par[i];
+            }
+        }
+    }
     Texture texture;
     bool textureReady = false;
-    for (unsigned i = 2; i < count; ++i)
-        draw_triangle(input[0], input[i - 1], input[i], &texture, &textureReady);
+    for (unsigned i = 2; i < count; ++i) {
+        const float triL[3] = {shL[0], shL[i - 1], shL[i]};
+        const float triR[3] = {shR[0], shR[i - 1], shR[i]};
+        draw_triangle(input[0], input[i - 1], input[i], &texture, &textureReady, triL, triR);
+    }
 }
 
 static s64 matrix_dot(const MtxFx44 *matrix, const s16 vector[3], unsigned axis) {
@@ -1405,7 +1709,7 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
                 s_vertexColor & 31, (s_vertexColor >> 5) & 31, (s_vertexColor >> 10) & 31};
     /* A strip or quad can submit a vertex more than once. Its clip
      * coordinates are already fixed at emission, so classify it once. */
-    float limit = s_widePrimitive ? 1.25f * v.w : v.w;
+    float limit = clip_limit_x(&v);
     unsigned outside = (v.x < -limit) | ((v.x > limit) << 1)
                      | ((v.y < -v.w) << 2) | ((v.y > v.w) << 3)
                      | ((v.z < -v.w) << 4) | ((v.z > v.w) << 5);
@@ -1523,6 +1827,7 @@ static void publish_swap(u32 flags, bool afterVBlank) {
         s_publishedCapture = false; /* Capture frames force the sync path, so a pending frame is never one. */
         memcpy(s_display, PbW2_PicaResolvedCentre(), s_pendingAsyncWidth * HEIGHT * sizeof(*s_display));
         s_displayHasDepth = false; /* GPU frames never publish depth. */
+        s_displayScene = s_pendingAsyncScene;
         s_publishGeneration++;
         unlock_display();
     }
@@ -1535,6 +1840,13 @@ static void publish_swap(u32 flags, bool afterVBlank) {
 #endif
         apply_edge_colors();
         apply_fog();
+        if (s_frameStereoActive) {
+            /* The right eye's frame takes the same post passes. */
+            s_drawing = &s_frameBuffers[1];
+            apply_edge_colors();
+            apply_fog();
+            s_drawing = &s_frameBuffers[0];
+        }
 #ifdef PBW2_GPU_GEOMETRY
     }
     if (!s_gpuFrame && (s_sceneSwaps < 4 || s_sceneSwaps == 7))
@@ -1555,6 +1867,7 @@ static void publish_swap(u32 flags, bool afterVBlank) {
         s_pendingAsyncWidth = s_width;
         s_pendingAsyncNative = s_nativeFrame;
         s_pendingAsyncNativeDraw = s_nativeDraw;
+        s_pendingAsyncScene = s_frameScene;
     }
 #endif
 #ifdef PBW2_GPU_GEOMETRY
@@ -1567,7 +1880,7 @@ static void publish_swap(u32 flags, bool afterVBlank) {
 #endif
     s_displayWidth = s_width;
     s_publishedCapture = s_frameCapture;
-    memcpy(s_display, s_drawing.color, s_width * HEIGHT * sizeof(*s_display));
+    memcpy(s_display, s_drawing->color, s_width * HEIGHT * sizeof(*s_display));
     /* Stereo depth publish: only CPU Z-buffer frames carry a depth
      * buffer the compositor can grade the per-eye shift with. */
     s_displayHasDepth = s_publishDepth && !s_wBuffer;
@@ -1577,9 +1890,21 @@ static void publish_swap(u32 flags, bool afterVBlank) {
     if (s_displayHasDepth) {
         float ref = software_clear_depth();
         s_displayDepthRef = (ref > 0.0f && ref < 1.5f) ? ref : 1.0f;
-        memcpy(s_displayDepth, s_drawing.depth, s_width * HEIGHT * sizeof(*s_displayDepth));
+        memcpy(s_displayDepth, s_drawing->depth, s_width * HEIGHT * sizeof(*s_displayDepth));
     }
+    s_displayScene = s_frameScene;
     s_publishGeneration++;
+    /* Stereo parallax: publish the right-eye frame rendered with
+     * this frame's triangles, paired with the generation just
+     * minted. A frame whose stereo state was inactive leaves any
+     * older pairing stale by generation, exactly like the replay
+     * frame's. */
+    if (s_frameStereoActive) {
+        memcpy(s_displayRight, s_frameBuffers[1].color, s_width * HEIGHT * sizeof(*s_displayRight));
+        s_xformWidth = s_width;
+        s_xformGeneration = s_publishGeneration;
+        s_xformValid = true;
+    }
     unlock_display();
 #ifdef PBW2_GPU_GEOMETRY
     }
@@ -1596,6 +1921,13 @@ static void publish_swap(u32 flags, bool afterVBlank) {
 #ifdef PBW2_GPU_GEOMETRY
         replayEligible = replayEligible && !s_gpuFrame && !s_reusedFrame;
 #endif
+        /* A frame the parallax transform already rendered per-eye
+         * never needs the replay (the transform is the same
+         * geometry with true per-vertex depth, and it covers GPU
+         * frames the replay cannot touch); suppressing it here is
+         * what makes CompositeStereo's transform > replay
+         * precedence hold at the source. */
+        replayEligible = replayEligible && !s_frameStereoActive;
         PbW2_G3ReplayNotePublish(replayEligible, afterVBlank);
     }
 }
@@ -1849,10 +2181,24 @@ bool PbW2_G3RasterCompositeStereo(u16 *rgb565, const u8 *window, u8 *planes, u16
                                   u16 backdrop, const u16 **native, u32 *ink, int eyeShiftPx) {
     lock_display();
     bool wide;
-    bool replay = eyeShiftPx && s_rightValid && s_rightGeneration == s_publishGeneration &&
+    /* Precedence: parallax transform > record/replay > reprojection.
+     * The transform pair is two true renders (the live frame carries
+     * the left eye's shifts, s_displayRight the right eye's), so
+     * both eyes sample their own render unshifted — the same
+     * consumption shape as the replay branch below. */
+    bool transform = eyeShiftPx && s_xformValid && s_xformGeneration == s_publishGeneration &&
+                     s_xformWidth == s_displayWidth;
+    bool replay = !transform && eyeShiftPx && s_rightValid && s_rightGeneration == s_publishGeneration &&
                   s_rightWidth == s_displayWidth;
     bool hasDepth = s_displayHasDepth;
-    if (replay) {
+    if (transform) {
+        if (eyeShiftPx > 0)
+            wide = composite_body(rgb565, window, planes, rawColors, sides, backdrop, native, ink, 0,
+                                  s_displayRight, s_xformWidth, false);
+        else
+            wide = composite_body(rgb565, window, planes, rawColors, sides, backdrop, native, ink, 0,
+                                  s_display, s_displayWidth, false);
+    } else if (replay) {
         if (eyeShiftPx > 0)
             wide = composite_body(rgb565, window, planes, rawColors, sides, backdrop, native, ink, 0,
                                   s_displayRight, s_rightWidth, false);
@@ -1873,12 +2219,14 @@ bool PbW2_G3RasterCompositeStereo(u16 *rgb565, const u8 *window, u8 *planes, u16
          * frame is replay-ineligible and publishes no depth, so the
          * uniform reprojection ran with nothing in the log to show
          * it.) */
-        int mode = replay ? 2 : (hasDepth ? 1 : 0);
+        int mode = transform ? 3 : (replay ? 2 : (hasDepth ? 1 : 0));
         int mag = eyeShiftPx < 0 ? -eyeShiftPx : eyeShiftPx;
         if (mode != s_stereoLogMode || mag != s_stereoLogMag) {
             s_stereoLogMode = mode;
             s_stereoLogMag = mag;
-            if (mode == 2)
+            if (mode == 3)
+                Log_Line("GX", "stereo path: transform (per-vertex parallax), eye shift +/-%d px", mag);
+            else if (mode == 2)
                 Log_Line("GX", "stereo path: record/replay (true right-eye geometry), projection shift %d px", 2 * mag);
             else if (mode == 1)
                 Log_Line("GX", "stereo path: reprojection (depth-graded), eye shift +/-%d px", mag);
