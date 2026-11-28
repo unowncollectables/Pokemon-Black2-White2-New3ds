@@ -20,6 +20,11 @@ static const char s_temporaryPath[] = PBW2_SAVE_PATH ".tmp";
 extern uint64_t svcGetSystemTick(void);
 static volatile uint32_t s_saveGeneration;
 static volatile uint64_t s_lastWriteTick;
+static volatile bool s_writeInProgress;
+
+bool Save_WriteInProgress(void) {
+    return s_writeInProgress;
+}
 
 uint32_t Save_Generation(void) {
     return s_saveGeneration;
@@ -89,9 +94,11 @@ bool Save_GameWrite(uint32_t offset, const void *data, uint32_t size) {
 
     /* Existing saves keep the game's incremental write ordering. Publish
      * a new file only after its full erased flash and first write are saved. */
+    s_writeInProgress = true;
     bool written = (!newSave || write_erased_flash(file)) && seek_flash(file, offset) &&
                    fwrite(data, 1, size, file) == size && fflush(file) == 0 && fsync(fileno(file)) == 0;
     written = fclose(file) == 0 && written;
+    s_writeInProgress = false;
     if (newSave) {
         if (written) written = rename(s_temporaryPath, s_savePath) == 0;
         if (!written) remove(s_temporaryPath);

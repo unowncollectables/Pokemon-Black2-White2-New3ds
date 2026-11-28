@@ -27,6 +27,9 @@ bool Log_Init(void);
 void Log_Close(void);
 /* Drain the ring buffer to log.txt now. Cold paths only. */
 void Log_Flush(void);
+/* True while a flush is writing to the card. Advisory signal for
+ * background SD users (zone prefetch) to defer their own reads. */
+bool Log_IsFlushing(void);
 /* Flush when the ring is at least half full. Called from overlay
  * loads on the game thread — a moment the game is already reading the
  * card. Build 13 split the time-based drip out of this function (see

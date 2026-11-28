@@ -200,6 +200,7 @@ static const RowDef s_playRows[] = {
 };
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
+    { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
 };
 static const RowDef s_debugRows[] = {
     { "FPS counter", "fps_counter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show the measured presentation rate on the top screen." },
@@ -463,6 +464,11 @@ void Settings_Init(const char *dir) {
     Log_Line("GPU", "async readback: %s (setting gpu_async, LOOK tab)",
              (s_display & DISPLAY_PICA_ASYNC) ? "on" : "off");
 #endif
+    /* Same self-report pattern for zone prefetch (prefetch-audit.md
+     * SS2.3): the toggle takes effect at launch, so the boot line is
+     * what tells a run log which world it is in. */
+    Log_Line("FS", "zone prefetch: %s (setting zone_prefetch, SYSTEM tab)",
+             PbW2_ConfigGetBool("zone_prefetch", false) ? "on" : "off");
 }
 
 bool Settings_FpsCounterOn(void) {

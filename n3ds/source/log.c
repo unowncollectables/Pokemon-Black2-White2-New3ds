@@ -81,6 +81,11 @@ static unsigned s_suppressed;
 static unsigned s_dropped;
 static unsigned s_errors;
 static u64 s_last_flush_tick;
+/* Set only while Log_Flush is inside its fopen/fwrite/fclose section,
+ * so background SD users (the prefetch worker) can stay off the card
+ * while a flush is on it. Advisory by design: a missed overlap costs
+ * one 32 KiB read of contention, never correctness. */
+static volatile bool s_flushing;
 
 static void path_of(char *buf, size_t size, const char *name) {
     snprintf(buf, size, "%s/%s", PBW2_SD_DIR, name);
@@ -159,6 +164,7 @@ void Log_Flush(void) {
         LightLock_Unlock(&s_lock);
         return; /* keep the ring; a later flush can retry */
     }
+    s_flushing = true;
     if (s_dropped) {
         fprintf(fp, "[LOG] %u earlier line(s) dropped (ring overflow)\n", s_dropped);
     }
@@ -183,10 +189,15 @@ void Log_Flush(void) {
         left -= sizeof len + len;
     }
     fclose(fp);
+    s_flushing = false;
     s_head = s_tail = s_used = s_wrap_dead = 0;
     s_dropped = 0;
     s_last_flush_tick = svcGetSystemTick();
     LightLock_Unlock(&s_lock);
+}
+
+bool Log_IsFlushing(void) {
+    return s_flushing;
 }
 
 void Log_SafePoint(void) {

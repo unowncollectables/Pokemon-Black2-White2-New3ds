@@ -50,6 +50,7 @@
 #include "field/weather/field_weather.h"
 #include "gfl/arc.h"
 #ifdef PBW2_N3DS
+#include "fs_prefetch.h"
 #include "g3_raster.h"
 #include "log.h"
 #include "pbw2_follower_feed.h"
@@ -662,6 +663,15 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
      * the follower feed's publication point, so the rasterizer can
      * classify the frames this update produces as field frames. */
     PbW2_G3RasterNoteFieldFrame();
+    /* Zone prefetch (prefetch-audit.md SS2.1): note the zone at the
+     * same publication point — the first field frame after any
+     * Field_Create carries the new zone, so walking transitions and
+     * warps are both covered — and adopt staged blocks on this
+     * per-field-frame cadence. Publish-only, like the follower feed:
+     * no game state is written. Both calls are inert while the
+     * feature's toggle is off. */
+    PbW2_PrefetchNoteZone(field->zoneId);
+    PbW2_FsPrefetchAdopt();
 #endif
     Field_UpdateGimmick(field);
     FieldEffects_Update(field->fieldEffects);

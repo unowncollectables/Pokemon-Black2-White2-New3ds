@@ -23,6 +23,7 @@
 #include "system/main.h"
 
 #ifdef PBW2_N3DS
+#include "fs_prefetch.h"
 #include "g3_raster.h"
 #include "log.h"
 #endif
@@ -70,12 +71,19 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
     profile.render += finish - transferEnd;
     ++profile.samples;
     if (finish - profile.start >= OS_MilliSecondsToTicks(4000)) {
-        Log_Line("PERF2", "main-loop %u samples avg us: update=%u submit=%u wait+irq=%u transfers=%u render=%u",
+        /* Fill accounting for the same window (find #5's instrument):
+         * how many content-cache fills hit the card and what their
+         * fseek+fread time totalled, so a PERF2 window can split
+         * SD stall from game CPU inside update=. */
+        u32 fillCount = 0, fillUsec = 0;
+        PbW2_FsTakeFillStats(&fillCount, &fillUsec);
+        Log_Line("PERF2", "main-loop %u samples avg us: update=%u submit=%u wait+irq=%u transfers=%u render=%u fills=%u fillms=%u",
                  profile.samples, (unsigned)(OS_TicksToMicroSeconds(profile.update) / profile.samples),
                  (unsigned)(OS_TicksToMicroSeconds(profile.submit) / profile.samples),
                  (unsigned)(OS_TicksToMicroSeconds(profile.wait) / profile.samples),
                  (unsigned)(OS_TicksToMicroSeconds(profile.transfers) / profile.samples),
-                 (unsigned)(OS_TicksToMicroSeconds(profile.render) / profile.samples));
+                 (unsigned)(OS_TicksToMicroSeconds(profile.render) / profile.samples),
+                 fillCount, fillUsec / 1000);
         profile.update = profile.submit = profile.wait = profile.transfers = profile.render = 0;
         profile.samples = 0;
     }

@@ -5,6 +5,7 @@
 #include "fps_overlay.h"
 #include "host.h"
 #include "input.h"
+#include "fs_prefetch.h"
 #include "io_thread.h"
 #include "log.h"
 #include "pbw2_port.h"
@@ -198,6 +199,11 @@ int main(int argc, char **argv) {
     Input_Init();
     Audio_Start();
     Io_Start();
+    /* Zone prefetch: starts its worker only when the zone_prefetch
+     * config key is on (read inside); off means no thread, no
+     * allocations, nothing. Before the game thread starts, so the
+     * worker's table load never races a fill. */
+    PbW2_PrefetchStart();
     NitroHost_Init();
     Log_Line("3DS", "nitrofs %s", NitroHost_Nitrofs() ? "a/0/0/2 open" : "not staged");
 #if defined(PBW2_LINK_GAME)

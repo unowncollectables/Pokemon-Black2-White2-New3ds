@@ -20,5 +20,9 @@ bool Save_GameWrite(uint32_t offset, const void *data, uint32_t size);
  * hook is ever identified, it can feed the same pair. */
 uint32_t Save_Generation(void);
 uint64_t Save_LastWriteTick(void);
+/* True while Save_GameWrite is on the card. Together with
+ * Save_LastWriteTick this is the save gate for background SD users
+ * (zone prefetch): not writing now, and not within the last 10 s. */
+bool Save_WriteInProgress(void);
 
 #endif
