@@ -59,8 +59,11 @@
  * sequence; a track that hits one stops instead of desyncing), no
  * ADSR envelope is implemented for sampled notes too (the same
  * curve the PSG/noise synth bakes into its buffers, stepped on
- * the tick and applied through the channel volume),
- * no modulation or portamento. Sampled notes follow track pitch and
+ * the tick and applied through the channel volume).
+ * Modulation (LFO) and portamento are implemented for sampled
+ * notes with the driver's own constants (see the FSS block below
+ * seq_sample_speed); the sustain byte converts through the
+ * driver's square-law table (round 2). Sampled notes follow track pitch and
  * pitch-bend changes. PSG/noise uses the pitch at note-on. */
 
 #define SEQ_SLOTS 32
@@ -128,13 +131,16 @@
  * in one tick). The attack multiplier for a byte is recovered
  * from its cycle count so the geometric approach completes
  * within 0.05 dB of full at the charted tick.
- * The sustain byte converts through the SDK's own volume table
- * (SNDi_DecibelTable, tenths of a dB, x128 into driver units) —
- * the same conversion every other gain stage in
- * seq_final_volume uses; byte 0 is the table's silence sentinel
- * and maps to the floor. This makes sustain gains land within
- * ~0.3 dB of the old s/127 model, so the swap changes envelope
- * SHAPES and TIMES, not the mix's sustain balance. */
+ * The sustain byte converts through the driver's own sustain
+ * table (s_seqSustainSquareDb below), NOT the SDK volume table.
+ * Round 1 shipped SNDi_DecibelTable here; round 2
+ * (audio-round2.md) proved that left sustained notes up to
+ * +22.1 dB too hot, because the driver's sustain law is the
+ * SQUARE of its volume law: sustain gain = volume gain squared.
+ * Because decay falls toward the sustain level, the wrong table
+ * also parked decay early at the too-hot level; the fix restores
+ * both the hold level and the decay shape. Byte 0 is silence in
+ * both laws and keeps its special case below. */
 #define SEQ_ENV_TICK_SECONDS (174592.0f / 33513982.0f)
 #define SEQ_ENV_AMP_RANGE 92544.0f /* 723 * 128 */
 #define SEQ_ENV_ATTACK_DONE (-64.0f) /* 0.05 dB below full */
@@ -177,6 +183,37 @@ static const u32 s_envFallCycles[128] = {
     72, 60, 48, 36, 24, 12, 6, 1,
 };
 
+/* The driver's sustain conversion: DECIBEL_SQUARE_TABLE from
+ * VGMTrans's NDSInstrSet.cpp (zlib license; see
+ * n3ds/THIRD_PARTY.md), transcribed verbatim — tenths of a dB
+ * for sustain bytes 0..127. It equals max(2 x SNDi_DecibelTable,
+ * -481) to within 0.2 dB at every byte >= 9 (verified against
+ * the in-tree SDK table in the round-2 audit). FSS's Cnv_Sust
+ * (fincs' FeOS Sound System, from a disassembly of the driver)
+ * agrees at every byte >= 9 and continues the same 2x curve
+ * unclamped for bytes 1..8 (down to -72.2 dB) where this table
+ * clamps at -48.1 dB; either way those bytes sustain at or
+ * below -48 dB. Byte 0 is not read from the table: seq_env_init
+ * maps it to the silence floor, as before. */
+static const s16 s_seqSustainSquareDb[128] = {
+    -481, -480, -480, -480, -480, -480, -480, -480,
+    -480, -460, -442, -425, -410, -396, -383, -371,
+    -360, -349, -339, -330, -321, -313, -305, -297,
+    -289, -282, -276, -269, -263, -257, -251, -245,
+    -239, -234, -229, -224, -219, -214, -210, -205,
+    -201, -196, -192, -188, -184, -180, -176, -173,
+    -169, -165, -162, -158, -155, -152, -149, -145,
+    -142, -139, -136, -133, -130, -127, -125, -122,
+    -119, -116, -114, -111, -109, -106, -103, -101,
+    -99, -96, -94, -91, -89, -87, -85, -82,
+    -80, -78, -76, -74, -72, -70, -68, -66,
+    -64, -62, -60, -58, -56, -54, -52, -50,
+    -49, -47, -45, -43, -42, -40, -38, -36,
+    -35, -33, -31, -30, -28, -27, -25, -23,
+    -22, -20, -19, -17, -16, -14, -13, -11,
+    -10, -8, -7, -6, -4, -3, -1, 0,
+};
+
 enum {
     SEQ_ENV_ATTACK = 0,
     SEQ_ENV_DECAY,
@@ -199,7 +236,7 @@ static void seq_env_init(SeqEnv *env, int attack, int decay, int sustain, int re
     env->decRate = SEQ_ENV_AMP_RANGE / (float)s_envFallCycles[decay & 127];
     env->relRate = SEQ_ENV_AMP_RANGE / (float)s_envFallCycles[release & 127];
     env->susAmp = sustain == 0 ? -SEQ_ENV_AMP_RANGE
-                               : (float)SNDi_DecibelTable[sustain & 127] * 128.0f;
+                               : (float)s_seqSustainSquareDb[sustain & 127] * 128.0f;
     if (atkCycles == 0) {
         /* Attack byte 127: the charted time is 0 — full level at
          * note-on, straight into the decay phase. */
@@ -278,6 +315,27 @@ typedef struct {
     float envTickAcc, releaseSeconds, envLevel;
     u32 releaseEndTick;
     bool enveloped, releasing;
+    /* Modulation (LFO) and portamento state, latched from the
+     * track at note-on like the driver's channels (see the FSS
+     * block below seq_sample_speed). modPitch/modPan/modVolMul are
+     * the current terms the tick step computed; appliedVolMul /
+     * appliedModPan / dynPitch remember what the channel was last
+     * told, so the tick step only writes on change. */
+    u16 modCounter;  /* 15-bit LFO phase */
+    u16 modDelayCnt; /* driver ticks since note-on, vs modDelay */
+    u8 modDepth, modSpeed, modType, modRange;
+    u16 modDelay;
+    u32 modGen; /* track modGen at latch time */
+    int modPitch;     /* type 0 term, 1/64 semitones */
+    int modPan;       /* type 2 term, pan units */
+    float modVolMul;  /* type 1 term as a gain multiplier */
+    float appliedVolMul;
+    int appliedModPan;
+    int sweepPitch;   /* glide offset at note-on, 1/64 semitones */
+    int sweepOffset;  /* current glide offset, 1/64 semitones */
+    u32 sweepLen, sweepCnt;
+    BOOL manualSweep; /* sweepLen counts sequence ticks, not driver ticks */
+    int dynPitch;     /* last pitch total written to the channel */
     BOOL active;
 } SeqNote;
 
@@ -298,7 +356,13 @@ typedef struct {
     BOOL noteWait;   /* 0xC7, advance by note length when enabled */
     BOOL tie;      /* 0xC8 */
     u8 attack, decay, sustain, release; /* 0xD0-0xD3 */
-    u8 modDepth, modSpeed, modType, modRange; /* 0xCA-0xCD, stored */
+    u8 modDepth, modSpeed, modType, modRange; /* 0xCA-0xCD */
+    u16 modDelay;  /* 0xE0, in driver ticks */
+    u32 modGen;    /* bumped by 0xCA-0xCD / 0xE0 and the API setters */
+    BOOL portamento; /* the driver's PortamentoBit: 0xC9/0xCE/0xE3 */
+    u8 portaTime;    /* 0xCF */
+    s16 sweepPitch;  /* 0xE3, 1/64 semitones */
+    int portaKey;    /* key the next note glides from (incl. transpose) */
     s16 pitch;     /* SetTrackPitch, 64 units per semitone */
     u32 callStack[SEQ_CALL_DEPTH];
     u8 callDepth;
@@ -731,10 +795,15 @@ static void seq_apply_note_volume(SeqSlot *slot, SeqTrack *track, SeqNote *note)
     if (!note->wave) return;
     volume = seq_final_volume(slot, track, note->velocity);
     if (note->enveloped) {
-        int scaled = (int)((float)(volume & 127) * note->envLevel + 0.5f);
+        /* The type-1 (volume) LFO term multiplies in with the
+         * envelope gain — the driver adds its tenths-of-a-dB term
+         * to the channel's volume sum, which is the same product
+         * in this linear domain. */
+        int scaled = (int)((float)(volume & 127) * note->envLevel * note->modVolMul + 0.5f);
         if (scaled > 127) scaled = 127;
         volume = (volume & ~127) | scaled;
     }
+    note->appliedVolMul = note->modVolMul;
     NNS_SndWaveOutSetVolume(note->wave, volume);
 }
 
@@ -745,7 +814,8 @@ static int seq_note_pan(const SeqTrack *track, unsigned instrumentPan) {
 static void seq_update_track_pan(SeqTrack *track) {
     for (unsigned i = 0; i < SEQ_TRACK_NOTES; ++i) {
         SeqNote *note = &track->notes[i];
-        if (note->active && note->wave) WaveOut_SetPan(note->wave, seq_note_pan(track, note->instrumentPan));
+        if (note->active && note->wave)
+            WaveOut_SetPan(note->wave, seq_note_pan(track, note->instrumentPan) + note->modPan);
     }
 }
 
@@ -799,12 +869,151 @@ static int seq_sample_speed(int pitch) {
     return (int)(32768.0f * powf(2.0f, (float)pitch / (12 * 64)));
 }
 
+/* ---- Modulation (LFO) and portamento ----
+ * Round 2 (audio-round2.md) proved these were parsed and never
+ * applied: 0xCA-0xCD sat stored on the track, 0xC9/0xCE/0xCF were
+ * no-op breaks, 0xE0 was read and discarded. The model and every
+ * constant below come from fincs' FeOS Sound System (FSS), the
+ * public reverse engineering of the Nitro sound driver obtained
+ * from a disassembly of it, as carried by CyberBotX's in_xsf
+ * SSEQPlayer (Snd_UpdChannel / Track / Snd_Timer; see
+ * n3ds/THIRD_PARTY.md):
+ *  - The LFO is per channel in the driver: parameters are copied
+ *    from the track at note-on, the phase (15-bit, 0..0x7FFF) and
+ *    the delay counter reset there, and a mid-note parameter
+ *    change re-copies the values without touching the phase.
+ *  - Per driver tick (~5.21 ms, the same tick the envelope steps
+ *    on): if the delay counter has not reached modDelay, it
+ *    increments and no modulation is produced (the phase does NOT
+ *    advance during the delay). Otherwise the term is
+ *    Cnv_Sine(phase >> 8) * modRange * modDepth, scaled by type:
+ *    pitch (0) >> 8 in 1/64 semitones, volume (1) (x * 60) >> 14
+ *    in tenths of a dB, pan (2) >> 8 in pan units. The phase then
+ *    advances by modSpeed << 6, wrapping at 0x8000 — an LFO rate
+ *    of modSpeed * 0.375 Hz (the default speed 16 is ~6 Hz).
+ *  - Portamento: at note-on, if the track's portamento bit is
+ *    set, the channel's sweep starts at the track's 0xE3 sweep
+ *    pitch + (previous key - new key) * 64 (1/64 semitones) and
+ *    decays linearly to zero over sweepLen: the note's length in
+ *    sequence ticks when portaTime is 0 (counted per sequence
+ *    tick), else (|sweep| * portaTime^2) >> 11 driver ticks.
+ *    The previous key is the last note's key on the track (60 at
+ *    track start); 0xC9 overrides it and sets the bit.
+ * Everything advances only from the audio thread's tick
+ * accounting (seq_envelope_step / seq_advance), never from a
+ * frame path — the standing audio-clock rule. Synth (PSG/noise)
+ * notes share the state transitions (portaKey advances at every
+ * note-on, as in the driver) but, like pitch bend, the terms do
+ * not reach sounding synth voices: their pitch is fixed at
+ * note-on by design (see the header comment). */
+
+/* Cnv_Sine from FSS (common.h): quarter-wave table, peak 127,
+ * quadrant-folded for arguments 0..127. */
+static const s8 s_seqSineLut[33] = {
+    0, 6, 12, 19, 25, 31, 37, 43, 49, 54, 60, 65, 71, 76, 81, 85, 90,
+    94, 98, 102, 106, 109, 112, 115, 117, 120, 122, 123, 125, 126, 126, 127, 127,
+};
+
+static int seq_cnv_sine(int arg) {
+    if (arg < 33) return s_seqSineLut[arg];
+    if (arg < 66) return s_seqSineLut[66 - arg];
+    if (arg < 99) return -s_seqSineLut[arg - 66];
+    return -s_seqSineLut[132 - arg];
+}
+
+static int seq_sweep_offset(const SeqNote *note) {
+    if (note->sweepPitch == 0 || note->sweepLen == 0 || note->sweepCnt > note->sweepLen) return 0;
+    return (int)((s64)note->sweepPitch * (s64)(note->sweepLen - note->sweepCnt) /
+                 (s64)note->sweepLen);
+}
+
+/* Note-on setup for the LFO and the glide (the driver's NoteOn +
+ * UpdatePorta): latch the track's modulation parameters, reset
+ * phase and delay, compute the sweep from the previous key, then
+ * remember this note's key for the next one. */
+static void seq_note_start_mod(SeqTrack *track, SeqNote *voice, u32 durationTicks) {
+    voice->modCounter = 0;
+    voice->modDelayCnt = 0;
+    voice->modDepth = track->modDepth;
+    voice->modSpeed = track->modSpeed;
+    voice->modType = track->modType;
+    voice->modRange = track->modRange;
+    voice->modDelay = track->modDelay;
+    voice->modGen = track->modGen;
+    voice->modPitch = 0;
+    voice->modPan = 0;
+    voice->modVolMul = 1.0f;
+    voice->appliedVolMul = 1.0f;
+    voice->appliedModPan = 0;
+    voice->sweepPitch = track->sweepPitch;
+    voice->sweepCnt = 0;
+    voice->manualSweep = FALSE;
+    voice->sweepLen = 0;
+    voice->sweepOffset = 0;
+    if (track->portamento) {
+        voice->sweepPitch += (track->portaKey - voice->key) * 64;
+        if (track->portaTime == 0) {
+            voice->sweepLen = durationTicks;
+            voice->manualSweep = TRUE;
+        } else {
+            u32 mag = voice->sweepPitch < 0 ? (u32)-voice->sweepPitch : (u32)voice->sweepPitch;
+            voice->sweepLen = (u32)(((u64)mag * (u32)track->portaTime * (u32)track->portaTime) >> 11);
+        }
+        voice->sweepOffset = seq_sweep_offset(voice);
+    }
+    track->portaKey = voice->key;
+}
+
+/* One driver tick of the LFO and the (non-manual) sweep for one
+ * note. Computes the current terms into the note; the caller
+ * applies them. Manual sweeps count in seq_advance instead. */
+static void seq_mod_step(SeqTrack *track, SeqNote *note) {
+    bool modulating;
+    if (note->modGen != track->modGen) {
+        /* Mid-note parameter change: re-copy the values only —
+         * the phase and delay counter keep running (FSS UpdateMod). */
+        note->modDepth = track->modDepth;
+        note->modSpeed = track->modSpeed;
+        note->modType = track->modType;
+        note->modRange = track->modRange;
+        note->modDelay = track->modDelay;
+        note->modGen = track->modGen;
+    }
+    modulating = note->modDepth != 0;
+    if (modulating && note->modDelayCnt < note->modDelay) {
+        ++note->modDelayCnt;
+        modulating = false;
+    }
+    note->modPitch = 0;
+    note->modPan = 0;
+    note->modVolMul = 1.0f;
+    if (modulating) {
+        int param = seq_cnv_sine(note->modCounter >> 8) * (int)note->modRange * (int)note->modDepth;
+        u32 counter;
+        switch (note->modType) {
+        case 0: note->modPitch = param >> 8; break;
+        case 1: note->modVolMul = powf(10.0f, (float)((param * 60) >> 14) / 200.0f); break;
+        case 2: note->modPan = param >> 8; break;
+        default: break;
+        }
+        counter = (u32)note->modCounter + ((u32)note->modSpeed << 6);
+        while (counter >= 0x8000) counter -= 0x8000;
+        note->modCounter = (u16)counter;
+    }
+    note->sweepOffset = seq_sweep_offset(note);
+    if (!note->manualSweep && note->sweepPitch != 0 && note->sweepLen != 0 &&
+        note->sweepCnt <= note->sweepLen)
+        ++note->sweepCnt;
+}
+
 static void seq_update_track_pitch(SeqTrack *track) {
     int pitch = seq_track_pitch(track);
     for (unsigned i = 0; i < SEQ_TRACK_NOTES; ++i) {
         SeqNote *note = &track->notes[i];
         if (note->active && note->wave && note->sampled) {
-            NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(note->samplePitch + pitch));
+            int total = note->samplePitch + pitch + note->modPitch + note->sweepOffset;
+            note->dynPitch = total;
+            NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(total));
         }
     }
 }
@@ -871,7 +1080,8 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
     return samples;
 }
 
-static bool seq_continue_tied_note(SeqSlot *slot, int trackIdx, int note, int velocity) {
+static bool seq_continue_tied_note(SeqSlot *slot, int trackIdx, int note, int velocity,
+                                   u32 duration) {
     SeqTrack *track = &slot->tracks[trackIdx];
     for (int i = 0; i < SEQ_TRACK_NOTES; ++i) {
         SeqNote *voice = &track->notes[i];
@@ -885,9 +1095,16 @@ static bool seq_continue_tied_note(SeqSlot *slot, int trackIdx, int note, int ve
         voice->key = key;
         voice->note = (u8)note;
         voice->velocity = (u8)velocity;
+        /* A tie continuation is a note-on in the driver (NoteOnTie):
+         * the LFO restarts and, with portamento on, the voice glides
+         * from the previous key instead of jumping. */
+        seq_note_start_mod(track, voice, duration);
         if (voice->wave) {
+            int total = voice->samplePitch + seq_track_pitch(track) + voice->modPitch +
+                        voice->sweepOffset;
             s_channels[voice->dsCh].priority = track->priority;
-            NNS_SndWaveOutSetSpeed(voice->wave, seq_sample_speed(voice->samplePitch + seq_track_pitch(track)));
+            voice->dynPitch = total;
+            NNS_SndWaveOutSetSpeed(voice->wave, seq_sample_speed(total));
             seq_apply_note_volume(slot, track, voice);
         }
         ++slot->noteCount;
@@ -933,7 +1150,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         ++slot->gatedNotes;
         return;
     }
-    if (track->tie && seq_continue_tied_note(slot, trackIdx, note, velocity)) return;
+    if (track->tie && seq_continue_tied_note(slot, trackIdx, note, velocity, duration)) return;
     /* Retrigger the same pitch on this track. */
     for (i = 0; i < SEQ_TRACK_NOTES; ++i) {
         if (track->notes[i].active && track->notes[i].note == (u8)note) seq_note_off(slot, trackIdx, i);
@@ -1016,6 +1233,20 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         seq_env_init(&voice->env, wave.attack, wave.decay, wave.sustain, wave.release);
         voice->envLevel = seq_env_gain(voice->env.amp);
     }
+    /* LFO/portamento note-on setup (all note kinds, as in the
+     * driver — the track's portaKey advances even for synth notes;
+     * only sampled voices sound the terms). The channel starts at
+     * the sweep's initial offset, not the bare key. If the channel
+     * allocation below fails, portaKey is restored: in the driver
+     * a note that never gets a channel never becomes the glide
+     * origin. */
+    int prevPortaKey = track->portaKey;
+    seq_note_start_mod(track, voice, duration);
+    if (voice->sampled) {
+        int total = samplePitch + seq_track_pitch(track) + voice->sweepOffset;
+        speed = seq_sample_speed(total);
+        voice->dynPitch = total;
+    }
     if (!Audio_IsNdspReady()) {
         /* Track timing still advances in the absence of a DSP. */
         if (!s_ndspDownLogged) {
@@ -1027,6 +1258,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     }
     waveOut = seq_alloc_channel(slot, trackIdx, freeIdx, track->priority);
     if (!waveOut) {
+        track->portaKey = prevPortaKey;
         slot->channelUnavailable++;
         slot->droppedNotes++;
         return;
@@ -1036,6 +1268,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         NNS_SndWaveOutFreeChannel(waveOut);
         s_channels[voice->dsCh].inUse = FALSE;
         voice->dsCh = -1;
+        track->portaKey = prevPortaKey;
         slot->queueFailed++;
         slot->droppedNotes++;
         return;
@@ -1171,13 +1404,16 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
             case 0xC6: track->priority = v; break;
             case 0xC7: track->noteWait = v != 0; break;
             case 0xC8: seq_set_tie(slot, trackIdx, v != 0); break;
-            case 0xC9: break; /* portamento control */
-            case 0xCA: track->modDepth = v; break;
-            case 0xCB: track->modSpeed = v; break;
-            case 0xCC: track->modType = v; break;
-            case 0xCD: track->modRange = v; break;
-            case 0xCE: break; /* portamento on/off */
-            case 0xCF: break; /* portamento time */
+            case 0xC9: /* portamento key: sets the glide origin AND the bit */
+                track->portaKey = (int)v + track->transpose;
+                track->portamento = TRUE;
+                break;
+            case 0xCA: track->modDepth = v; track->modGen++; break;
+            case 0xCB: track->modSpeed = v; track->modGen++; break;
+            case 0xCC: track->modType = v; track->modGen++; break;
+            case 0xCD: track->modRange = v; track->modGen++; break;
+            case 0xCE: track->portamento = v != 0; break;
+            case 0xCF: track->portaTime = v; break;
             case 0xD0: track->attack = v & 127; break;
             case 0xD1: track->decay = v & 127; break;
             case 0xD2: track->sustain = v & 127; break;
@@ -1203,7 +1439,15 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
         if (op == 0xE0 || op == 0xE1 || op == 0xE3) {
             u16 v = seq_rd16(p + 1);
             track->pos += 3;
-            if (op == 0xE1) slot->tempo = v ? v : 120; /* TEMPO */
+            if (op == 0xE0) { /* MODULATION DELAY, in driver ticks */
+                track->modDelay = v;
+                track->modGen++;
+            } else if (op == 0xE1) {
+                slot->tempo = v ? v : 120; /* TEMPO */
+            } else { /* 0xE3 SWEEP PITCH: sets the sweep AND the bit */
+                track->sweepPitch = (s16)v;
+                track->portamento = TRUE;
+            }
             continue;
         }
         if (op == 0xFF) {
@@ -1282,6 +1526,13 @@ static void seq_advance(SeqSlot *slot, float ticks) {
             SeqTrack *track = &slot->tracks[t];
             for (n = 0; n < SEQ_TRACK_NOTES; ++n) {
                 SeqNote *note = &track->notes[n];
+                /* Manual portamento sweeps (portaTime 0) count
+                 * sequence ticks, as the driver's Length flag does —
+                 * one per tick elapsed in this step. */
+                if (note->active && note->manualSweep && note->sweepCnt < note->sweepLen) {
+                    u32 next = note->sweepCnt + step;
+                    note->sweepCnt = next > note->sweepLen ? note->sweepLen : next;
+                }
                 if (!note->active || note->held || slot->tick < note->endTick) continue;
                 if (note->enveloped && !note->releasing && note->releaseSeconds > 0.0f) {
                     /* Gate end: enter the release phase. The voice
@@ -1375,12 +1626,28 @@ static void seq_envelope_step(SeqSlot *slot, float dt) {
                     seq_note_off(slot, t, n);
                     break;
                 }
+                seq_mod_step(track, note);
             }
             if (!note->active) continue;
             gain = seq_env_gain(note->env.amp);
-            if (gain != note->envLevel) {
+            if (gain != note->envLevel || note->modVolMul != note->appliedVolMul) {
                 note->envLevel = gain;
                 seq_apply_note_volume(slot, track, note);
+            }
+            /* The LFO pitch term, the glide and the LFO pan term
+             * ride the same audio-clock ticks as the envelope. */
+            {
+                int total = note->samplePitch + seq_track_pitch(track) + note->modPitch +
+                            note->sweepOffset;
+                if (total != note->dynPitch) {
+                    note->dynPitch = total;
+                    NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(total));
+                }
+                if (note->modType == 2 && note->modPan != note->appliedModPan) {
+                    note->appliedModPan = note->modPan;
+                    WaveOut_SetPan(note->wave,
+                                   seq_note_pan(track, note->instrumentPan) + note->modPan);
+                }
             }
         }
     }
@@ -1616,6 +1883,13 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
         tr->pan = 64;
         tr->bendRange = 2;
         tr->priority = 64;
+        /* The driver's track-clear defaults (FSS Track_ClearState):
+         * modulation speed 16, range 1, glide origin key 60; depth,
+         * type, delay, portaTime, sweep pitch and the portamento
+         * bit all start at 0 from the slot memset. */
+        tr->modSpeed = 16;
+        tr->modRange = 1;
+        tr->portaKey = 60;
         for (n = 0; n < SEQ_TRACK_NOTES; ++n) tr->notes[n].dsCh = -1;
     }
     /* Rebind the handle (the old sequence on it, if any, keeps playing
@@ -1834,7 +2108,10 @@ void NNS_SndPlayerSetTrackModDepth(NNSSndHandle *handle, u16 trackBitMask, int v
         return;
     }
     for (t = 0; t < SEQ_TRACKS; ++t) {
-        if (trackBitMask & (1u << t)) slot->tracks[t].modDepth = (u8)value;
+        if (trackBitMask & (1u << t)) {
+            slot->tracks[t].modDepth = (u8)value;
+            slot->tracks[t].modGen++;
+        }
     }
     LightLock_Unlock(&s_seqLock);
 }
@@ -1849,7 +2126,10 @@ void NNS_SndPlayerSetTrackModSpeed(NNSSndHandle *handle, u16 trackBitMask, int v
         return;
     }
     for (t = 0; t < SEQ_TRACKS; ++t) {
-        if (trackBitMask & (1u << t)) slot->tracks[t].modSpeed = (u8)value;
+        if (trackBitMask & (1u << t)) {
+            slot->tracks[t].modSpeed = (u8)value;
+            slot->tracks[t].modGen++;
+        }
     }
     LightLock_Unlock(&s_seqLock);
 }
