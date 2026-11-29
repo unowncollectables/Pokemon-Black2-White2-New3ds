@@ -49,6 +49,9 @@ typedef struct {
 #ifdef PBW2_GPU_GEOMETRY
 enum { NATIVE_BUFFERS = 3 };
 static u16 s_nativeFrames[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
+static u8 s_nativeAlpha[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
+static u8 s_drawAlpha[2][MAX_PIXELS], s_displayAlpha[2][MAX_PIXELS];
+static bool s_hasAlpha[2];
 static unsigned s_nativeDisplayed, s_nativeDraw;
 static unsigned s_nativeReader = NATIVE_BUFFERS;
 static bool s_nativeFrame, s_haveNative;
@@ -344,6 +347,7 @@ void PbW2_G3RasterReset(void) {
     s_displayScene = PBW2_G3_SCENE_OTHER;
 #ifdef PBW2_GPU_GEOMETRY
     s_haveNative = false;
+    s_hasAlpha[0] = s_hasAlpha[1] = false;
     s_previousGpuFrame = false;
 #endif
     unlock_display();
@@ -529,6 +533,9 @@ void PbW2_G3RasterPublishReplay(void) {
     apply_edge_colors();
     apply_fog();
     lock_display();
+#ifdef PBW2_GPU_GEOMETRY
+    s_hasAlpha[1] = false;
+#endif
     s_rightWidth = s_width;
     memcpy(s_displayRight, s_drawing->color, s_width * HEIGHT * sizeof(*s_displayRight));
     s_rightGeneration = s_publishGeneration;
@@ -1173,6 +1180,96 @@ static u32 range_revision(const TextureSlot *slots, unsigned bankSize, unsigned 
     return latest;
 }
 
+/* Content validation for the derived key (Build 30). The revision
+ * stamps above prove "a noted write touched this span"; they cannot
+ * prove the bytes are what the stamp claims, because noting is a
+ * convention every writer must remember (PbW2_VramMap hands out raw
+ * writable pointers into the texture arrays). Platinum's GetTextureImpl
+ * answers the same distrust by comparing raw bytes; here the key
+ * itself becomes content-bearing: FNV-1a hashes of exactly the spans
+ * revision[0]/[1]/[2] cover ride in the previously unused slots
+ * revision[4] (texel + COMP4x4 descriptor bytes) and revision[5]
+ * (palette bytes), so the PICA upload hit test, the frame-reuse
+ * compare and the material compare all validate content with no
+ * consumer change. The hash only has to be a deterministic function
+ * of the bytes within this process: chunk boundaries derive from the
+ * texture address and bank mapping, both already in the key. Cost is
+ * bounded by the referenced spans (word-stepped), once per material
+ * per publish -- never per triangle. */
+static u32 span_hash(u32 hash, const u8 *p, unsigned bytes) {
+    while (bytes && ((uintptr_t)p & 3)) {
+        hash = (hash ^ *p++) * 16777619u;
+        --bytes;
+    }
+    while (bytes >= 4) {
+        u32 word;
+        memcpy(&word, p, 4);
+        hash = (hash ^ word) * 16777619u;
+        p += 4;
+        bytes -= 4;
+    }
+    while (bytes) {
+        hash = (hash ^ *p++) * 16777619u;
+        --bytes;
+    }
+    return hash;
+}
+
+static u32 span_hash_zero(u32 hash, unsigned bytes) {
+    while (bytes--) hash *= 16777619u;
+    return hash;
+}
+
+/* range_revision's walk, hashing the bytes texture_byte would sample:
+ * the OR of every bank mapped into the slot. */
+static u32 range_hash(const TextureSlot *slots, unsigned bankSize, unsigned count,
+                      unsigned address, unsigned size, u32 hash) {
+    while (size && address / bankSize < count) {
+        unsigned slot = address / bankSize;
+        unsigned offset = address % bankSize;
+        unsigned chunk = bankSize - offset;
+        if (chunk > size) chunk = size;
+        const TextureSlot *s = &slots[slot];
+        if (s->bank[0] && !s->bank[1]) {
+            hash = span_hash(hash, s->bank[0] + offset, chunk);
+        } else if (s->bank[0]) {
+            for (unsigned i = 0; i < chunk; ++i) {
+                u8 value = s->bank[0][offset + i];
+                for (unsigned bank = 1; bank < 4 && s->bank[bank]; ++bank) value |= s->bank[bank][offset + i];
+                hash = (hash ^ value) * 16777619u;
+            }
+        } else {
+            hash = span_hash_zero(hash, chunk);
+        }
+        address += chunk;
+        size -= chunk;
+    }
+    return hash;
+}
+
+/* The palette walk, hashing the bytes palette_color would read: per
+ * slot, the last bank of the contiguous mapped prefix wins; slots at
+ * or beyond 6 read as zero. */
+static u32 palette_range_hash(const Texture *tex, unsigned address, unsigned size, u32 hash) {
+    while (size) {
+        unsigned slot = address >> 14;
+        if (slot >= 6) {
+            hash = span_hash_zero(hash, size);
+            break;
+        }
+        unsigned offset = address & 0x3fff;
+        unsigned chunk = 0x4000 - offset;
+        if (chunk > size) chunk = size;
+        const TextureSlot *s = &tex->palette[slot];
+        const u8 *bank = NULL;
+        for (unsigned i = 0; i < 4 && s->bank[i]; ++i) bank = s->bank[i];
+        hash = bank ? span_hash(hash, bank + offset, chunk) : span_hash_zero(hash, chunk);
+        address += chunk;
+        size -= chunk;
+    }
+    return hash;
+}
+
 /* The game often submits field materials in the same order on the next
  * frame. Only the descriptor table determines a compressed texture's
  * palette span. Palette colors and texel indices have separate revisions. */
@@ -1226,6 +1323,8 @@ static PicaTextureKey texture_cache_key(const Texture *tex, unsigned material) {
         u32 wrapped = range_revision(tex->tiles, 0x20000, 4, 0, bytes - firstChunk);
         if (wrapped > key.revision[0]) key.revision[0] = wrapped;
     }
+    u32 texelHash = range_hash(tex->tiles, 0x20000, 4, tex->address, firstChunk, 2166136261u);
+    if (firstChunk < bytes) texelHash = range_hash(tex->tiles, 0x20000, 4, 0, bytes - firstChunk, texelHash);
     if (tex->format == GX_TEXFMT_COMP4x4) {
         /* Each compressed block names its own palette. Track the referenced
          * interval and the descriptor table as well as the texel indices. */
@@ -1235,6 +1334,7 @@ static PicaTextureKey texture_cache_key(const Texture *tex, unsigned material) {
             unsigned descriptor = descriptor_address(block);
             u32 revision = range_revision(tex->tiles, 0x20000, 4, descriptor, chunk / 2);
             if (revision > key.revision[1]) key.revision[1] = revision;
+            texelHash = range_hash(tex->tiles, 0x20000, 4, descriptor, chunk / 2, texelHash);
             block += chunk;
         }
         CompressedPaletteSpan *span = &s_paletteSpans[material];
@@ -1254,9 +1354,18 @@ static PicaTextureKey texture_cache_key(const Texture *tex, unsigned material) {
         paletteBytes = span->paletteBytes;
     }
     key.revision[2] = range_revision(tex->palette, 0x4000, 6, palette, paletteBytes);
+    key.revision[5] = palette_range_hash(tex, palette, paletteBytes, 2166136261u);
     /* The follower texture's texels live in port RAM, not VRAM, so no
      * VRAM revision can see them change; its generation is the key. */
-    if (follower_texture(tex)) key.revision[3] = s_folGen;
+    if (follower_texture(tex)) {
+        key.revision[3] = s_folGen;
+        /* Fold the strip's real bytes in as well, so the content slots
+         * cover what sampling actually reads for this texture. */
+        texelHash = span_hash(texelHash, s_folIndices, 4 * s_folFrameSize * s_folFrameSize);
+        texelHash = span_hash(texelHash, (const u8 *)s_folPal[0], sizeof s_folPal[0]);
+        texelHash = span_hash(texelHash, (const u8 *)s_folPal[1], sizeof s_folPal[1]);
+    }
+    key.revision[4] = texelHash;
     return key;
 }
 
@@ -1383,6 +1492,14 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
     u32 clear = s_clearColor;
     u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
                 | (((clear >> 10) & 31) * 255 / 31) << 8 | ((clear >> 16) & 31) * 255 / 31;
+    /* Store a premultiplied clear colour, like the blended PICA fragments. */
+    unsigned coverage = color & 255;
+    if (coverage != 255) {
+        unsigned r = (color >> 24) * coverage / 255;
+        unsigned g = ((color >> 16) & 255) * coverage / 255;
+        unsigned b = ((color >> 8) & 255) * coverage / 255;
+        color = (r << 24) | (g << 16) | (b << 8) | coverage;
+    }
     if (eye == 0 && s_nativeFrame) {
         lock_display();
         for (s_nativeDraw = 0; s_nativeDraw < NATIVE_BUFFERS; ++s_nativeDraw) {
@@ -1390,7 +1507,9 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         }
         unlock_display();
     }
-    PbW2_PicaSetFrameWidth(s_width, eye == 0 && s_nativeFrame ? s_nativeFrames[s_nativeDraw] : NULL);
+    bool native = eye == 0 && s_nativeFrame;
+    PbW2_PicaSetFrameWidth(s_width, native ? s_nativeFrames[s_nativeDraw] : NULL, s_drawAlpha[eye],
+                           native ? s_nativeAlpha[s_nativeDraw] : NULL);
     /* A capture frame must read back its own pixels, not the previous
      * frame's: force this finish synchronous under async readback.
      * Stereo frames force it too: the async queue holds a single
@@ -1825,6 +1944,8 @@ static void publish_swap(u32 flags, bool afterVBlank) {
         if (s_haveNative) s_nativeDisplayed = s_pendingAsyncNativeDraw;
         s_displayWidth = s_pendingAsyncWidth;
         s_publishedCapture = false; /* Capture frames force the sync path, so a pending frame is never one. */
+        s_hasAlpha[0] = true;
+        memcpy(s_displayAlpha[0], s_drawAlpha[0], s_pendingAsyncWidth * HEIGHT);
         memcpy(s_display, PbW2_PicaResolvedCentre(), s_pendingAsyncWidth * HEIGHT * sizeof(*s_display));
         s_displayHasDepth = false; /* GPU frames never publish depth. */
         s_displayScene = s_pendingAsyncScene;
@@ -1875,6 +1996,10 @@ static void publish_swap(u32 flags, bool afterVBlank) {
 #endif
     lock_display();
 #ifdef PBW2_GPU_GEOMETRY
+    s_hasAlpha[0] = s_gpuFrame;
+    s_hasAlpha[1] = s_gpuFrame && s_frameStereoActive;
+    if (s_hasAlpha[0]) memcpy(s_displayAlpha[0], s_drawAlpha[0], s_width * HEIGHT);
+    if (s_hasAlpha[1]) memcpy(s_displayAlpha[1], s_drawAlpha[1], s_width * HEIGHT);
     s_haveNative = s_gpuFrame && s_nativeFrame;
     if (s_haveNative) s_nativeDisplayed = s_nativeDraw;
 #endif
@@ -2083,12 +2208,18 @@ static bool composite_body(u16 *rgb565, const u8 *window, u8 *planes, u16 *rawCo
         *native = s_nativeFrames[s_nativeReader];
     }
 #endif
+    const u8 *alpha = NULL;
+#ifdef PBW2_GPU_GEOMETRY
+    unsigned eye = src == s_displayRight;
+    if (s_hasAlpha[eye]) alpha = s_displayAlpha[eye];
+#endif
     const int rowBase = (int)(srcWidth - WIDTH) / 2;
     for (unsigned y = 0; y < HEIGHT; ++y) {
         const u16 *row = src + y * srcWidth + (srcWidth - WIDTH) / 2;
         if (sides && srcWidth == WIDE_WIDTH) {
             for (int x = 0; x < 64; ++x) {
                 int cx = x < 32 ? x - 32 : WIDTH + x - 32;
+                int sample = cx;
                 u16 p = row[cx];
                 if (eyeShiftPx) {
                     /* The margins are world content too: in an eye
@@ -2111,15 +2242,18 @@ static bool composite_body(u16 *rgb565, const u8 *window, u8 *planes, u16 *rawCo
                     }
                     int sx = cx + off;
                     u16 shifted = (sx >= -rowBase && sx < (int)srcWidth - rowBase) ? row[sx] : 0;
-                    if (shifted & 0x8000) p = shifted;
+                    if (shifted & 0x8000) { p = shifted; sample = sx; }
                 }
                 unsigned edge = x < 32 ? 0 : WIDTH - 1;
                 bool visible = !window || (window[y * WIDTH + edge] & GX_WND_PLANEMASK_BG0);
-                sides[y * 64 + x] = visible && (p & 0x8000) ? ((p & 31) << 11) | ((p & 0x3e0) << 1) | ((p >> 10) & 31) : backdrop;
+                u16 sideColor = visible && (p & 0x8000) ? ((p & 31) << 11) | ((p & 0x3e0) << 1) | ((p >> 10) & 31) : backdrop;
+                sides[y * 64 + x] = alpha && visible && (p & 0x8000) ?
+                    PbW2_G3Over(sideColor, backdrop, alpha[y * srcWidth + rowBase + sample]) : sideColor;
             }
         }
         for (unsigned x = 0; x < WIDTH; ++x) {
             unsigned i = y * WIDTH + x;
+            int sample = x;
             u16 pixel;
             if (eyeShiftPx) {
                 /* Stereo: sample the 3D layer at a per-eye offset
@@ -2143,11 +2277,13 @@ static bool composite_body(u16 *rgb565, const u8 *window, u8 *planes, u16 *rawCo
                 int sx = (int)x + off;
                 pixel = (sx >= -rowBase && sx < (int)srcWidth - rowBase) ? row[sx] : 0;
                 if (!(pixel & 0x8000)) pixel = row[x];
+                else sample = sx;
             } else {
                 pixel = row[x];
             }
             if ((pixel & 0x8000) && (!window || (window[i] & GX_WND_PLANEMASK_BG0))) {
                 u16 color = ((pixel & 31) << 11) | ((pixel & 0x03e0) << 1) | ((pixel >> 10) & 31);
+                if (alpha) color = PbW2_G3Over(color, rgb565[i], alpha[y * srcWidth + rowBase + sample]);
                 rgb565[i] = color;
                 if (ink) ink[i] = 0;
                 if (planes) planes[i] = GX_WND_PLANEMASK_BG0;
@@ -2235,6 +2371,13 @@ bool PbW2_G3RasterCompositeStereo(u16 *rgb565, const u8 *window, u8 *planes, u16
         }
     }
     return wide;
+}
+
+const u8 *PbW2_G3NativeAlpha(void) {
+#ifdef PBW2_GPU_GEOMETRY
+    if (s_nativeReader < NATIVE_BUFFERS) return s_nativeAlpha[s_nativeReader];
+#endif
+    return NULL;
 }
 
 void PbW2_G3ReleaseNative(void) {

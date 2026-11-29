@@ -359,10 +359,21 @@ static void compose_text_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmo
         /* FOE DEEPER row split (SoulSilver stereo_2d mode 4): while
          * armed for a right-eye battle compose, priority-3 layers
          * sit e px deeper above the split row and e px shallower
-         * below it. The split row is HGSS's 128. */
+         * below it. The split row is Gen 5's, derived from the
+         * decomp's battle scene (Build 30): the stage grounds stand
+         * at z = +5.449 (player) and z = -12.718 (foe) --
+         * GROUND_POSITIONS in src/battle/graphic/btlv_stage.c -- and
+         * the default battle camera (btlv_camera.c: pos (6.7, 6.7,
+         * 17.3), target (0, 2.6, 0), perspective cot = 0xf97/0x399
+         * per MTX_PerspectiveW) projects the ground-plane midpoint
+         * between them (z = -3.63) to DS row 128.9. Cross-check in
+         * SoulSilver's edge terms (its 128 = foe platform ends
+         * ~120, yours starts ~140): for ground radii of 5-7 units
+         * the inter-platform gap spans rows ~115-146, midpoint
+         * 130-132. HGSS's 128 is therefore replaced by 130. */
         u32 hofs_row = hofs_base;
         if (s_stereo2dSplitE && !is_sub && (cnt & 3) == 3)
-            hofs_row = (u32)((int)hofs_base + (y < 128 ? -s_stereo2dSplitE : s_stereo2dSplitE)) & 0x1ffu;
+            hofs_row = (u32)((int)hofs_base + (y < 130 ? -s_stereo2dSplitE : s_stereo2dSplitE)) & 0x1ffu;
         u32 vofs = (y + vofs_base) & (ph * 8 - 1);
         u32 row = vofs / 8;
         const u16 *mapRow = map + (row >> 5) * (pw >> 5) * 1024 + (row & 31) * 32;
@@ -1177,6 +1188,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
         draw_obj_layer(&objects, out, window, 0, pri, blend);
     }
     if (nativeFrame) {
+        const u8 *nativeAlpha = PbW2_G3NativeAlpha();
         for (unsigned y = 0; y < PBW2_NATIVE_TOP_HEIGHT; ++y) {
             unsigned dsRow = ((8 * y + 4) / 10) * 256;
             u16 *row = s_nativeTop + y * PBW2_NATIVE_TOP_WIDTH;
@@ -1187,7 +1199,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 bool visible = !window || (window[dsRow + (side ? 255 : 0)] & GX_WND_PLANEMASK_BG0);
                 for (unsigned x = start; x < start + 40; ++x) {
                     u16 pixel = geometry[x];
-                    row[x] = visible && (pixel & 0x8000) ? rgb555_to_565(pixel) : backdrop;
+                    row[x] = visible && (pixel & 0x8000) ? PbW2_G3Over(rgb555_to_565(pixel), backdrop, nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]) : backdrop;
                 }
             }
             for (unsigned x = 40; x < 360; ++x) {
@@ -1195,7 +1207,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 u16 pixel = geometry[x];
                 if (bg_blend->planes[i]) row[x] = out[i];
                 else if ((pixel & 0x8000) && (!window || (window[i] & GX_WND_PLANEMASK_BG0)))
-                    row[x] = rgb555_to_565(pixel);
+                    row[x] = PbW2_G3Over(rgb555_to_565(pixel), underGeometry[i], nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]);
                 else row[x] = underGeometry[i];
             }
         }

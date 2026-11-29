@@ -96,6 +96,16 @@ int PbW2_G3PublishedScene(void);
  * unchanged, the published 3D layer (PbW2_G3RasterComposite's source)
  * is unchanged. */
 unsigned PbW2_G3PublishedGeneration(void);
+/* PICA has already weighted the foreground by its coverage. */
+static inline u16 PbW2_G3Over(u16 fg, u16 bg, unsigned alpha) {
+    if (alpha == 255) return fg;
+    unsigned weight = 255 - alpha;
+    unsigned r = (fg >> 11) + (((bg >> 11) * weight + 127) / 255);
+    unsigned g = ((fg >> 5) & 63) + ((((bg >> 5) & 63) * weight + 127) / 255);
+    unsigned b = (fg & 31) + (((bg & 31) * weight + 127) / 255);
+    return ((r > 31 ? 31 : r) << 11) | ((g > 63 ? 63 : g) << 5) | (b > 31 ? 31 : b);
+}
+const u8 *PbW2_G3NativeAlpha(void);
 void PbW2_G3ReleaseNative(void);
 /* Copy the DS 3D layer, including the validity bit used for capture. */
 void PbW2_G3RasterCapture(u16 *rgb555);

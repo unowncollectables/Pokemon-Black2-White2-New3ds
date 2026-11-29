@@ -25,12 +25,15 @@ static shaderProgram_s s_program;
 static C3D_RenderTarget *s_target;
 static unsigned s_renderWidth = WIDTH;
 static u16 *s_native;
+static u8 *s_centreAlpha, *s_nativeAlpha;
 static C3D_RenderTarget *s_wideTarget;
 static u32 *s_widePixels;
 
-void PbW2_PicaSetFrameWidth(unsigned width, u16 *native) {
+void PbW2_PicaSetFrameWidth(unsigned width, u16 *native, u8 *centreAlpha, u8 *nativeAlpha) {
     s_renderWidth = width;
     s_native = native;
+    s_centreAlpha = centreAlpha;
+    s_nativeAlpha = nativeAlpha;
 }
 static PicaVertex *s_vertices;
 static u32 *s_pixels;
@@ -61,6 +64,7 @@ typedef struct {
     u32 *pixels;
     unsigned stride, height, outputWidth, renderWidth;
     u16 *native;
+    u8 *centreAlpha, *nativeAlpha;
     uint64_t queueTicks;
 } PicaPending;
 
@@ -318,7 +322,7 @@ bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest te
  * two-pass version. */
 static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
                           unsigned outputWidth, unsigned renderWidth,
-                          u16 *native, u16 *centre) {
+                          u16 *native, u16 *centre, u8 *centreAlpha, u8 *nativeAlpha) {
     u16 *output = native ? native : centre;
     static int16_t rowMap[LCD_HEIGHT];
     static bool rowMapReady;
@@ -332,10 +336,12 @@ static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
     for (unsigned y = 0; y < height; ++y) {
         if (y + 1 < height) __builtin_prefetch(pixels + (y + 1) * stride, 0, 0);
         const u32 *src = pixels + y * stride;
+        u8 *alpha = (native ? nativeAlpha : centreAlpha) + y * outputWidth;
         u16 *dst = output + y * outputWidth;
         for (unsigned x = 0; x < outputWidth; x += 8) {
             for (unsigned j = 0; j < 8; ++j) {
                 u32 rgba = src[x + j];
+                alpha[x + j] = rgba & 255;
                 dst[x + j] = ((rgba >> 27) & 31) | ((rgba >> 14) & 0x3e0) | ((rgba >> 1) & 0x7c00)
                              | ((rgba & 255) > 3 ? 0x8000 : 0);
             }
@@ -345,8 +351,11 @@ static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
             if (centreRow >= 0) {
                 /* Map DS pixel centers to the nearest native sample for legacy capture. */
                 u16 *dstRow = centre + centreRow * renderWidth;
-                for (unsigned x = 0; x < renderWidth; ++x)
-                    dstRow[x] = dst[(10 * x + 5) / 8];
+                for (unsigned x = 0; x < renderWidth; ++x) {
+                    unsigned nx = (10 * x + 5) / 8;
+                    dstRow[x] = dst[nx];
+                    centreAlpha[centreRow * renderWidth + x] = alpha[nx];
+                }
             }
         }
     }
@@ -405,7 +414,7 @@ bool PbW2_PicaResolvePending(void) {
     if (!fence_pending()) return false; /* Still in flight; retry next publish. */
     GSPGPU_InvalidateDataCache(s_pending.pixels, s_pending.stride * s_pending.height * sizeof(*s_pending.pixels));
     convert_frame(s_pending.pixels, s_pending.stride, s_pending.height, s_pending.outputWidth,
-                  s_pending.renderWidth, s_pending.native, s_stage);
+                  s_pending.renderWidth, s_pending.native, s_stage, s_pending.centreAlpha, s_pending.nativeAlpha);
     uint64_t resolveTicks = svcGetSystemTick() - start;
     uint64_t queueTicks = s_pending.queueTicks;
     s_pending.active = false;
@@ -493,7 +502,7 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
         }
         if (!previous || blend != (previous->translucentId != 0)) {
             if (blend) {
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_MAX, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
             } else {
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
             }
@@ -519,14 +528,14 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
          * time to finish. The draw + transfer wait leaves the game
          * thread's serial path — that is the entire saving. */
         s_pending = (PicaPending){true, pixels, stride, height, outputWidth, s_renderWidth,
-                                  s_native, svcGetSystemTick() - start};
+                                  s_native, s_centreAlpha, s_nativeAlpha, svcGetSystemTick() - start};
         return true;
     }
     /* Beginning the next frame waits for its predecessor, including the transfer. */
     if (!C3D_FrameBegin(0)) return false;
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     GSPGPU_InvalidateDataCache(pixels, stride * height * sizeof(*pixels));
-    convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result);
+    convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result, s_centreAlpha, s_nativeAlpha);
     finish_stats(svcGetSystemTick() - start, 0, 0);
     return true;
 }

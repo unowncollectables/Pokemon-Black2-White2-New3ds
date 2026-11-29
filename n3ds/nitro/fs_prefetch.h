@@ -16,6 +16,13 @@
  * Game thread only (fills happen on the game thread). */
 void PbW2_FsTakeFillStats(uint32_t *fills, uint32_t *usec);
 
+/* Autopsy support (Build 30): drains the slowest-single-fill record
+ * kept beside the counters above. Copies the fill's path into the
+ * caller's buffer (truncated to cap) and its block number out, and
+ * returns the fill's fseek+fread time in microseconds (0 when no
+ * fill happened since the previous drain). Game thread only. */
+uint32_t PbW2_FsTakeSlowestFill(char *path, unsigned cap, uint32_t *block);
+
 /* Shell boot, after Settings_Init and the other workers: starts the
  * prefetch worker iff the zone_prefetch config key is on. When the
  * key is off this returns before any allocation or thread exists,

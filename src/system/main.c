@@ -60,6 +60,11 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
         u64 transfers;
         u64 render;
         unsigned samples;
+        /* Autopsy (Build 30): the window's worst single frame and
+         * its per-phase split, snapshotted when it happened. The
+         * PERF2 averages below hide exactly this frame. */
+        u64 worstTotal;
+        u64 worst[5];
     } profile;
     if (!profile.samples) {
         profile.start = start;
@@ -70,6 +75,15 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
     profile.transfers += transferEnd - waitEnd;
     profile.render += finish - transferEnd;
     ++profile.samples;
+    {
+        u64 phases[5] = { updateEnd - start, swapEnd - updateEnd, waitEnd - swapEnd,
+                          transferEnd - waitEnd, finish - transferEnd };
+        u64 total = finish - start;
+        if (total > profile.worstTotal) {
+            profile.worstTotal = total;
+            for (unsigned i = 0; i < 5; ++i) profile.worst[i] = phases[i];
+        }
+    }
     if (finish - profile.start >= OS_MilliSecondsToTicks(4000)) {
         /* Fill accounting for the same window (find #5's instrument):
          * how many content-cache fills hit the card and what their
@@ -84,6 +98,35 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                  (unsigned)(OS_TicksToMicroSeconds(profile.transfers) / profile.samples),
                  (unsigned)(OS_TicksToMicroSeconds(profile.render) / profile.samples),
                  fillCount, fillUsec / 1000);
+        /* One autopsy line per window, only when the worst frame
+         * materially blew the frame budget: the cadence is two
+         * VBlank edges (33.3 ms), so 50 ms means the frame slipped a
+         * whole extra edge -- a visible hitch, not jitter. It names
+         * the dominant stage of THAT frame and, when the window had
+         * fills, the slowest fill's file. Diagnostics only. */
+        {
+            char slowPath[160];
+            u32 slowBlock = 0;
+            u32 slowUsec = PbW2_FsTakeSlowestFill(slowPath, sizeof slowPath, &slowBlock);
+            if (profile.worstTotal >= OS_MilliSecondsToTicks(50)) {
+                static const char *const stageNames[5] = { "update", "submit", "wait+irq", "transfers", "render" };
+                unsigned dom = 0;
+                for (unsigned i = 1; i < 5; ++i) {
+                    if (profile.worst[i] > profile.worst[dom]) dom = i;
+                }
+                if (fillCount) {
+                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); fills=%u fillms=%u, slowest %s block %u (%u ms)",
+                             (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
+                             (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000),
+                             fillCount, fillUsec / 1000, slowPath, slowBlock, slowUsec / 1000);
+                } else {
+                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); no FS fills this window",
+                             (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
+                             (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000));
+                }
+            }
+            profile.worstTotal = 0;
+        }
         profile.update = profile.submit = profile.wait = profile.transfers = profile.render = 0;
         profile.samples = 0;
     }

@@ -523,6 +523,16 @@ static void draw_scaled(gfxScreen_t screen, const u16 *src, unsigned sourceWidth
         bool canSampleInk = ink && xi >= offset && xn < offset + GAME_WIDTH;
         unsigned nearX = map->nearestX[x];
         for (unsigned y = 0; y < rect.height; ++y) {
+            if (sharp) {
+                /* sharp_pixels on: true nearest-neighbour sampling —
+                 * the pixel-centre tables the ink path already uses,
+                 * applied to every pixel. One quantisation step, the
+                 * SoulSilver present's behaviour. The narrowed-blend
+                 * sample_axis path below is now only the sharp-off
+                 * path, unchanged. */
+                out[-(int)y] = src[map->nearestRow[y] + nearX];
+                continue;
+            }
             unsigned sy = map->sampleY[y];
             unsigned yi = sy >> 5;
             unsigned yn = yi + (yi < GAME_HEIGHT - 1);

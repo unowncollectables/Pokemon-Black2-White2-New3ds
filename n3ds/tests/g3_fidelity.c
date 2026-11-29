@@ -868,6 +868,25 @@ bool __wrap_PbW2_PicaFinish(uint32_t clear, float depth, uint16_t *pixels) {
     return complete;
 }
 
+static bool check_battle_coverage(void) {
+    memset(pbw2_io, 0, sizeof pbw2_io);
+    PbW2_G3InterceptInit();
+    reg_G3X_CLEAR_DEPTH = 0x7fff;
+    reg_G3X_DISP3DCNT = REG_G3X_DISP3DCNT_ABE_MASK;
+    unsigned prev = 32;
+    for (unsigned alpha = 4; alpha <= 28; alpha += 8) {
+        cmd(G3OP_POLYGON_ATTR, (alpha << 16) | (3u << 6));
+        triangle(0, 0);
+        cmd(0x50, 0);
+        for (unsigned i = 0; i < 256 * 192; ++i) pixels[i] = 0xf800;
+        PbW2_G3RasterComposite(pixels, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0);
+        unsigned red = pixels[96 * 256 + 128] >> 11;
+        if (red >= prev || !red || pixels[0] != 0xf800) return false;
+        prev = red;
+    }
+    return true;
+}
+
 static bool check_optional_edges(void) {
     PbW2_PicaSetOptions(true, true);
     PbW2_G3InterceptInit();
@@ -1514,6 +1533,7 @@ int main(void) {
         if (!failure && s_gpuFrames != 33)
             failure = "unexpected GPU frame count";
         fprintf(f, "PICA200 %s%s (%u GPU frames)\n", failure ? "FAIL " : "PASS", failure ? failure : "", s_gpuFrames);
+        fprintf(f, "Battle shadow coverage %s\n", check_battle_coverage() ? "PASS" : "FAIL");
         fprintf(f, "Optional GPU outlines %s\n", check_optional_edges() ? "PASS" : "FAIL");
         fprintf(f, "Wide camera CPU %s\n", check_wide_frame(false, false) ? "PASS" : "FAIL");
         fprintf(f, "Wide camera PICA200 %s\n", check_wide_frame(true, false) ? "PASS" : "FAIL");

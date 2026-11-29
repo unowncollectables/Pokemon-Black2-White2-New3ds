@@ -142,6 +142,15 @@ static uint32_t s_blockHits, s_blockFills;
 static uint32_t s_fillCount;
 static uint64_t s_fillTicks;
 
+/* Autopsy support (Build 30): the slowest single fill since the last
+ * drain, with its path and block, so a [SPIKE] line can name the file
+ * that missed instead of leaving only a fillms total. Bounded by
+ * design: one record, replaced only by a slower fill. Same thread
+ * and lock as the counters above. */
+static char s_slowPath[160];
+static uint32_t s_slowBlock;
+static uint64_t s_slowTicks;
+
 /* Zone prefetch hooks, defined in the prefetch section below (after
  * the cache it stages into): every successful fill is offered to
  * the learner, and a hit on an adopted-but-unused block counts the
@@ -154,6 +163,16 @@ void PbW2_FsTakeFillStats(uint32_t *fills, uint32_t *usec) {
     if (usec) *usec = (uint32_t)(s_fillTicks * 1000000ull / SYSCLOCK_ARM11);
     s_fillCount = 0;
     s_fillTicks = 0;
+}
+
+uint32_t PbW2_FsTakeSlowestFill(char *path, unsigned cap, uint32_t *block) {
+    uint32_t usec = (uint32_t)(s_slowTicks * 1000000ull / SYSCLOCK_ARM11);
+    if (path && cap) snprintf(path, cap, "%s", s_slowPath);
+    if (block) *block = s_slowBlock;
+    s_slowPath[0] = '\0';
+    s_slowBlock = 0;
+    s_slowTicks = 0;
+    return usec;
 }
 
 static ContentBlock *block_find(const char *path, uint32_t block) {
@@ -189,8 +208,14 @@ static ContentBlock *block_fill(CachedFile *entry, const char *path, uint32_t bl
     if (start + want > (uint64_t)entry->length) want = (size_t)(entry->length - start);
     clearerr(entry->fp);
     size_t got = fread(slot->data, 1, want, entry->fp);
-    s_fillTicks += svcGetSystemTick() - fillStart;
+    uint64_t fillTicks = svcGetSystemTick() - fillStart;
+    s_fillTicks += fillTicks;
     ++s_fillCount;
+    if (fillTicks > s_slowTicks) {
+        s_slowTicks = fillTicks;
+        s_slowBlock = block;
+        snprintf(s_slowPath, sizeof s_slowPath, "%s", path);
+    }
     if (!got || ferror(entry->fp)) return NULL;
     snprintf(slot->path, sizeof slot->path, "%s", path);
     slot->block = block;

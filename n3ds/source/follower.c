@@ -179,6 +179,11 @@ static u8 s_stripIndices[512 * 64 / 2];
 static unsigned s_frameSize = 32;
 static u16 s_stripPalNormal[16], s_stripPalShiny[16];
 static u32 s_stripGen;
+/* Content height (texels) of the registered strip's down-facing
+ * frames, measured at registration: how far the sprite actually
+ * reaches up its frame. Drives the gap rule's big-sprite term in
+ * PbW2_FollowerDraw. */
+static unsigned s_stripContentH;
 
 static fx32 fol_abs(fx32 v) { return v < 0 ? -v : v; }
 
@@ -743,6 +748,23 @@ static int follower_resolve_sprite(const PbW2FollowerFeed *feed) {
     }
     s_fol.failedSpecies = -1;
     ++s_stripGen;
+    /* Measure the strip's content height once, here: the first row
+     * with a visible texel in either down-facing frame (frames 2-3),
+     * counted up from the frame's feet. Index 0 is transparent. */
+    s_stripContentH = 0;
+    for (int frame = 2; frame < 4; ++frame) {
+        for (unsigned y = 0; y < s_frameSize; ++y) {
+            int any = 0;
+            for (unsigned x = 0; x < s_frameSize && !any; ++x) {
+                unsigned i = y * (8 * s_frameSize) + frame * s_frameSize + x;
+                any = ((s_stripIndices[i / 2] >> (4 * (i & 1))) & 15) != 0;
+            }
+            if (any) {
+                if (s_frameSize - y > s_stripContentH) s_stripContentH = s_frameSize - y;
+                break;
+            }
+        }
+    }
     PbW2_G3FollowerSetTexture(s_stripIndices, s_stripPalNormal, s_stripPalShiny, s_frameSize, s_fol.shiny != 0, s_stripGen);
     s_fol.loaded = 1;
     Log_Line("FOL", "lead species %u form %u sex %u shiny %d -> strip registered (gen %lu)",
@@ -1038,6 +1060,27 @@ void PbW2_FollowerDraw(void) {
     int dir = s_fol.dir & 3;
     int frame = kFrameBase[dir] + ((s_fol.anim >> (s_fol.moving ? 3 : 4)) & 1);
     VecFx32 centre = s_fol.cur, view;
+    /* Gap push-back (Platinum's follower_gap, adapted): a sprite drawn
+     * at native size still reaches over the player when it stands one
+     * tile behind, worst north of the player where it rises over the
+     * player's head. Push the DRAW position (never the trail or logic
+     * position) away from the player along the follow direction.
+     * Platinum's magnitudes are texels; B2W2 draws a texel at 7/8
+     * world units (the billboard scale below), so texel pushes scale
+     * by 7/8. Where Platinum hardcodes a big/tall species list, this
+     * measures the registered strip instead: a sprite filling at
+     * least 3/4 of its frame height earns the extra push. */
+    {
+        fx32 ddx = s_fol.cur.x - pos.x, ddz = s_fol.cur.z - pos.z;
+        int north = ddz < -2 * FX32_ONE && fol_abs(ddx) <= fol_abs(ddz);
+        int big = s_stripContentH * 4 >= s_frameSize * 3;
+        int g = (s_frameSize == 64 ? (north ? 12 : 8) : (north ? 8 : 4)) + (big ? 8 : 0);
+        fx32 push = (fx32)(((s64)g * 7 * FX32_ONE) / 8);
+        if (ddx > 2 * FX32_ONE) centre.x += push;
+        else if (ddx < -2 * FX32_ONE) centre.x -= push;
+        if (ddz > 2 * FX32_ONE) centre.z += push;
+        else if (ddz < -2 * FX32_ONE) centre.z -= push;
+    }
     /* The game's billboard actors (src/gfl/billboard.c, field scene in
      * field_actor_billboard.c) draw an N-texel face at BILLBOARD_SCALES
      * N/16 times the 7.0 scene scale across a 2-unit quad: N * 7/8
@@ -1058,6 +1101,18 @@ void PbW2_FollowerDraw(void) {
     centre.y += half + yOff;
     MTX_MultVec43(&centre, &NNS_G3dGlb.cameraMtx, &view);
     view.y += 3 * FX32_ONE; /* field sprites sit ~3 px lower in their cell */
+    /* Never in front of the player (Platinum's follower_behind): a
+     * follower on the tile south of the player is nearer the camera,
+     * and its sprite then covers the player's legs. Within 1.5 tiles,
+     * clamp the quad's view depth to just behind the player's own
+     * sprite centre (feet + half its 28-unit drawn height), so the
+     * player always overlaps it, like HGSS. */
+    if (fol_abs(s_fol.cur.x - pos.x) < 24 * FX32_ONE && fol_abs(s_fol.cur.z - pos.z) < 24 * FX32_ONE) {
+        VecFx32 pcentre = pos, pview;
+        pcentre.y += 14 * FX32_ONE;
+        MTX_MultVec43(&pcentre, &NNS_G3dGlb.cameraMtx, &pview);
+        if (view.z > pview.z - 2 * FX32_ONE) view.z = pview.z - 2 * FX32_ONE;
+    }
 
     NNS_G3dGeFlushBuffer();
     G3_MtxMode(GX_MTXMODE_POSITION_VECTOR);
