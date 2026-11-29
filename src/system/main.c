@@ -25,6 +25,7 @@
 #ifdef PBW2_N3DS
 #include "fs_prefetch.h"
 #include "g3_raster.h"
+#include "host.h"
 #include "log.h"
 #endif
 #include "system/printsys.h"
@@ -149,6 +150,11 @@ void main(void) {
         BOOL priority;
 #ifdef PBW2_N3DS
         u64 phaseStart = OS_GetTick();
+        /* Exit-path breadcrumb (round 2): stamp each frame phase so
+         * a shutdown whose park times out can name where this thread
+         * was last seen. One atomic store per phase; the PERF2
+         * instrumentation below already pays more per frame. */
+        Pbw2_HostGamePhaseSet(PBW2_PHASE_UPDATE);
 #endif
 
         Machine_ProcessExitRequest();
@@ -157,6 +163,7 @@ void main(void) {
         GflUse_NoOpFrameHook();
 #ifdef PBW2_N3DS
         u64 updateEnd = OS_GetTick();
+        Pbw2_HostGamePhaseSet(PBW2_PHASE_SUBMIT);
         PbW2_G3RasterDeferSwap(true);
 #endif
         GFL_G3DSysCheckSwapBuffers();
@@ -179,6 +186,7 @@ void main(void) {
         GameUpdateVBlank();
 #ifdef PBW2_N3DS
         u64 transferEnd = OS_GetTick();
+        Pbw2_HostGamePhaseSet(PBW2_PHASE_RENDER);
         PbW2_G3RasterDeferSwap(false);
         LogFramePhases(phaseStart, updateEnd, swapEnd, waitEnd, transferEnd, OS_GetTick());
 #endif

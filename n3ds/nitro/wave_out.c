@@ -195,13 +195,45 @@ static NNSSndWaveOutHandle alloc_channel(int channel, bool sequenceNote) {
 
 NNSSndWaveOutHandle NNS_SndWaveOutAllocChannel(int channel) {
     NNSSndWaveOutHandle handle;
+    int took = -1;
     PBW2_STUB_LOG("snd", "NNS_SndWaveOutAllocChannel (wave player)");
     Log_Line("AUDIO", "WaveOutAllocChannel ch=%d", channel);
     if (channel < 0 || channel >= WAVE_DS_CHANNELS) return NULL;
     LightLock_Lock(&s_waveLock);
     handle = alloc_channel(channel, false);
-    LightLock_Unlock(&s_waveLock);
     if (!handle) {
+        /* Cry-alloc fix (ghost/cry-alloc-fix): the game's wave-out
+         * users name a fixed channel per handle (PokeVoice entries
+         * own 15/13/11 + chorus 14/12/10), but only channel 15 is
+         * reserved against the sequence player — 13 and 11 are
+         * ordinary sequence voices, so a note sounding there at the
+         * player's send-out made the polite NULL above drop the
+         * whole cry (Run 25, Build 39: the player's Snivy cry died
+         * on ch=13 twice, identically, while a send-out SE note
+         * held it). On the DS the SDK call is a channel LOCK, which
+         * cannot fail this way. The port cannot steal a channel out
+         * from under the sequence player's bookkeeping, so it does
+         * the next best thing: take any other free DS channel,
+         * scanning down from the cry reserve so the game's own
+         * wave-out territory is preferred. The handle records the
+         * slot it actually got, and every later call (Start, Stop,
+         * IsPlaying, Free) goes through the handle, so pan, volume
+         * and pitch are exactly the caller's — only the physical
+         * channel differs, which no caller can observe. FAIL is
+         * logged only when all 16 channels are genuinely busy. */
+        for (int alt = WAVE_DS_CHANNELS - 1; alt >= 0; --alt) {
+            if (alt == channel) continue;
+            handle = alloc_channel(alt, false);
+            if (handle) {
+                took = alt;
+                break;
+            }
+        }
+    }
+    LightLock_Unlock(&s_waveLock);
+    if (took >= 0) {
+        Log_Line("BTLSE", "wavealloc ch=%d busy, took ch=%d", channel, took);
+    } else if (!handle) {
         /* Battle-SE hunt (ghost/battle-se-hunt): a busy DS channel
          * drops the caller's one-shot (cries) with no other trace. */
         Log_Line("BTLSE", "wavealloc FAIL ch=%d (busy)", channel);

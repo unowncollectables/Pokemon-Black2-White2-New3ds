@@ -89,8 +89,9 @@ bool PbW2_PicaAsyncPending(void);
  * to fail without taking the GPU path down with it). */
 bool PbW2_PicaAsyncEnabled(void);
 bool PbW2_PicaPairReady(void);
-/* Stereo pair-async: with gpu_async on, a WIDTH stereo frame submits
- * both eyes as one pending unit instead of force-syncing each eye.
+/* Stereo pair-async: with gpu_async on, a stereo frame (WIDTH, or
+ * WIDE_WIDTH since the perf-round2 lane) submits both eyes as one
+ * pending unit instead of force-syncing each eye.
  * PbW2_PicaStagePairLeft replaces the left eye's PbW2_PicaFinish (it
  * only records the eye; nothing is submitted), PbW2_PicaBeginPairRight
  * replaces the right eye's PbW2_PicaBegin (the arena and batch table

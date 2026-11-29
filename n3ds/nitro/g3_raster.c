@@ -2,6 +2,7 @@
 #include "g3_raster.h"
 
 #include "g3_replay.h"
+#include "host.h"
 #include "nitro/gx.h"
 #include "vram_host.h"
 #ifdef PBW2_GPU_GEOMETRY
@@ -168,6 +169,21 @@ static int s_frameSd;
 static bool s_frameBattle;
 static int s_frameScene = PBW2_G3_SCENE_OTHER;
 static int s_frameStereo2d;
+/* Per-draw battle zone override: set by emit_vertex around the two
+ * submit_triangle calls that make up ONE quad (or one quad of a
+ * quad strip), cleared immediately after. The battle lock's foe
+ * offset is a per-DRAW quantity — SoulSilver grades it once per
+ * draw — but a quad reaches submit_triangle as two triangles, and
+ * deriving the zone from each triangle's own mean screen y lets
+ * the two halves of a single sprite or backdrop panel take
+ * OPPOSITE zones and shear along the shared diagonal by 2e
+ * (hardware, Run 25: the split through Snivy's tail and the field
+ * behind it). While this is set, submit_triangle takes the zone
+ * from the whole draw's mean screen y instead of the triangle's.
+ * Only the zone SIGN is carried; the magnitude is computed in
+ * submit_triangle from the frame's own s_frameSd, as before. */
+static bool s_drawZoneOverride;
+static bool s_drawZoneFoe;
 /* The published frame's scene class (publish_swap, under the display
  * lock): the compositor's stereo_2d gate reads this. */
 static int s_displayScene = PBW2_G3_SCENE_OTHER;
@@ -1775,15 +1791,24 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
         clearDepth = 1.0f - depthScale / clearW;
     }
 
-    /* Stereo pair-async: at WIDTH (battles, menus — where the sync
-     * readback tax is felt) with gpu_async on, the pair is submitted
-     * as one pending unit instead of force-syncing both eyes. Wide
-     * stereo field frames keep the force-sync path for now. If the
-     * pair cannot be staged or submitted (arena capacity across two
-     * eyes is the realistic cause), degrade to exactly the force-sync
-     * stereo rendering below — never to a half-submitted pair. */
-    bool pairAsync = s_frameStereoActive && !s_frameCapture && s_width == WIDTH &&
-                     PbW2_PicaAsyncEnabled() && PbW2_PicaPairReady();
+    /* Stereo pair-async: with gpu_async on, the pair is submitted
+     * as one pending unit instead of force-syncing both eyes. This
+     * was built for WIDTH frames (menus — where the sync readback
+     * tax is felt); the perf-round2 lane extends it to WIDE_WIDTH
+     * frames, which is where battles and the wide field actually
+     * render under wide_field, so the path finally reaches the
+     * frames it was built for. For wide frames the pica side
+     * enforces readiness itself inside PbW2_PicaStagePairLeft (its
+     * right-eye buffers are allocated there, before any GPU
+     * submission), so this gate only pre-checks the WIDTH pair's
+     * init-time buffers. If the pair cannot be staged or submitted
+     * (allocation failure, or arena capacity across two eyes),
+     * degrade to exactly the force-sync stereo rendering below —
+     * never to a half-submitted pair. */
+    bool pairAsync = s_frameStereoActive && !s_frameCapture &&
+                     (s_width == WIDTH || s_width == WIDE_WIDTH) &&
+                     PbW2_PicaAsyncEnabled() &&
+                     (s_width != WIDTH || PbW2_PicaPairReady());
     if (pairAsync) {
         if (render_eye_with_pica(0, s_frameBuffers[0].color, textures, wBuffer, depthScale, clearDepth, trace, 1) &&
             render_eye_with_pica(1, s_frameBuffers[1].color, textures, wBuffer, depthScale, clearDepth, trace, 2)) {
@@ -1967,15 +1992,28 @@ static void submit_triangle(const ClipVertex *a, const ClipVertex *b, const Clip
              * against each other. The single remaining step sits
              * at the horizon row, where the 2D row split steps
              * too. A straddling polygon takes its mean's zone
-             * wholesale — the same mean rule SS already uses. */
+             * wholesale — the same mean rule SS already uses.
+             * The mean is the DRAW's mean: a quad arrives here as
+             * two triangles, and when emit_vertex submits a quad
+             * it arms s_drawZoneOverride with the zone of the
+             * whole quad's mean, so both halves take the same
+             * zone. Without that, the two triangles' own means
+             * straddle the split row for any tall quad (the
+             * player's back sprite above all: top ~65, feet
+             * ~175 puts one triangle's mean on each side) and
+             * the draw shears along its diagonal. */
             float base = (float)((s_frameSd + 1) / 2);
             float e = 0.0f;
             if (s_frameStereo2d == 2) {
-                float meanY = 0.0f;
-                for (unsigned i = 0; i < count; ++i) meanY += input[i].y;
-                meanY /= (float)count;
                 float zone = (float)(s_frameSd + 1) / 3.0f;
-                e = meanY < (float)PBW2_BATTLE_SPLIT_ROW ? zone : -zone;
+                if (s_drawZoneOverride) {
+                    e = s_drawZoneFoe ? zone : -zone;
+                } else {
+                    float meanY = 0.0f;
+                    for (unsigned i = 0; i < count; ++i) meanY += input[i].y;
+                    meanY /= (float)count;
+                    e = meanY < (float)PBW2_BATTLE_SPLIT_ROW ? zone : -zone;
+                }
             }
             for (unsigned i = 0; i < count; ++i) shR[i] = base + e;
         } else {
@@ -2027,6 +2065,29 @@ static s64 matrix_dot(const MtxFx44 *matrix, const s16 vector[3], unsigned axis)
          + (s64)vector[2] * matrix->m[2][axis];
 }
 
+/* Arm the per-draw battle zone override for one quad: the zone is
+ * decided by the mean of the quad's four screen-space y values —
+ * the same viewport transform submit_triangle applies — so the
+ * quad's two triangles cannot take opposite zones. Returns false
+ * (override left disarmed) if any vertex is degenerate, matching
+ * the cases submit_triangle rejects outright. */
+static bool arm_draw_zone(const ClipVertex *v0, const ClipVertex *v1,
+                          const ClipVertex *v2, const ClipVertex *v3) {
+    const ClipVertex *quad[4] = {v0, v1, v2, v3};
+    unsigned y0 = (s_viewport >> 8) & 255, y1 = (s_viewport >> 24) & 255;
+    float sy = (y1 - y0 + 1) * 0.5f;
+    float meanY = 0.0f;
+    for (unsigned i = 0; i < 4; ++i) {
+        float w = quad[i]->vertex.w;
+        if (w < 0.000001f && w > -0.000001f) return false;
+        meanY += (float)HEIGHT - (float)y0 - sy * (quad[i]->vertex.y / w + 1.0f);
+    }
+    meanY *= 0.25f;
+    s_drawZoneFoe = meanY < (float)PBW2_BATTLE_SPLIT_ROW;
+    s_drawZoneOverride = true;
+    return true;
+}
+
 static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
     if (!s_inPrimitive) return;
     float c[4];
@@ -2059,8 +2120,10 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
         break;
     case GX_BEGIN_QUADS:
         if (s_count == 4) {
+            bool armed = arm_draw_zone(&s_strip[0], &s_strip[1], &s_strip[2], current);
             submit_triangle(&s_strip[0], &s_strip[1], &s_strip[2]);
             submit_triangle(&s_strip[0], &s_strip[2], current);
+            if (armed) s_drawZoneOverride = false;
             s_count = 0;
         }
         break;
@@ -2075,8 +2138,10 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
         if (s_count >= 4 && !(s_count & 1)) {
             const ClipVertex *a = &s_strip[(s_count - 4) & 3], *b = &s_strip[(s_count - 3) & 3];
             const ClipVertex *c = &s_strip[(s_count - 2) & 3];
+            bool armed = arm_draw_zone(a, b, c, current);
             submit_triangle(a, b, current);
             submit_triangle(a, current, c);
+            if (armed) s_drawZoneOverride = false;
         }
         break;
     }
@@ -2147,6 +2212,11 @@ static void publish_swap(u32 flags, bool afterVBlank) {
     (void)flags;
     (void)afterVBlank;
 #endif
+    /* Exit park point (round 2): every frame publish funnels through
+     * here on the game thread, before any resolve/finish below can
+     * enter a GPU fence — one atomic load while no shutdown is in
+     * progress. See host.h. */
+    Pbw2_HostParkPoint();
     start_frame();
 #ifdef PBW2_GPU_GEOMETRY
     /* Async readback (Build 24): resolve the previous GPU frame first —

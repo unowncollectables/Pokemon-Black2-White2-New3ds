@@ -7,6 +7,7 @@
 #include "nitro/fs.h"
 #include "config.h"
 #include "fs_prefetch.h"
+#include "host.h"
 #include "log.h"
 #include "save_shim.h"
 #include "workers.h"
@@ -854,6 +855,15 @@ s32 FS_ReadFile(FSFile *file, void *dest, s32 size) {
     if (size == 0) {
         return 0;
     }
+    /* Exit-path breadcrumb + park point (round 2): a game thread in
+     * a long load (zone entry, overlay chain) can spend seconds
+     * calling reads back to back without returning to the frame
+     * loop's waits. Stamp the phase and check the park here, at the
+     * head of the read — before the cache lock below is taken, so a
+     * parked thread never holds it. One atomic load per read during
+     * play. */
+    Pbw2_HostGamePhaseSet(PBW2_PHASE_FS_READ);
+    Pbw2_HostParkPoint();
     if (file->argument) {
         /* Adopt staged prefetch blocks before serving the read
          * (Platinum adopts at the head of its read path), and stamp

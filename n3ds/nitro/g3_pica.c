@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "g3_pica.h"
 
+#include "host.h"
 #include "log.h"
 
 #include <3ds.h>
@@ -42,6 +43,15 @@ static u32 *s_widePixels;
  * stereo keeps the force-sync path. */
 static C3D_RenderTarget *s_targetRight;
 static u32 *s_pixelsRight;
+/* Wide pair-async (perf-round2): the right eye's wide target and
+ * readback buffer, the wide counterparts of the pair above (the mono
+ * wide target/readback, s_wideTarget/s_widePixels, serves the left
+ * eye). Lazily allocated by wide_pair_ready() on the first wide
+ * stereo frame; a failure retires the wide pair path for the boot
+ * and wide stereo keeps the force-sync path. */
+static C3D_RenderTarget *s_wideTargetRight;
+static u32 *s_widePixelsRight;
+static bool s_widePairUnavailable;
 
 void PbW2_PicaSetFrameWidth(unsigned width, u16 *native, u8 *centreAlpha, u8 *nativeAlpha) {
     s_renderWidth = width;
@@ -115,7 +125,9 @@ typedef struct {
 
 static PicaPending s_pending;
 static u16 s_stage[LCD_WIDTH * LCD_HEIGHT];
-static u16 s_stageRight[WIDTH * HEIGHT];
+/* LCD_WIDTH wide so a wide pair's right eye (outputWidth up to the
+ * 320-wide frame) fits; the 256-wide pair uses its first rows. */
+static u16 s_stageRight[LCD_WIDTH * HEIGHT];
 static bool s_resolvedPair;
 static bool s_forceSync;
 
@@ -246,23 +258,65 @@ void PbW2_PicaDropPending(void) {
     s_pairStage.staged = false;
 }
 
+/* Exit-ladder step line for the GPU teardown: flushed to the card
+ * immediately, like Shutdown's milestones (the main loop's drip is
+ * gone by now). Run 25's log ended at "workers joined" with the
+ * whole of PbW2_PicaExit a black box behind it; these steps make the
+ * next hang name its exact stage. Exit path only — nothing here runs
+ * during play. */
+static void pica_exit_step(const char *what) {
+    Log_Line("3DS", "exit: %s", what);
+    Log_Flush();
+}
+
 void PbW2_PicaExit(void) {
     if (!s_ready) return;
-    drop_pending();
+    if (s_pending.active) {
+        if (Pbw2_HostGameParkCount() > 0) {
+            /* The game side is parked, so nothing new can be queued
+             * behind the pending frame, and the park itself proves
+             * the frame's waits can still complete (the thread got
+             * out of them). Fence as before. */
+            pica_exit_step("pica: fencing pending frame (game side parked)");
+            drop_pending();
+            pica_exit_step("pica: pending frame fenced");
+        } else {
+            /* The fence is fence_pending's C3D_FrameBegin — a wait
+             * on GSP events (gxCmdQueueWait / gspWaitForAnyEvent in
+             * citro3d's render queue). An unparked game side at this
+             * point means the thread is stuck inside exactly that
+             * class of wait (Run 25: it never left gspWaitForVBlank),
+             * i.e. GSP event delivery is already starved — the fence
+             * would hang the exit on the same dead wait, and the
+             * ladder would end here with the process never exiting.
+             * The pending frame can never complete in that state;
+             * process teardown discards it either way. Drop it
+             * unfenced, say so on the card, and let the ladder run. */
+            pica_exit_step("pica: pending frame dropped UNFENCED (game side never parked; "
+                           "the fence waits on the same starved GSP events)");
+            s_pending.active = false;
+        }
+    }
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) evict(i);
+    pica_exit_step("pica: texture cache evicted");
     if (s_shader) {
         if (s_program.vertexShader) shaderProgramFree(&s_program);
         DVLB_Free(s_shader);
     }
     if (s_widePixels) linearFree(s_widePixels);
     if (s_wideTarget) C3D_RenderTargetDelete(s_wideTarget);
+    if (s_widePixelsRight) linearFree(s_widePixelsRight);
+    if (s_wideTargetRight) C3D_RenderTargetDelete(s_wideTargetRight);
     if (s_pixelsRight) linearFree(s_pixelsRight);
     if (s_targetRight) C3D_RenderTargetDelete(s_targetRight);
     if (s_pixels) linearFree(s_pixels);
     if (s_vertices) linearFree(s_vertices);
     if (s_target) C3D_RenderTargetDelete(s_target);
+    pica_exit_step("pica: targets and shader freed");
+    pica_exit_step("pica: C3D_Fini begin");
     C3D_Fini();
     s_ready = false;
+    pica_exit_step("pica: C3D_Fini done");
 }
 
 static bool s_initTried;
@@ -679,22 +733,63 @@ static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearD
     }
 }
 
+/* The wide target + readback pair (left eye / mono), allocated on
+ * first use. Returns false when the allocation fails; the caller
+ * treats the frame as unrenderable on the GPU path, as before. */
+static bool ensure_wide(void) {
+    if (s_wideTarget) return true;
+    s_widePixels = linearAlloc(LCD_WIDTH * LCD_HEIGHT * sizeof(*s_widePixels));
+    if (!s_widePixels) return false;
+    s_wideTarget = C3D_RenderTargetCreate(LCD_WIDTH, LCD_HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!s_wideTarget) {
+        linearFree(s_widePixels);
+        s_widePixels = NULL;
+        return false;
+    }
+    return true;
+}
+
+/* The wide pair's right-eye target + readback. Budget audit: one
+ * 400x240 RGBA8 readback buffer (375 KiB linear — the init log's
+ * linear-free headroom is ~22 MiB) and one 400x240 colour+depth
+ * render target (~750 KiB of the 6 MiB VRAM, alongside the ~1.1 MiB
+ * of targets already resident). A failure is sticky for the boot:
+ * staging simply reports false and wide stereo degrades to the
+ * force-sync path, so the allocation can never take the GPU path
+ * down with it. */
+static bool wide_pair_ready(void) {
+    if (s_wideTargetRight && s_widePixelsRight) return true;
+    if (s_widePairUnavailable) return false;
+    s_widePixelsRight = linearAlloc(LCD_WIDTH * LCD_HEIGHT * sizeof(*s_widePixelsRight));
+    if (s_widePixelsRight)
+        s_wideTargetRight = C3D_RenderTargetCreate(LCD_WIDTH, LCD_HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!s_wideTargetRight || !s_widePixelsRight) {
+        if (s_widePixelsRight) {
+            linearFree(s_widePixelsRight);
+            s_widePixelsRight = NULL;
+        }
+        if (s_wideTargetRight) {
+            C3D_RenderTargetDelete(s_wideTargetRight);
+            s_wideTargetRight = NULL;
+        }
+        s_widePairUnavailable = true;
+        Log_Line("GPU", "stereo pair async: wide right-eye buffers unavailable; wide stereo stays force-sync");
+        return false;
+    }
+    return true;
+}
+
 bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
+    /* Exit park point (round 2): the fences below are C3D_FrameBegin
+     * waits on GSP events — the last place the game thread can be
+     * stopped before entering one. One atomic load during play. */
+    Pbw2_HostParkPoint();
     u64 start = svcGetSystemTick();
     if (!s_batchCount) return false;
     /* The ordinary DS viewport has its own smaller target. Wide capture
      * uses a 320-wide viewport in the same allocation as native widescreen. */
     bool wide = s_renderWidth > WIDTH;
-    if (wide && !s_wideTarget) {
-        s_widePixels = linearAlloc(LCD_WIDTH * LCD_HEIGHT * sizeof(*s_widePixels));
-        if (!s_widePixels) return false;
-        s_wideTarget = C3D_RenderTargetCreate(LCD_WIDTH, LCD_HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-        if (!s_wideTarget) {
-            linearFree(s_widePixels);
-            s_widePixels = NULL;
-            return false;
-        }
-    }
+    if (wide && !ensure_wide()) return false;
     bool async = pica_async() && !s_forceSync;
     s_forceSync = false;
     /* Never queue over an unresolved frame. The raster resolves at the
@@ -757,19 +852,29 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     return true;
 }
 
-/* Stereo pair-async (WIDTH frames only for now): the left eye's
- * finish becomes a stage, not a submission. Nothing is drawn yet —
- * the batches and vertices stay in the shared arena and the right
- * eye's walk appends after them. Returns false when the pair cannot
- * be staged (no batches, wrong width, pair buffers missing, async
- * revoked, or a previous frame still in flight and unresolvable);
- * the caller then degrades to the force-sync stereo path, and the
- * next PbW2_PicaBegin abandons the arena state staged here. */
+/* Stereo pair-async: the left eye's finish becomes a stage, not a
+ * submission. Nothing is drawn yet — the batches and vertices stay
+ * in the shared arena and the right eye's walk appends after them.
+ * Returns false when the pair cannot be staged (no batches, pair
+ * buffers missing, async revoked, or a previous frame still in
+ * flight and unresolvable); the caller then degrades to the
+ * force-sync stereo path, and the next PbW2_PicaBegin abandons the
+ * arena state staged here. Wide frames (renderWidth > WIDTH: the
+ * 320-wide battles and field under wide_field) stage against the
+ * wide targets; their right-eye buffers are allocated here, on
+ * first use, so every failure still happens before any GPU
+ * submission. The native frame never stages: it is flat-only. */
 bool PbW2_PicaStagePairLeft(uint32_t clearColor, float clearDepth, uint16_t *result) {
     if (s_pairStage.staged) return false;
     if (!s_batchCount) return false;
-    if (s_renderWidth != WIDTH) return false;
-    if (!s_targetRight || !s_pixelsRight) return false;
+    if (s_native) return false;
+    if (s_renderWidth > WIDTH) {
+        if (s_renderWidth > LCD_WIDTH) return false;
+        if (!ensure_wide() || !wide_pair_ready()) return false;
+    } else {
+        if (s_renderWidth != WIDTH) return false;
+        if (!s_targetRight || !s_pixelsRight) return false;
+    }
     if (!pica_async() || s_forceSync) return false;
     /* Same safety net as PbW2_PicaFinish: never stage over an
      * unresolved frame. The raster resolves at the top of every
@@ -800,6 +905,9 @@ bool PbW2_PicaBeginPairRight(unsigned alphaRef) {
  * return happens before any GPU submission, so the caller can safely
  * degrade to re-rendering both eyes on the force-sync path. */
 bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *result) {
+    /* Exit park point (round 2): same reasoning as PbW2_PicaFinish —
+     * the stereo pair's finish enters the same C3D fences. */
+    Pbw2_HostParkPoint();
     if (!s_pairStage.staged) return false;
     uint64_t start = s_pairStage.start;
     bool async = pica_async() && !s_forceSync;
@@ -813,24 +921,40 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
         return false;
     }
     GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
-    u32 dims = GX_BUFFER_DIM(WIDTH, HEIGHT);
+    /* Wide pairs draw into the wide targets (LCD_HEIGHT tall, of
+     * which only HEIGHT rows are drawn) and transfer just the drawn
+     * rows, with the same tile-row trim as PbW2_PicaFinish's wide
+     * path; WIDTH pairs use the 256-wide targets as before. */
+    bool wide = s_pairStage.renderWidth > WIDTH;
+    unsigned stride = wide ? LCD_WIDTH : WIDTH;
+    C3D_RenderTarget *targetL = wide ? s_wideTarget : s_target;
+    C3D_RenderTarget *targetR = wide ? s_wideTargetRight : s_targetRight;
+    u32 *pixelsL = wide ? s_widePixels : s_pixels;
+    u32 *pixelsR = wide ? s_widePixelsRight : s_pixelsRight;
+    u32 *srcL = (u32 *)targetL->frameBuf.colorBuf;
+    u32 *srcR = (u32 *)targetR->frameBuf.colorBuf;
+    if (wide) {
+        srcL += (LCD_HEIGHT - HEIGHT) * LCD_WIDTH;
+        srcR += (LCD_HEIGHT - HEIGHT) * LCD_WIDTH;
+    }
+    u32 dims = GX_BUFFER_DIM(stride, HEIGHT);
     u32 flags = GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)
                 | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8);
-    emit_eye(s_target, s_pairStage.clearColor, s_pairStage.clearDepth,
+    emit_eye(targetL, s_pairStage.clearColor, s_pairStage.clearDepth,
              s_pairStage.renderWidth, HEIGHT, 0, s_pairStage.batchSplit);
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
-    GX_DisplayTransfer(s_target->frameBuf.colorBuf, dims, s_pixels, dims, flags);
-    emit_eye(s_targetRight, clearColor, clearDepth, s_renderWidth, HEIGHT,
+    GX_DisplayTransfer(srcL, dims, pixelsL, dims, flags);
+    emit_eye(targetR, clearColor, clearDepth, s_renderWidth, HEIGHT,
              s_pairStage.batchSplit, s_batchCount);
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
-    GX_DisplayTransfer(s_targetRight->frameBuf.colorBuf, dims, s_pixelsRight, dims, flags);
+    GX_DisplayTransfer(srcR, dims, pixelsR, dims, flags);
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     if (async) {
         /* Queue only: one fence at the next publish's resolve covers
          * both eyes' draws and transfers, and both converts run
          * there — the pair reaches the screen one publish late,
          * together, or not at all. */
-        s_pending = (PicaPending){true, true, s_pixels, s_pixelsRight, WIDTH, HEIGHT,
+        s_pending = (PicaPending){true, true, pixelsL, pixelsR, stride, HEIGHT,
                                   s_pairStage.outputWidth, s_pairStage.renderWidth, NULL,
                                   s_pairStage.centreAlpha, NULL, s_centreAlpha,
                                   svcGetSystemTick() - start};
@@ -841,6 +965,14 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
             pairReported = true;
             Log_Line("GPU", "stereo pair async engaged: both eyes in one submission, one fence");
         }
+        if (wide) {
+            static bool widePairReported;
+            if (!widePairReported) {
+                widePairReported = true;
+                Log_Line("GPU", "stereo pair async engaged (wide): %u-wide eyes queued as one pending pair",
+                         s_pairStage.renderWidth);
+            }
+        }
         return true;
     }
     /* Beginning the next frame waits for its predecessor, including the transfers. */
@@ -849,11 +981,11 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
         return false;
     }
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
-    GSPGPU_InvalidateDataCache(s_pixels, WIDTH * HEIGHT * sizeof(*s_pixels));
-    convert_frame(s_pixels, WIDTH, HEIGHT, s_pairStage.outputWidth, s_pairStage.renderWidth,
+    GSPGPU_InvalidateDataCache(pixelsL, stride * HEIGHT * sizeof(*pixelsL));
+    convert_frame(pixelsL, stride, HEIGHT, s_pairStage.outputWidth, s_pairStage.renderWidth,
                   NULL, s_pairStage.result, s_pairStage.centreAlpha, NULL);
-    GSPGPU_InvalidateDataCache(s_pixelsRight, WIDTH * HEIGHT * sizeof(*s_pixelsRight));
-    convert_frame(s_pixelsRight, WIDTH, HEIGHT, s_renderWidth, s_renderWidth,
+    GSPGPU_InvalidateDataCache(pixelsR, stride * HEIGHT * sizeof(*pixelsR));
+    convert_frame(pixelsR, stride, HEIGHT, s_renderWidth, s_renderWidth,
                   NULL, result, s_centreAlpha, NULL);
     s_pairStage.staged = false;
     finish_stats(svcGetSystemTick() - start, 0, 0);

@@ -4,6 +4,7 @@
  * This file is new; it does not copy that code. */
 #include "nitro/os.h"
 #include "nitro/hw.h"
+#include "host.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -229,14 +230,18 @@ extern void Pbw2_GspVblank(void);
  * stop it — it kept submitting GX work, ticking the sound system and
  * reading the card through the whole teardown (Pica exit, ndsp exit,
  * gfx exit) and into process exit, racing every free. Shutdown sets
- * the request flag; the next OS_WaitIrq on any game-side thread parks
- * that thread here instead of waiting for its interrupt. This is the
- * one point every game frame passes through with the sound thread
- * asleep (the game main loop puts it to sleep immediately before this
- * wait and only wakes it afterwards) and no host lock held. Parked
- * threads never return; process exit reclaims them. */
+ * the request flag; park points at the frame's chokepoints then park
+ * the thread permanently (round 1 parked only at OS_WaitIrq entry;
+ * Run 25 showed the thread lives inside that call's GSP vblank wait,
+ * past the check — round 2's points and phase breadcrumb are in
+ * host.h). Parked threads never return; process exit reclaims them. */
 static volatile int s_exit_park_requested;
 static volatile int s_exit_park_count;
+/* Last frame phase the game side stamped (enum Pbw2GamePhase).
+ * Written by the game thread at each phase boundary, read by
+ * Shutdown when the park times out: a breadcrumb, last writer wins,
+ * whose whole job is to name the wait a failed park died in. */
+static volatile int s_game_phase;
 
 void Pbw2_HostRequestGamePark(void) {
     __atomic_store_n(&s_exit_park_requested, 1, __ATOMIC_RELEASE);
@@ -246,20 +251,76 @@ int Pbw2_HostGameParkCount(void) {
     return __atomic_load_n(&s_exit_park_count, __ATOMIC_ACQUIRE);
 }
 
-void OS_WaitIrq(BOOL clear, OSIrqMask interrupts) {
-    if (__atomic_load_n(&s_exit_park_requested, __ATOMIC_ACQUIRE)) {
-        extern void svcSleepThread(s64 ns);
-        __atomic_fetch_add(&s_exit_park_count, 1, __ATOMIC_RELEASE);
-        for (;;) {
-            svcSleepThread(100000000LL);
-        }
+void Pbw2_HostGamePhaseSet(int phase) {
+    __atomic_store_n(&s_game_phase, phase, __ATOMIC_RELAXED);
+}
+
+int Pbw2_HostGamePhase(void) {
+    return __atomic_load_n(&s_game_phase, __ATOMIC_ACQUIRE);
+}
+
+const char *Pbw2_HostGamePhaseName(int phase) {
+    switch (phase) {
+    case PBW2_PHASE_UPDATE: return "update";
+    case PBW2_PHASE_SUBMIT: return "submit (GX swap)";
+    case PBW2_PHASE_VBLANK: return "vblank wait (gspWaitForVBlank)";
+    case PBW2_PHASE_RENDER: return "render (C3D frame fence)";
+    case PBW2_PHASE_FS_READ: return "fs read (card)";
+    case PBW2_PHASE_PARKED: return "parked";
+    default: return "none";
     }
+}
+
+/* Parks the calling game-side thread forever. Only ever entered
+ * after Shutdown set the request flag; process exit reclaims the
+ * thread. The phase stamp lands before the count increment, so a
+ * Shutdown that observes the count also observes the phase. */
+static void game_park_here(void) {
+    extern void svcSleepThread(s64 ns);
+    Pbw2_HostGamePhaseSet(PBW2_PHASE_PARKED);
+    __atomic_fetch_add(&s_exit_park_count, 1, __ATOMIC_RELEASE);
+    for (;;) {
+        svcSleepThread(100000000LL);
+    }
+}
+
+/* A park point: during play this is exactly one atomic load of the
+ * request flag. Placed at the chokepoints the game thread passes
+ * every frame between its unbounded waits — frame publish, GPU
+ * finish, card read head — so a shutdown that lands while the
+ * thread is anywhere except inside a GSP wait parks it within the
+ * frame, and one that lands inside a wait parks it at the first
+ * chokepoint after the wait returns (see OS_WaitIrq below). */
+void Pbw2_HostParkPoint(void) {
+    if (__atomic_load_n(&s_exit_park_requested, __ATOMIC_ACQUIRE)) {
+        game_park_here();
+    }
+}
+
+void OS_WaitIrq(BOOL clear, OSIrqMask interrupts) {
+    Pbw2_HostParkPoint();
     if (clear) __atomic_fetch_and(&s_irq_check, ~interrupts, __ATOMIC_RELAXED);
     if (!(interrupts & OS_IE_V_BLANK) || (__atomic_load_n(&s_irq_check, __ATOMIC_RELAXED) & interrupts)) return;
 
     /* Only the game thread dispatches its DS interrupt handler. The LCD
-     * thread waits for scanout independently to present its frame. */
+     * thread waits for scanout independently to present its frame.
+     * Round 2: the wait below is where the game thread actually lives
+     * — over half its frame on hardware (PERF2 wait+irq) — and it is
+     * an unbounded wait on a GSP event. Round 1's park check sat only
+     * at this function's entry, so a shutdown requested while the
+     * thread was in the wait depended on the wait returning; in the
+     * HOME exit sequence GSP stops delivering vblank events to the
+     * process and it never did (Run 25: park count 0 after 2 s).
+     * Stamp the phase so that failure names this wait, and re-check
+     * the park the moment the wait does return, before the vblank
+     * dispatch can lead the thread into another frame's submits. A
+     * thread still inside the wait when teardown runs is quiesced in
+     * the only sense teardown needs: it holds no host lock (the sound
+     * thread is asleep, put there by the game loop before this wait)
+     * and submits nothing. */
+    Pbw2_HostGamePhaseSet(PBW2_PHASE_VBLANK);
     Pbw2_GspVblank();
+    Pbw2_HostParkPoint();
     pbw2_vblank();
 }
 

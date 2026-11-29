@@ -64,7 +64,10 @@
  * notes with the driver's own constants (see the FSS block below
  * seq_sample_speed); the sustain byte converts through the
  * driver's square-law table (round 2). Sampled notes follow track pitch and
- * pitch-bend changes. PSG/noise uses the pitch at note-on. */
+ * pitch-bend changes. PSG/noise bakes its envelope at note-on, but
+ * its pitch is live too (round 5, audio-round5.md): the 0xE3 sweep
+ * glide is rendered into the bake, and post-note-on bend/LFO terms
+ * follow as a playback-rate delta, like the sampled path's speed. */
 
 #define SEQ_SLOTS 32
 #define SEQ_TRACKS 16
@@ -346,6 +349,10 @@ typedef struct {
     u32 sweepLen, sweepCnt;
     BOOL manualSweep; /* sweepLen counts sequence ticks, not driver ticks */
     int dynPitch;     /* last pitch total written to the channel */
+    int synthBasePitch; /* synth voices: the pitch term the bake used
+                         * (transpose*64 + track pitch at note-on);
+                         * the tick step applies only the delta since
+                         * then, as a playback rate (round 5) */
     BOOL active;
 } SeqNote;
 
@@ -402,6 +409,10 @@ typedef struct {
     int fadeFramesLeft, fadeFramesTotal, fadeStartVol;
     u64 fadeStartTick;
     BOOL stopAtFadeEnd;
+    BOOL draining;     /* tracks ended naturally; sounding voices ring
+                        * out before the slot is freed (round 5) */
+    BOOL finishLogged; /* finish lines already emitted (at drain start) */
+    u32 drainStartTick;
     BOOL paused;
     int tempoRatio; /* 256 = 1.0 */
     /* SSEQ player variables (0xA0-0xBD command family): one array
@@ -1101,8 +1112,27 @@ static void seq_synth_apply_overrides(SeqWave *wave, const SeqTrack *track) {
     if (track->release != 0xff) wave->release = track->release;
 }
 
+/* The driver's sweep offset at a point in a synth note's life, in
+ * 1/64 semitones (FSS Channel.cpp: totalAdj += sweepPitch *
+ * (len - cnt) / len). Manual sweeps (portaTime 0) count SEQUENCE
+ * ticks; automatic ones count driver ticks. The offset is the full
+ * sweep at the note's first tick and reaches 0 at cnt == len. */
+static int seq_synth_sweep_offset(int total, u32 len, BOOL manual, int drvTick,
+                                  float t, float seqTickSeconds) {
+    u32 cnt;
+    if (total == 0 || len == 0) return 0;
+    if (manual) {
+        cnt = seqTickSeconds > 0.0f ? (u32)(t / seqTickSeconds) : len;
+    } else {
+        cnt = drvTick > 0 ? (u32)drvTick : 0;
+    }
+    if (cnt > len) cnt = len;
+    return (int)((s64)total * (s64)(len - cnt) / (s64)len);
+}
+
 static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSeconds,
-                          float *releaseSeconds) {
+                          int sweepTotal, u32 sweepLen, BOOL sweepManual,
+                          float seqTickSeconds, float *releaseSeconds) {
     float freq = 440.0f * powf(2.0f, (float)((note - 69) * 64 + pitch) / (12 * 64));
     /* The baked envelope is the driver envelope (SeqEnv), stepped
      * at the driver's tick: the gate spans a whole number of
@@ -1136,6 +1166,7 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
         {-1, 1, 1, 1, 1, 1, 1, 1},    {-1, -1, -1, -1, -1, -1, -1, -1},
     };
     float stepRate = 8.0f * freq;
+    int stepTick = -1; /* driver tick stepRate was last computed for */
     float stepAcc = 0.0f;
     u32 dutyStep = 0;
     u32 lfsr = 0x7FFFu;
@@ -1165,6 +1196,20 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
             seq_env_step(&env);
         }
         envGain = seq_env_gain(env.amp);
+        if (tickIdx != stepTick) {
+            /* Round 5: the 0xE3 sweep glide is part of the note, so
+             * it is rendered into the bake — the step rate follows
+             * the driver's linear sweep curve, recomputed per
+             * driver tick. Without a sweep this is the old constant
+             * rate, bit-identical. */
+            stepTick = tickIdx;
+            stepRate = 8.0f * 440.0f *
+                       powf(2.0f, (float)((note - 69) * 64 + pitch +
+                                          seq_synth_sweep_offset(sweepTotal, sweepLen,
+                                                                 sweepManual, tickIdx, t,
+                                                                 seqTickSeconds)) /
+                                      (12 * 64));
+        }
         stepAcc += stepRate / (float)SEQ_SYNTH_RATE;
         while (stepAcc >= 1.0f) {
             stepAcc -= 1.0f;
@@ -1224,6 +1269,31 @@ static void seq_set_tie(SeqSlot *slot, int trackIdx, bool enabled) {
     slot->tracks[trackIdx].tie = enabled;
 }
 
+/* Read-only preview of the sweep seq_note_start_mod will latch for
+ * a note started now, so the synth bake can render the glide. The
+ * math is seq_note_start_mod's own (FSS UpdatePorta): the glide
+ * starts at the track's 0xE3 sweep pitch plus the portamento-key
+ * term and runs for the note's length in sequence ticks when
+ * portaTime is 0 (manual), or (|sweep| * portaTime^2) >> 11 driver
+ * ticks otherwise. No glide at all when the portamento bit is off. */
+static void seq_synth_sweep_preview(const SeqTrack *track, int key, u32 duration,
+                                    int *outTotal, u32 *outLen, BOOL *outManual) {
+    int total = track->sweepPitch;
+    *outLen = 0;
+    *outManual = FALSE;
+    if (track->portamento) {
+        total += (track->portaKey - key) * 64;
+        if (track->portaTime == 0) {
+            *outLen = duration;
+            *outManual = TRUE;
+        } else {
+            u32 mag = total < 0 ? (u32)-total : (u32)total;
+            *outLen = (u32)(((u64)mag * (u32)track->portaTime * (u32)track->portaTime) >> 11);
+        }
+    }
+    *outTotal = total;
+}
+
 static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32 duration) {
     SeqTrack *track = &slot->tracks[trackIdx];
     SeqWave wave;
@@ -1237,6 +1307,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     BOOL loop;
     int loopStart, samples, rate, speed;
     int samplePitch = 0;
+    int synthBasePitch = 0;
     u32 endTick;
     float releaseSeconds = 0.0f;
 
@@ -1312,11 +1383,24 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
          * whenever the gate ended below full level. */
         releaseSeconds = SEQ_ENV_TICK_SECONDS * (float)s_envFallCycles[wave.release & 127];
     } else {
-        /* PSG and noise bake the envelope into the generated buffer. */
+        /* PSG and noise bake the envelope into the generated buffer.
+         * Round 5: the note-on sweep glide is baked too (it is fully
+         * determined at note-on), and the bake's pitch term is kept
+         * on the voice so the tick step can follow later bend/LFO
+         * changes as a rate delta. */
         int pitch = track->transpose * 64 + seq_track_pitch(track);
         float noteSeconds = slot->tempo > 0 ? (float)duration / ((float)slot->tempo * 0.8f) : 0.0f;
+        int sweepTotal;
+        u32 sweepLen;
+        BOOL sweepManual;
+        float seqTickSeconds = slot->tempo > 0 ? 1.0f / ((float)slot->tempo * 0.8f) : 0.0f;
+        seq_synth_sweep_preview(track, note + track->transpose, duration,
+                                &sweepTotal, &sweepLen, &sweepManual);
         releaseSeconds = 0.0f;
-        u32 synthSamples = seq_synth_note(&wave, note, pitch, noteSeconds, &releaseSeconds);
+        u32 synthSamples = seq_synth_note(&wave, note, pitch, noteSeconds, sweepTotal,
+                                          sweepLen, sweepManual, seqTickSeconds,
+                                          &releaseSeconds);
+        synthBasePitch = pitch;
         if (synthSamples == 0) {
             slot->synthesisFailed++;
             slot->droppedNotes++;
@@ -1338,7 +1422,8 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     SeqNote *voice = &track->notes[freeIdx];
     *voice = (SeqNote){
         .dsCh = -1, .note = (u8)note, .velocity = (u8)velocity, .instrumentPan = wave.pan,
-        .endTick = endTick, .samplePitch = samplePitch, .key = note + track->transpose,
+        .endTick = endTick, .samplePitch = samplePitch, .synthBasePitch = synthBasePitch,
+        .key = note + track->transpose,
         .sampled = wave.kind == 0, .held = track->tie && wave.kind == 0,
         .attack = wave.attack, .decay = wave.decay, .sustain = wave.sustain,
         .release = wave.release,
@@ -1813,14 +1898,12 @@ static BOOL seq_slot_has_tracks(SeqSlot *slot) {
     return FALSE;
 }
 
-static void seq_finish_slot(int idx) {
-    SeqSlot *slot = &s_slots[idx];
-    int t, n;
-    if (!slot->inUse) return;
-    for (t = 0; t < SEQ_TRACKS; ++t) {
-        for (n = 0; n < SEQ_TRACK_NOTES; ++n) seq_note_off(slot, t, n);
-    }
-    if (slot->handle && slot->handle->player == (struct NNSSndSeqPlayer *)slot) slot->handle->player = NULL;
+/* The finish report lines, emitted exactly once per slot: at the
+ * moment the sequence ends (drain start for a natural end, the
+ * finish itself for a forced one). */
+static void seq_log_finish(SeqSlot *slot) {
+    if (slot->finishLogged) return;
+    slot->finishLogged = TRUE;
     Log_Line("AUDIO", "SeqPlayer seq=%d finished: %lu notes, %lu dropped, gated=%lu, %lu ticks",
              slot->seqNo, (unsigned long)slot->noteCount, (unsigned long)slot->droppedNotes,
              (unsigned long)slot->gatedNotes, (unsigned long)slot->tick);
@@ -1831,8 +1914,66 @@ static void seq_finish_slot(int idx) {
         Log_Line("AUDIO", "SeqPlayer seq=%d sfx detail: calcOps=%lu noise=%lu psg=%lu",
                  slot->seqNo, (unsigned long)slot->calcOps, (unsigned long)slot->noiseNotes,
                  (unsigned long)slot->psgNotes);
+}
+
+static void seq_finish_slot(int idx) {
+    SeqSlot *slot = &s_slots[idx];
+    int t, n;
+    if (!slot->inUse) return;
+    for (t = 0; t < SEQ_TRACKS; ++t) {
+        for (n = 0; n < SEQ_TRACK_NOTES; ++n) seq_note_off(slot, t, n);
+    }
+    if (slot->handle && slot->handle->player == (struct NNSSndSeqPlayer *)slot) slot->handle->player = NULL;
+    seq_log_finish(slot);
     free(slot->seqData);
     memset(slot, 0, sizeof *slot);
+}
+
+/* Round 5: a sequence whose tracks end naturally does not take its
+ * sounding notes with it. The driver Releases the channels at
+ * sequence end (FSS Player::Stop with bKillSound=false) and the
+ * tails ring to silence on their own; the old seq_finish_slot call
+ * here hard-stopped every voice at the track end, clipping the
+ * authored release tails of exactly the short SEs whose tracks end
+ * ticks after their last note (FLD_09 loses ~140 ms of audible
+ * decay this way). So a natural end now DRAINS: the finish is
+ * logged, the game handle is detached (the sequence is over as far
+ * as the game is concerned, as on the DS), and the slot is freed
+ * when its last voice ends — enveloped notes release and free at
+ * silence in the envelope step, synth buffers play out to their
+ * baked end in seq_advance. Anything that needs the slot sooner
+ * (a new StartSeq's eviction, an explicit stop) still reaches it
+ * through seq_finish_slot and cuts the tail, as a retrigger on
+ * the DS steals the channel. The drain is time-bounded so a voice
+ * that cannot end cannot hold the slot forever. */
+static void seq_begin_drain(int idx) {
+    SeqSlot *slot = &s_slots[idx];
+    int t, n;
+    BOOL anyAlive = FALSE;
+    if (!slot->inUse) return;
+    for (t = 0; t < SEQ_TRACKS && !anyAlive; ++t) {
+        for (n = 0; n < SEQ_TRACK_NOTES; ++n) {
+            if (slot->tracks[t].notes[n].active) {
+                anyAlive = TRUE;
+                break;
+            }
+        }
+    }
+    if (!anyAlive) {
+        seq_finish_slot(idx);
+        return;
+    }
+    if (!slot->draining) {
+        slot->draining = TRUE;
+        slot->drainStartTick = slot->tick;
+        seq_log_finish(slot);
+        if (slot->handle && slot->handle->player == (struct NNSSndSeqPlayer *)slot)
+            slot->handle->player = NULL;
+        slot->handle = NULL;
+    } else if (slot->tick - slot->drainStartTick >
+               (u32)((float)slot->tempo * 0.8f * 4.0f) + 64u) {
+        seq_finish_slot(idx);
+    }
 }
 
 static void seq_advance(SeqSlot *slot, float ticks) {
@@ -1952,8 +2093,9 @@ static void seq_start_fade(SeqSlot *slot, int target, int frames, BOOL stopAtEnd
  * alone, never by rendered frames. A note whose release reaches
  * the driver's silence floor is freed here, at the exact tick —
  * releaseEndTick in seq_advance is only the backstop. Synth
- * notes are skipped: their envelope is baked into the generated
- * buffer. */
+ * notes skip the envelope work (theirs is baked into the
+ * generated buffer) but still step their LFO here so their pitch
+ * can follow the track (round 5). */
 static void seq_envelope_step(SeqSlot *slot, float dt) {
     int t, n;
     if (dt <= 0.0f) return;
@@ -1962,7 +2104,34 @@ static void seq_envelope_step(SeqSlot *slot, float dt) {
         for (n = 0; n < SEQ_TRACK_NOTES; ++n) {
             SeqNote *note = &track->notes[n];
             float gain;
-            if (!note->active || !note->enveloped || !note->wave) continue;
+            if (!note->active || !note->wave) continue;
+            if (!note->enveloped) {
+                /* Round 5: a synth voice's envelope is baked into its
+                 * buffer, but its pitch is live like a sampled
+                 * note's. Step the LFO on the driver tick and follow
+                 * post-note-on pitch changes (bend, bend range,
+                 * transpose, pitch LFO) as a playback-rate delta
+                 * from the bake's pitch term. The sweep is NOT
+                 * applied here — it was rendered into the bake.
+                 * (The type-1 volume LFO term stays unapplied for
+                 * synth voices, as before; volume and pan commands
+                 * already reach them via seq_update_volume /
+                 * seq_update_track_pan.) */
+                note->envTickAcc += dt;
+                while (note->envTickAcc >= SEQ_ENV_TICK_SECONDS) {
+                    note->envTickAcc -= SEQ_ENV_TICK_SECONDS;
+                    seq_mod_step(track, note);
+                }
+                {
+                    int delta = track->transpose * 64 + seq_track_pitch(track) +
+                                note->modPitch - note->synthBasePitch;
+                    if (delta != note->dynPitch) {
+                        note->dynPitch = delta;
+                        NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(delta));
+                    }
+                }
+                continue;
+            }
             if (note->releasing && note->env.phase != SEQ_ENV_RELEASE)
                 note->env.phase = SEQ_ENV_RELEASE;
             note->envTickAcc += dt;
@@ -2066,7 +2235,7 @@ void SeqPlayer_Tick(void) {
                 seq_envelope_step(slot, chunk);
                 ticks = chunk * (float)slot->tempo * 0.8f * ((float)slot->tempoRatio / 256.0f);
                 seq_advance(slot, ticks);
-                if (slot->inUse && !seq_slot_has_tracks(slot)) seq_finish_slot(i);
+                if (slot->inUse && !seq_slot_has_tracks(slot)) seq_begin_drain(i);
             }
         }
     }
