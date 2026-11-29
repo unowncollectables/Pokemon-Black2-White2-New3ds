@@ -893,12 +893,23 @@ static u16 sample_texture(const Texture *t, float s, float v, unsigned *alpha) {
  * The shift is at most sd screen pixels = sd/128 of clip range,
  * scaled by w like every clip-space x. Inactive, this is exactly
  * the historical limit. Shared by plane_distance and emit_vertex's
- * outside classification so the two can never disagree. */
+ * outside classification so the two can never disagree. The stereo
+ * allowance ADDS to the base limit: taking the max against the
+ * narrow-frame allowance (w + sd/128 w) silently nullified it
+ * whenever the wide camera was on (1.25 w is always larger), so in
+ * wide stereo frames the backdrop was still clipped at exactly the
+ * presented edge — and each eye's per-vertex shift (far content
+ * moves a full sd px outward) then vacated an sd-wide strip of
+ * clear colour on the eye's inner edge (Run 24: "left eye has a
+ * border on right, right eye has a border on left in 3d"). With
+ * the allowance on top, submitted backdrop geometry survives the
+ * clip out to 1.25 + sd/128 and the shifted eyes stay covered to
+ * the edge. Narrow stereo frames are unchanged (their base is w,
+ * where max and sum already agreed). */
 static float clip_limit_x(const Vertex *v) {
     float limit = s_widePrimitive ? 1.25f * v->w : v->w;
     if (s_frameStereoActive) {
-        float stereo = v->w + (float)s_frameSd * (v->w * (1.0f / 128.0f));
-        if (stereo > limit) limit = stereo;
+        limit += (float)s_frameSd * (v->w * (1.0f / 128.0f));
     }
     return limit;
 }
