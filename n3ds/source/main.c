@@ -129,13 +129,72 @@ static void Draw_Bottom(void) {
 }
 #endif
 
+/* Exit-path milestone: a log line that is flushed to the card
+ * immediately, not left in the RAM ring for the ~10 s drip. The drip
+ * runs on this thread's main loop, which has already ended when
+ * Shutdown runs — without the flush, a hang anywhere below strands
+ * every line written so far in RAM and the session log ends
+ * mid-gameplay with no trace of the exit attempt (the state of every
+ * dirty-exit log on record: 25 boots, 3 clean exits, and not one
+ * shutdown line in any of the dirty ones). With a flush per step, a
+ * hang names the step it died in. */
+static void ExitMilestone(const char *what) {
+    Log_Line("3DS", "exit: %s", what);
+    Log_Flush();
+}
+
 static void Shutdown(void) {
+    ExitMilestone("shutdown begin (apt loop ended)");
+#if defined(PBW2_LINK_GAME)
+    /* Quiesce the game side before touching anything it uses. The
+     * game thread is never joined — it cannot be, its main loop has
+     * no exit — so instead it is parked at its per-frame OS_WaitIrq
+     * (see os_host.c) and process exit reclaims it. Wait until the
+     * parked-thread count is stable for ~200 ms (several frames: any
+     * other game-side waiter reaches its own park, and a thread in a
+     * bounded host call finishes it), with a 2 s deadline so a game
+     * thread stuck in a long load cannot hold the exit hostage — the
+     * park still engages whenever it next waits, and the milestone
+     * records which way it went. */
+    Pbw2_HostRequestGamePark();
+    {
+        u64 deadline = svcGetSystemTick() + 2ull * SYSCLOCK_ARM11;
+        int lastCount = -1;
+        u64 stableSince = 0;
+        bool parked = false;
+        while (svcGetSystemTick() < deadline) {
+            int count = Pbw2_HostGameParkCount();
+            if (count > 0 && count == lastCount) {
+                if (!stableSince) {
+                    stableSince = svcGetSystemTick();
+                } else if (svcGetSystemTick() - stableSince >= SYSCLOCK_ARM11 / 5) {
+                    parked = true;
+                    break;
+                }
+            } else {
+                lastCount = count;
+                stableSince = 0;
+            }
+            svcSleepThread(10000000LL);
+        }
+        if (parked) {
+            char note[64];
+            snprintf(note, sizeof note, "game side parked (%d thread(s))", lastCount);
+            ExitMilestone(note);
+        } else {
+            ExitMilestone("game side did NOT park in 2 s; tearing down anyway");
+        }
+    }
+#endif
     /* Stop and join every worker before releasing ndsp or the GPU. */
     Workers_Shutdown();
+    ExitMilestone("workers joined");
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_PicaExit();
+    ExitMilestone("gpu down");
 #endif
     Audio_NdspExit();
+    ExitMilestone("audio down");
     Input_Exit();
     Log_Line("3DS", "exit");
     Log_Close();

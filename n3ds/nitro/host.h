@@ -14,6 +14,16 @@ void NitroHost_Frame(uint32_t pad_held);
 void NitroHost_SetTouch(uint16_t x, uint16_t y, bool pressed);
 #endif
 
+/* Shutdown quiesce for the game side: after Pbw2_HostRequestGamePark,
+ * every game-side thread that reaches its per-frame OS_WaitIrq parks
+ * there permanently instead of running another frame, so the shell
+ * can tear down the GPU, ndsp and GSP without the game racing the
+ * frees. Pbw2_HostGameParkCount reports how many threads have parked
+ * (the game main thread is the expected first). Implemented in
+ * os_host.c, next to OS_WaitIrq. */
+void Pbw2_HostRequestGamePark(void);
+int Pbw2_HostGameParkCount(void);
+
 bool NitroHost_Nitrofs(void);
 uint32_t NitroHost_ProbeBytes(void);
 uint32_t NitroHost_Pad(void);

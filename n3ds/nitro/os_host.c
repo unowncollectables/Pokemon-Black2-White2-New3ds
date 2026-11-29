@@ -223,7 +223,37 @@ void OS_SetIrqFunction(OSIrqMask interrupts, OSIrqFunction function) {
 
 extern void Pbw2_GspVblank(void);
 
+/* Host-requested game quiesce for shutdown. The game thread is a raw
+ * thread the shell never owned: it runs the game's main loop, which
+ * waits here once per frame, and nothing in the exit path used to
+ * stop it — it kept submitting GX work, ticking the sound system and
+ * reading the card through the whole teardown (Pica exit, ndsp exit,
+ * gfx exit) and into process exit, racing every free. Shutdown sets
+ * the request flag; the next OS_WaitIrq on any game-side thread parks
+ * that thread here instead of waiting for its interrupt. This is the
+ * one point every game frame passes through with the sound thread
+ * asleep (the game main loop puts it to sleep immediately before this
+ * wait and only wakes it afterwards) and no host lock held. Parked
+ * threads never return; process exit reclaims them. */
+static volatile int s_exit_park_requested;
+static volatile int s_exit_park_count;
+
+void Pbw2_HostRequestGamePark(void) {
+    __atomic_store_n(&s_exit_park_requested, 1, __ATOMIC_RELEASE);
+}
+
+int Pbw2_HostGameParkCount(void) {
+    return __atomic_load_n(&s_exit_park_count, __ATOMIC_ACQUIRE);
+}
+
 void OS_WaitIrq(BOOL clear, OSIrqMask interrupts) {
+    if (__atomic_load_n(&s_exit_park_requested, __ATOMIC_ACQUIRE)) {
+        extern void svcSleepThread(s64 ns);
+        __atomic_fetch_add(&s_exit_park_count, 1, __ATOMIC_RELEASE);
+        for (;;) {
+            svcSleepThread(100000000LL);
+        }
+    }
     if (clear) __atomic_fetch_and(&s_irq_check, ~interrupts, __ATOMIC_RELAXED);
     if (!(interrupts & OS_IE_V_BLANK) || (__atomic_load_n(&s_irq_check, __ATOMIC_RELAXED) & interrupts)) return;
 

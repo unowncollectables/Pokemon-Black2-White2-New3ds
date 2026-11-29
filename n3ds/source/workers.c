@@ -17,6 +17,12 @@ struct Worker {
 /* Main is one thread. The rest of the budget is for workers. */
 #define PBW2_WORKER_MAX 8
 
+/* Per-worker join budget at shutdown. Every worker loop is built to
+ * notice the run flag within ~50 ms (the slowest idle wait in the
+ * set), so 2 s is forty times the honest worst case; a worker that
+ * needs longer is stuck, not slow. */
+#define WORKER_JOIN_TIMEOUT_NS 2000000000ull
+
 static Worker s_workers[PBW2_WORKER_MAX];
 static int s_count;
 
@@ -65,10 +71,26 @@ void Workers_Shutdown(void) {
         if (!worker->started) {
             continue;
         }
-        threadJoin(worker->thread, UINT64_MAX);
+        Result joined = threadJoin(worker->thread, WORKER_JOIN_TIMEOUT_NS);
+        if (R_FAILED(joined)) {
+            /* A worker that will not stop must not take the whole
+             * exit down with it: name it on the card, leave its
+             * handle un-freed (the process is exiting; the kernel
+             * reclaims it) and keep tearing down. */
+            Log_Line("3DS", "worker %s did not stop in %u s (join 0x%08lx); exiting without it",
+                     worker->name, (unsigned)(WORKER_JOIN_TIMEOUT_NS / 1000000000ull),
+                     (unsigned long)joined);
+            Log_Flush();
+            worker->started = false;
+            continue;
+        }
         threadFree(worker->thread);
         worker->started = false;
         Log_Line("3DS", "joined %s", worker->name);
+        /* Flush per join: if the NEXT join hangs, this line must
+         * already be on the card — the main loop's drip flush is no
+         * longer running to carry it there. */
+        Log_Flush();
     }
     s_count = 0;
 }
