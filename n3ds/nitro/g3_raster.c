@@ -1178,6 +1178,159 @@ static uint32_t gpu_texel(const void *source, unsigned x, unsigned y) {
            | (((pixel >> 10) & 31) * 255u / 31) << 8 | alpha * 255 / 31;
 }
 
+/* Bulk texture conversion for the PICA upload (readback-perf lane).
+ * The per-texel walk above pays a function call, a format switch, a
+ * follower-struct compare and up to four bank-pointer chases for
+ * every texel of every cache miss; in a texture-heavy zone that is
+ * the dominant upload cost. This converter materialises the exact
+ * byte stream texture_byte()/palette_color() would read (per slot:
+ * bank[0] is the base, banks 1..3 OR in, a slot with no bank[0]
+ * reads as zero, tile addresses wrap at 0x80000), pre-converts the
+ * palette to RGBA8 once, and scatters the same morton tile order
+ * PbW2_PicaUpload's walk produces. Output tiles and the alpha
+ * classification are byte-identical to the per-texel path (proven
+ * by a dual-run memcmp harness in the emulator, since removed).
+ * Formats whose decode is not a plain indexed/DIRECT read
+ * (COMP4x4), the follower strip (port RAM, not VRAM) and spans over
+ * the scratch size return false and keep the per-texel path. */
+enum { BULK_SPAN_MAX = 256 * 1024 };
+static u8 s_bulkSpan[BULK_SPAN_MAX];
+static u8 s_bulkPal[512];
+
+static u32 bulk_rgba(u16 color, unsigned alpha) {
+    return ((color & 31) * 255u / 31) << 24 | (((color >> 5) & 31) * 255u / 31) << 16
+           | (((color >> 10) & 31) * 255u / 31) << 8 | alpha * 255 / 31;
+}
+
+static bool bulk_span_tiles(const Texture *t, unsigned address, unsigned bytes, u8 *out) {
+    if (bytes > BULK_SPAN_MAX) return false;
+    while (bytes) {
+        const TextureSlot *slot = &t->tiles[(address >> 17) & 3];
+        unsigned offset = address & 0x1ffff;
+        unsigned chunk = 0x20000 - offset;
+        if (chunk > bytes) chunk = bytes;
+        if (!slot->bank[0]) {
+            memset(out, 0, chunk);
+        } else if (!slot->bank[1]) {
+            memcpy(out, slot->bank[0] + offset, chunk);
+        } else {
+            for (unsigned i = 0; i < chunk; ++i) {
+                u8 value = slot->bank[0][offset + i];
+                for (unsigned b = 1; b < 4 && slot->bank[b]; ++b) value |= slot->bank[b][offset + i];
+                out[i] = value;
+            }
+        }
+        out += chunk;
+        address += chunk;
+        bytes -= chunk;
+    }
+    return true;
+}
+
+static void bulk_span_palette(const Texture *t, unsigned address, unsigned bytes, u8 *out) {
+    while (bytes) {
+        unsigned slotIndex = address >> 14;
+        unsigned offset = address & 0x3fff;
+        unsigned chunk = 0x4000 - offset;
+        if (chunk > bytes) chunk = bytes;
+        if (slotIndex >= 6 || !t->palette[slotIndex].bank[0]) {
+            memset(out, 0, chunk);
+        } else if (!t->palette[slotIndex].bank[1]) {
+            memcpy(out, t->palette[slotIndex].bank[0] + offset, chunk);
+        } else {
+            const TextureSlot *slot = &t->palette[slotIndex];
+            for (unsigned i = 0; i < chunk; ++i) {
+                u8 value = slot->bank[0][offset + i];
+                for (unsigned b = 1; b < 4 && slot->bank[b]; ++b) value |= slot->bank[b][offset + i];
+                out[i] = value;
+            }
+        }
+        out += chunk;
+        address += chunk;
+        bytes -= chunk;
+    }
+}
+
+static bool gpu_bulk_convert(const void *source, u32 *tiles, unsigned *alphaOut) {
+    const Texture *t = source;
+    unsigned width = t->width, height = t->height;
+    unsigned count = width * height;
+    unsigned spanBytes, paletteBytes;
+    switch (t->format) {
+    case GX_TEXFMT_PLTT4: spanBytes = count / 4; paletteBytes = 8; break;
+    case GX_TEXFMT_PLTT16: spanBytes = count / 2; paletteBytes = 32; break;
+    case GX_TEXFMT_PLTT256: spanBytes = count; paletteBytes = 512; break;
+    case GX_TEXFMT_A3I5: spanBytes = count; paletteBytes = 64; break;
+    case GX_TEXFMT_A5I3: spanBytes = count; paletteBytes = 16; break;
+    case GX_TEXFMT_DIRECT: spanBytes = 2 * count; paletteBytes = 0; break;
+    default: return false;
+    }
+    if (follower_texture(t)) return false;
+    if (!bulk_span_tiles(t, t->address, spanBytes, s_bulkSpan)) return false;
+    u32 palRgba[256];
+    if (paletteBytes) {
+        bulk_span_palette(t, t->paletteAddress, paletteBytes, s_bulkPal);
+        /* A3I5/A5I3 alpha is per-texel, so their palette entries are
+         * stored with a zero alpha byte and the scatter ORs the real
+         * alpha in. The PLTT formats carry final alpha in the table,
+         * including the index-0 transparency rule (param bit 29),
+         * which texture_pixel applies per texel after the palette
+         * fetch -- baking it into entry 0 is the same result. */
+        bool perTexelAlpha = t->format == GX_TEXFMT_A3I5 || t->format == GX_TEXFMT_A5I3;
+        bool color0Transparent = (t->param & (1u << 29)) != 0;
+        unsigned entries = paletteBytes / 2;
+        for (unsigned i = 0; i < entries; ++i) {
+            u16 color = (u16)((s_bulkPal[2 * i] | (s_bulkPal[2 * i + 1] << 8)) & 0x7fff);
+            unsigned alpha = perTexelAlpha ? 0 : (color0Transparent && i == 0 ? 0 : 31);
+            palRgba[i] = bulk_rgba(color, alpha);
+        }
+    }
+    unsigned alpha = 0;
+    for (unsigned y = height; y > 0; y -= 8) {
+        for (unsigned x = 0; x < width; x += 8) {
+            for (unsigned morton = 0; morton < 64; ++morton) {
+                unsigned dx = (morton & 1) | ((morton >> 1) & 2) | ((morton >> 2) & 4);
+                unsigned dy = ((morton >> 1) & 1) | ((morton >> 2) & 2) | ((morton >> 3) & 4);
+                unsigned i = (y - 1 - dy) * width + (x + dx);
+                u32 rgba;
+                switch (t->format) {
+                case GX_TEXFMT_PLTT4:
+                    rgba = palRgba[(s_bulkSpan[i >> 2] >> (2 * (i & 3))) & 3];
+                    break;
+                case GX_TEXFMT_PLTT16:
+                    rgba = palRgba[(s_bulkSpan[i >> 1] >> (4 * (i & 1))) & 15];
+                    break;
+                case GX_TEXFMT_PLTT256:
+                    rgba = palRgba[s_bulkSpan[i]];
+                    break;
+                case GX_TEXFMT_A3I5: {
+                    unsigned byte = s_bulkSpan[i];
+                    unsigned a5 = (byte >> 5) * 4 + (byte >> 6);
+                    rgba = palRgba[byte & 31] | (a5 * 255 / 31);
+                    break;
+                }
+                case GX_TEXFMT_A5I3: {
+                    unsigned byte = s_bulkSpan[i];
+                    rgba = palRgba[byte & 7] | ((byte >> 3) * 255 / 31);
+                    break;
+                }
+                default: { /* GX_TEXFMT_DIRECT */
+                    u16 color = (u16)(s_bulkSpan[2 * i] | (s_bulkSpan[2 * i + 1] << 8));
+                    rgba = bulk_rgba(color & 0x7fff, (color & 0x8000) ? 31 : 0);
+                    break;
+                }
+                }
+                unsigned texelAlpha = rgba & 255;
+                if (texelAlpha == 255) alpha |= PICA_TEX_ALPHA_OPAQUE;
+                else if (texelAlpha) alpha |= PICA_TEX_ALPHA_FRACTIONAL;
+                *tiles++ = rgba;
+            }
+        }
+    }
+    *alphaOut = alpha;
+    return true;
+}
+
 static u32 range_revision(const TextureSlot *slots, unsigned bankSize, unsigned count, unsigned address, unsigned size) {
     u32 latest = 0;
     while (size && address / bankSize < count) {
@@ -1298,17 +1451,18 @@ typedef struct {
 static CompressedPaletteSpan s_paletteSpans[GPU_TEXTURES_MAX];
 
 /* Zone transition (called from GFL_G3DSysCreate): texture VRAM is about
- * to be rewritten wholesale and the PICA cache key is a write-order
- * stamp, not content, so no resident texture or palette span may be
- * trusted across it. Invalidate both; each zone then starts from the
- * known-good empty-cache state (the first-entry state that always
- * rendered textured). Also drop the previous-frame reuse state, which
- * names textures from the old zone. Fix v1 put this call in
- * PbW2_G3RasterReset, but REQ-18 proved RasterReset never runs per
- * entry -- its only caller is PbW2_G3InterceptInit (boot-time). */
+ * to be rewritten wholesale. The raster-side palette spans and the
+ * previous-frame reuse state name the old zone's mappings, so they
+ * still reset here. The PICA texture cache no longer resets with
+ * them (readback-perf lane): since Build 30 its key is content, not
+ * a write-order stamp, so resident entries self-validate against
+ * the recomputed key and stale ones age out via the LRU -- see
+ * PbW2_PicaDropPending. Fix v1 put this call in PbW2_G3RasterReset,
+ * but REQ-18 proved RasterReset never runs per entry -- its only
+ * caller is PbW2_G3InterceptInit (boot-time). */
 void PbW2_G3RasterInvalidateZone(void) {
 #ifdef PBW2_GPU_GEOMETRY
-    PbW2_PicaInvalidate();
+    PbW2_PicaDropPending();
     memset(s_paletteSpans, 0, sizeof s_paletteSpans);
     s_previousGpuFrame = false;
 #endif
@@ -1431,7 +1585,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         invWidth[i] = 1.0f / tex->width;
         invHeight[i] = 1.0f / tex->height;
         if (tex->format) {
-            PicaTexture image = {tex->width, tex->height, tex->param, tex, gpu_texel, textures[i]};
+            PicaTexture image = {tex->width, tex->height, tex->param, tex, gpu_texel, textures[i], gpu_bulk_convert};
             gpuSlots[i] = PbW2_PicaUpload(&image);
             if (gpuSlots[i] < 0) return false;
             if (trace) {

@@ -8,7 +8,14 @@
 #include <string.h>
 
 enum { WIDTH = 256, HEIGHT = 192, LCD_WIDTH = 400, LCD_HEIGHT = 240, VERTICES = 24576, BATCHES = 1024 };
-enum { TEXTURE_CACHE_BYTES = 8 * 1024 * 1024 };
+/* 16 MiB (raised from 8, readback-perf lane): heavy field zones
+ * sustain ~280 uploads per 120-frame window, part streaming and
+ * part LRU thrash against the old budget. Textures allocate from
+ * the linear heap; the init log below prints the free headroom and
+ * the window line's failure counter must stay zero -- a TexInit
+ * failure is counted there, so the hardware log itself verdicts
+ * whether the heap sustains this budget. */
+enum { TEXTURE_CACHE_BYTES = 16 * 1024 * 1024 };
 
 extern const u8 _binary_g3_pass_shbin_start[], _binary_g3_pass_shbin_end[];
 
@@ -50,9 +57,30 @@ static struct {
     uint64_t frame;
     unsigned bytes, alpha;
 } s_texture[PICA_TEXTURE_SLOTS];
+/* One-word pre-filter for the lookup scan: a slot whose tag
+ * differs cannot hold the key, so the 40-byte memcmp only runs
+ * on tag matches. The tag mixes every key field (including both
+ * content hashes), so collisions are rare and always resolved by
+ * the memcmp -- the tag never decides a hit, only a miss. */
+static u32 s_textureTag[PICA_TEXTURE_SLOTS];
+static u32 key_tag(const PicaTextureKey *key) {
+    u32 tag = key->param ^ key->palette ^ key->banks;
+    for (unsigned i = 0; i < 7; ++i) tag ^= key->revision[i];
+    return tag * 2654435761u | 1u;
+}
 static Batch s_batch[BATCHES];
 static unsigned s_vertexCount, s_batchCount, s_cacheBytes, s_uploads, s_hits;
 static unsigned s_invalidations;
+/* Perf splits for the [GPU] window line (readback-perf lane): the
+ * upload conversion time and bytes accumulate per upload; the
+ * readback fence vs invalidate+convert times accumulate per resolved
+ * or sync-finished frame. finish_stats drains all four each window. */
+static uint64_t s_uploadConvTicks;
+static unsigned s_uploadBytesWindow, s_uploadsWindow;
+static uint64_t s_fenceTicks, s_convertTicks;
+static unsigned s_splitCount;
+static unsigned s_evictionsWindow, s_uploadFailWindow, s_bulkWindow;
+static unsigned s_uploadHist[4];
 static unsigned s_alphaRef;
 static uint64_t s_frame;
 static bool s_ready;
@@ -133,28 +161,32 @@ bool PbW2_PicaInit(void) {
     }
     shaderProgramInit(&s_program);
     shaderProgramSetVsh(&s_program, &s_shader->DVLE[0]);
+    Log_Line("GPU", "PICA init: linear free %u KiB, texture cache budget %u KiB",
+             (unsigned)(linearSpaceFree() / 1024), TEXTURE_CACHE_BYTES / 1024);
     return true;
 }
 
 static void evict(unsigned i) {
     if (!s_texture[i].bytes) return;
+    ++s_evictionsWindow;
     C3D_TexDelete(&s_texture[i].texture);
     s_cacheBytes -= s_texture[i].bytes;
     s_texture[i].bytes = 0;
     /* Leave no stale record behind: the slot must not carry the evicted
      * texture's key, frame stamp or alpha into its next life. */
     memset(&s_texture[i].key, 0, sizeof s_texture[i].key);
+    s_textureTag[i] = 0;
     s_texture[i].frame = 0;
     s_texture[i].alpha = 0;
 }
 
-/* Zone transitions rewrite texture VRAM wholesale, and the cache key is a
- * write-order stamp, not content: no resident entry can be trusted across
- * one. Drop the whole cache so each zone starts from the known-good empty
- * state (the first-entry state that always rendered textured). The
- * re-upload cost is already being paid -- keys advance on every zone load
- * either way. Hits/uploads stay cumulative so tester comparisons across
- * entries still work; invalidations counts the resets themselves. */
+/* Zone transitions no longer drop the texture cache: since Build 30
+ * the key is content-bearing, so resident entries self-validate and
+ * stale ones age out via the LRU. See PbW2_PicaDropPending. (The
+ * evict-all PbW2_PicaInvalidate remains for any caller that truly
+ * needs a cold cache.) Hits/uploads stay cumulative so tester
+ * comparisons across entries still work; invalidations counts the
+ * full resets themselves. */
 static bool pica_async(void) {
     return (__atomic_load_n(&s_options, __ATOMIC_RELAXED) & PICA_ASYNC) != 0;
 }
@@ -194,6 +226,24 @@ void PbW2_PicaInvalidate(void) {
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) evict(i);
     s_cacheBytes = 0;
     ++s_invalidations;
+}
+
+/* Zone transitions (readback-perf lane): fence and drop any
+ * in-flight frame and abandon pair staging, but leave the texture
+ * cache resident. Since Build 30 the upload key is content-bearing
+ * (FNV-1a hashes of the texel and palette spans folded into the
+ * key), so after a transition a resident entry is only ever hit
+ * when the material's recomputed key -- bank mapping, revision
+ * stamps and both content hashes -- still matches, which is the
+ * same proof the hit test already trusts within a zone. Entries
+ * the new zone does not reference age out through the normal LRU.
+ * The pre-Build-30 evict-all existed because the key was then a
+ * write-order stamp that could not make that proof; it also forced
+ * a full re-upload of every texture shared between zones (field
+ * tilesets, actor sprites) on every crossing. */
+void PbW2_PicaDropPending(void) {
+    drop_pending();
+    s_pairStage.staged = false;
 }
 
 void PbW2_PicaExit(void) {
@@ -283,16 +333,18 @@ static unsigned oldest_unreferenced(void) {
 
 int PbW2_PicaUpload(const PicaTexture *texture) {
     unsigned width = texture->width, height = texture->height;
-    if (width > 1024 || height > 1024) return -1;
+    if (width > 1024 || height > 1024) { ++s_uploadFailWindow; return -1; }
+    u32 tag = key_tag(&texture->key);
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
-        if (s_texture[i].bytes && !memcmp(&s_texture[i].key, &texture->key, sizeof texture->key)) {
+        if (s_texture[i].bytes && s_textureTag[i] == tag
+            && !memcmp(&s_texture[i].key, &texture->key, sizeof texture->key)) {
             s_texture[i].frame = s_frame;
             ++s_hits;
             return i;
         }
     }
     unsigned bytes = width * height * 4;
-    if (bytes > TEXTURE_CACHE_BYTES) return -1;
+    if (bytes > TEXTURE_CACHE_BYTES) { ++s_uploadFailWindow; return -1; }
     /* Choose the slot and prove the byte budget before evicting anything.
      * A free slot is kept even when the cache is over budget -- the budget
      * is then met by evicting other unreferenced slots, not by throwing
@@ -306,14 +358,14 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     while (slot < PICA_TEXTURE_SLOTS && s_texture[slot].bytes) ++slot;
     if (slot == PICA_TEXTURE_SLOTS) {
         slot = oldest_unreferenced();
-        if (slot == PICA_TEXTURE_SLOTS) return -1;
+        if (slot == PICA_TEXTURE_SLOTS) { ++s_uploadFailWindow; return -1; }
     }
     unsigned reclaimable = 0;
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
         if (s_texture[i].bytes && (i == slot || s_texture[i].frame != s_frame))
             reclaimable += s_texture[i].bytes;
     }
-    if (s_cacheBytes - reclaimable + bytes > TEXTURE_CACHE_BYTES) return -1;
+    if (s_cacheBytes - reclaimable + bytes > TEXTURE_CACHE_BYTES) { ++s_uploadFailWindow; return -1; }
 
     C3D_Tex *tex = &s_texture[slot].texture;
     /* A victim is always fully evicted and re-initialised, never overwritten
@@ -326,33 +378,43 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     evict(slot);
     while (s_cacheBytes + bytes > TEXTURE_CACHE_BYTES) {
         unsigned oldest = oldest_unreferenced();
-        if (oldest == PICA_TEXTURE_SLOTS) return -1; /* Unreachable: the budget was proven above. */
+        if (oldest == PICA_TEXTURE_SLOTS) { ++s_uploadFailWindow; return -1; } /* Unreachable: the budget was proven above. */
         evict(oldest);
     }
-    if (!C3D_TexInit(tex, width, height, GPU_RGBA8)) return -1;
+    if (!C3D_TexInit(tex, width, height, GPU_RGBA8)) { ++s_uploadFailWindow; return -1; }
     s_cacheBytes += bytes;
     u32 *tiles = tex->data;
     unsigned alpha = 0;
-    /* Walk complete PICA tiles so writes stay within contiguous cache lines.
-     * PICA's origin is below the image while DS T starts at the top. */
-    for (unsigned y = height; y > 0; y -= 8) {
-        for (unsigned x = 0; x < width; x += 8) {
-            for (unsigned morton = 0; morton < 64; ++morton) {
-                unsigned dx = (morton & 1) | ((morton >> 1) & 2) | ((morton >> 2) & 4);
-                unsigned dy = ((morton >> 1) & 1) | ((morton >> 2) & 2) | ((morton >> 3) & 4);
-                u32 rgba = texture->texel(texture->source, x + dx, y - 1 - dy);
-                unsigned texelAlpha = rgba & 255;
-                if (texelAlpha == 255) alpha |= PICA_TEX_ALPHA_OPAQUE;
-                else if (texelAlpha) alpha |= PICA_TEX_ALPHA_FRACTIONAL;
-                *tiles++ = rgba;
+    uint64_t convStart = svcGetSystemTick();
+    bool converted = texture->bulk && texture->bulk(texture->source, tiles, &alpha);
+    if (!converted) {
+        /* Walk complete PICA tiles so writes stay within contiguous cache lines.
+         * PICA's origin is below the image while DS T starts at the top. */
+        for (unsigned y = height; y > 0; y -= 8) {
+            for (unsigned x = 0; x < width; x += 8) {
+                for (unsigned morton = 0; morton < 64; ++morton) {
+                    unsigned dx = (morton & 1) | ((morton >> 1) & 2) | ((morton >> 2) & 4);
+                    unsigned dy = ((morton >> 1) & 1) | ((morton >> 2) & 2) | ((morton >> 3) & 4);
+                    u32 rgba = texture->texel(texture->source, x + dx, y - 1 - dy);
+                    unsigned texelAlpha = rgba & 255;
+                    if (texelAlpha == 255) alpha |= PICA_TEX_ALPHA_OPAQUE;
+                    else if (texelAlpha) alpha |= PICA_TEX_ALPHA_FRACTIONAL;
+                    *tiles++ = rgba;
+                }
             }
         }
     }
     C3D_TexFlush(tex);
+    s_uploadConvTicks += svcGetSystemTick() - convStart;
+    s_uploadBytesWindow += bytes;
+    ++s_uploadsWindow;
+    if (converted) ++s_bulkWindow;
+    ++s_uploadHist[bytes < 16384 ? 0 : bytes < 65536 ? 1 : bytes < 262144 ? 2 : 3];
     C3D_TexSetFilter(tex, GPU_NEAREST, GPU_NEAREST);
     unsigned mode = texture->mode;
     C3D_TexSetWrap(tex, wrap(mode & (1u << 16), mode & (1u << 18)), wrap(mode & (1u << 17), mode & (1u << 19)));
     s_texture[slot].key = texture->key;
+    s_textureTag[slot] = tag;
     s_texture[slot].frame = s_frame;
     s_texture[slot].bytes = bytes;
     s_texture[slot].alpha = alpha;
@@ -469,6 +531,28 @@ static void finish_stats(uint64_t ticks, uint64_t queueTicks, uint64_t resolveTi
             Log_Line("GPU", "stereo pair readback: %u pairs queued in window", s_pairQueued);
             s_pairQueued = 0;
         }
+        if (s_uploadsWindow || s_evictionsWindow || s_uploadFailWindow) {
+            Log_Line("GPU", "uploads this window: %u (%u KiB), conversion total %u us, bulk %u, evictions %u, failures %u, cache %u KiB, sizes <16K %u <64K %u <256K %u big %u",
+                     s_uploadsWindow, s_uploadBytesWindow / 1024,
+                     (unsigned)(s_uploadConvTicks * 1000000ull / SYSCLOCK_ARM11),
+                     s_bulkWindow, s_evictionsWindow, s_uploadFailWindow, s_cacheBytes / 1024,
+                     s_uploadHist[0], s_uploadHist[1], s_uploadHist[2], s_uploadHist[3]);
+            s_uploadConvTicks = 0;
+            s_uploadBytesWindow = 0;
+            s_uploadsWindow = 0;
+            s_bulkWindow = 0;
+            s_evictionsWindow = 0;
+            s_uploadFailWindow = 0;
+            s_uploadHist[0] = s_uploadHist[1] = s_uploadHist[2] = s_uploadHist[3] = 0;
+        }
+        if (s_splitCount) {
+            Log_Line("GPU", "readback split: fence avg %u us, invalidate+convert avg %u us (%u frames)",
+                     (unsigned)(s_fenceTicks * 1000000ull / ((uint64_t)s_splitCount * SYSCLOCK_ARM11)),
+                     (unsigned)(s_convertTicks * 1000000ull / ((uint64_t)s_splitCount * SYSCLOCK_ARM11)),
+                     s_splitCount);
+            s_fenceTicks = s_convertTicks = 0;
+            s_splitCount = 0;
+        }
         totalTicks = 0;
         sampleCount = 0;
     }
@@ -490,6 +574,7 @@ bool PbW2_PicaResolvePending(void) {
     if (!s_pending.active) return false;
     uint64_t start = svcGetSystemTick();
     if (!fence_pending()) return false; /* Still in flight; retry next publish. */
+    uint64_t fenceTicks = svcGetSystemTick() - start;
     GSPGPU_InvalidateDataCache(s_pending.pixels, s_pending.stride * s_pending.height * sizeof(*s_pending.pixels));
     convert_frame(s_pending.pixels, s_pending.stride, s_pending.height, s_pending.outputWidth,
                   s_pending.renderWidth, s_pending.native, s_stage, s_pending.centreAlpha, s_pending.nativeAlpha);
@@ -505,6 +590,9 @@ bool PbW2_PicaResolvePending(void) {
     }
     s_resolvedPair = s_pending.pair;
     uint64_t resolveTicks = svcGetSystemTick() - start;
+    s_fenceTicks += fenceTicks;
+    s_convertTicks += resolveTicks - fenceTicks;
+    ++s_splitCount;
     uint64_t queueTicks = s_pending.queueTicks;
     s_pending.active = false;
     finish_stats(queueTicks + resolveTicks, queueTicks, resolveTicks);
@@ -620,13 +708,30 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
     GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
     emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, 0, s_batchCount);
+    /* Wide non-native frames draw only HEIGHT of the wide target's
+     * LCD_HEIGHT rows; with the vertical flip the image occupies the
+     * last height rows of the full transfer block, and convert_frame
+     * only ever reads those rows. Transfer just them: the source
+     * offset is a whole number of tile rows (the framebuffer's tile
+     * row is stride*8 pixels, so (targetHeight-height)*stride lands
+     * exactly on a tile boundary) and the flip is relative to the
+     * transferred block, so the output rows are identical to the
+     * first height rows of the full transfer -- 48 fewer rows of GPU
+     * copy and FCRAM writes on every wide field frame. Pixel-identical
+     * in the emulator A/B (readback-perf.md); the hardware log's
+     * readback split shows the fence saving. */
+    u32 *srcBuf = (u32 *)target->frameBuf.colorBuf;
     u32 dims = GX_BUFFER_DIM(stride, targetHeight);
+    if (wide && targetHeight > height) {
+        srcBuf += (targetHeight - height) * stride;
+        dims = GX_BUFFER_DIM(stride, height);
+    }
     u32 flags = GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)
                 | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8);
     /* Vertex and texture writes are flushed where they are made. Flush
      * only the command list here, then enqueue the readback after it. */
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
-    GX_DisplayTransfer(target->frameBuf.colorBuf, dims, pixels, dims, flags);
+    GX_DisplayTransfer(srcBuf, dims, pixels, dims, flags);
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     unsigned outputWidth = s_native ? LCD_WIDTH : s_renderWidth;
     if (async) {
@@ -639,10 +744,15 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
         return true;
     }
     /* Beginning the next frame waits for its predecessor, including the transfer. */
+    uint64_t fenceStart = svcGetSystemTick();
     if (!C3D_FrameBegin(0)) return false;
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    uint64_t fenceTicks = svcGetSystemTick() - fenceStart;
     GSPGPU_InvalidateDataCache(pixels, stride * height * sizeof(*pixels));
     convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result, s_centreAlpha, s_nativeAlpha);
+    s_fenceTicks += fenceTicks;
+    s_convertTicks += svcGetSystemTick() - fenceStart - fenceTicks;
+    ++s_splitCount;
     finish_stats(svcGetSystemTick() - start, 0, 0);
     return true;
 }

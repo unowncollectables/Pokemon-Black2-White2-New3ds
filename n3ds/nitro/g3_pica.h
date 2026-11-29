@@ -22,6 +22,11 @@ typedef struct {
     const void *source;
     PicaTexel texel;
     PicaTextureKey key;
+    /* Optional bulk converter (readback-perf lane): fills tiles
+     * (width*height u32 in PICA morton order) and *alpha with
+     * exactly what the per-texel walk would produce, returning
+     * true, or returns false to use the per-texel walk. */
+    bool (*bulk)(const void *source, uint32_t *tiles, unsigned *alpha);
 } PicaTexture;
 
 typedef enum {
@@ -29,7 +34,14 @@ typedef enum {
     PICA_ALPHA_OPAQUE,
 } PicaAlphaTest;
 
-enum { PICA_TEXTURE_SLOTS = 256 };
+/* 1024 slots (raised from 256, readback-perf lane): the field
+ * working set is mostly small textures -- the emulator session
+ * that motivated this sat at ~2.3 MiB of the 16 MiB byte budget
+ * with every one of the 256 slots live, evicting on EVERY upload.
+ * The byte budget was never the binding constraint in the field;
+ * the slot count was. Lookups pre-filter on a 32-bit key tag so
+ * the wider linear scan stays cheap (see g3_pica.c). */
+enum { PICA_TEXTURE_SLOTS = 1024 };
 
 enum {
     PICA_TEX_ALPHA_OPAQUE = 1u << 0,
@@ -47,6 +59,12 @@ bool PbW2_PicaSkipEdges(void);
 bool PbW2_PicaEnabled(void);
 bool PbW2_PicaBegin(unsigned alphaRef);
 void PbW2_PicaInvalidate(void);
+/* Fences and drops any in-flight async frame and abandons pair
+ * staging WITHOUT evicting the texture cache. Zone transitions use
+ * this: since Build 30 the cache key is content-bearing, so
+ * resident entries self-validate against the recomputed key and
+ * stale ones age out via the LRU (see g3_pica.c). */
+void PbW2_PicaDropPending(void);
 int PbW2_PicaUpload(const PicaTexture *texture);
 unsigned PbW2_PicaTextureAlpha(int texture);
 bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest test,
