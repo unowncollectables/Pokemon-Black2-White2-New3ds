@@ -72,8 +72,23 @@ void PbW2_G3SetWide(bool enabled) {
 }
 
 bool PbW2_G3WideCamera(void) {
-    return __atomic_load_n(&s_wideEnabled, __ATOMIC_RELAXED) &&
-           (PBW2_VU16(0x04000304) & 0x8000u);
+    /* D1 attempt (flat-wide lane, Nov 29, 2026): the wide camera
+     * follows the wide_field toggle alone. The POWCNT routing bit
+     * (0x04000304 bit 15) no longer narrows the render: when the bit
+     * was low the frame was rasterized 256-wide, leaving no margins
+     * in memory for the compositor to present, so flat frames fell
+     * to bare centre even with wide_field on (uniformity drop D1,
+     * class K2). Rendering wide costs ~25% more raster on frames
+     * whose margins are then discarded (main engine routed to the
+     * bottom screen, whose present path cannot show sides); the
+     * trade is deliberate, Nate's hardware verdict decides, and
+     * this function is the single revert point. The box test in
+     * g3_intercept.c reads the same decision, so margin-crossing
+     * geometry passes the game's own culling exactly when it can
+     * be drawn. This decision is shared: start_frame samples
+     * s_width once for both the flat frame and the stereo eye
+     * frames, so stereo renders follow the toggle the same way. */
+    return __atomic_load_n(&s_wideEnabled, __ATOMIC_RELAXED) != 0;
 }
 
 bool PbW2_G3WideEnabled(void) {

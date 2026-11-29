@@ -274,23 +274,55 @@ static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bo
                   : sides && (options & DISPLAY_WIDE_FIELD) ? V_SIDES
                                                              : V_CENTRE;
     static int s_lastVariant[2] = {-1, -1};
+    /* Dwell (presentation uniformity SS8): consecutive presents the
+     * outgoing variant was held for, appended to the transition line
+     * as held=. Transition-only logging cannot otherwise tell a
+     * two-frame blip from a ten-minute stretch - the gap that made
+     * hardware reports and logs seem to disagree. Centre lines also
+     * carry a derived reason= token (first match in gate order), so
+     * any future "it went pixely" report is answered by one grep:
+     * which reason, for how many presents. Logging only. */
+    static unsigned s_dwell[2] = {0, 0};
     int eye = s_drawSide == GFX_RIGHT ? 1 : 0;
     if (variant != s_lastVariant[eye]) {
+        unsigned held = s_dwell[eye];
         s_lastVariant[eye] = variant;
+        s_dwell[eye] = 1;
         const PbW2_ExtendGate *gate = PbW2_ComposeExtendGate();
-        Log_Line("PRES",
-                 "top variant %s: %s (wideTop=%d native=%d sides=%d wideField=%d stereo=%d; "
-                 "gate wide=%d mode=%d bg0Bright=%d bg0Alpha=%d native=%d bg0On3d=%d powcnt=%d)",
-                 eye ? "right" : (stereo ? "left" : "flat"),
-                 variant == V_WIDE_LAYOUT ? "wide layout"
-                 : variant == V_NATIVE    ? "native"
-                 : variant == V_SIDES     ? "wide sides"
-                                          : "centre",
-                 wideTop != NULL, native != NULL, sides != NULL,
-                 (options & DISPLAY_WIDE_FIELD) != 0, stereo,
-                 gate->publishedWide, gate->displayMode, gate->bg0Brightness,
-                 gate->bg0Alpha, gate->publishedNative, gate->bg0On3d,
-                 gate->powcntRouted);
+        if (variant == V_CENTRE) {
+            const char *reason = !(options & DISPLAY_WIDE_FIELD) ? "wide-off"
+                                 : !gate->publishedWide          ? "narrow-publish"
+                                 : !gate->bg0On3d                ? "no-3d-on-bg0"
+                                 : !gate->powcntRouted           ? "main-on-bottom"
+                                 : gate->displayMode != 1        ? "display-mode"
+                                 : !gate->publishedNative        ? "capture"
+                                                                 : "no-output";
+            Log_Line("PRES",
+                     "top variant %s: centre held=%u reason=%s (wideTop=%d native=%d sides=%d wideField=%d stereo=%d; "
+                     "gate wide=%d mode=%d bg0Bright=%d bg0Alpha=%d native=%d bg0On3d=%d powcnt=%d)",
+                     eye ? "right" : (stereo ? "left" : "flat"), held, reason,
+                     wideTop != NULL, native != NULL, sides != NULL,
+                     (options & DISPLAY_WIDE_FIELD) != 0, stereo,
+                     gate->publishedWide, gate->displayMode, gate->bg0Brightness,
+                     gate->bg0Alpha, gate->publishedNative, gate->bg0On3d,
+                     gate->powcntRouted);
+        } else {
+            Log_Line("PRES",
+                     "top variant %s: %s held=%u (wideTop=%d native=%d sides=%d wideField=%d stereo=%d; "
+                     "gate wide=%d mode=%d bg0Bright=%d bg0Alpha=%d native=%d bg0On3d=%d powcnt=%d)",
+                     eye ? "right" : (stereo ? "left" : "flat"),
+                     variant == V_WIDE_LAYOUT ? "wide layout"
+                     : variant == V_NATIVE    ? "native"
+                                              : "wide sides",
+                     held,
+                     wideTop != NULL, native != NULL, sides != NULL,
+                     (options & DISPLAY_WIDE_FIELD) != 0, stereo,
+                     gate->publishedWide, gate->displayMode, gate->bg0Brightness,
+                     gate->bg0Alpha, gate->publishedNative, gate->bg0On3d,
+                     gate->powcntRouted);
+        }
+    } else {
+        ++s_dwell[eye];
     }
     if (variant == V_WIDE_LAYOUT) {
         draw_scaled(GFX_TOP, wideTop, 320, options, ink);
