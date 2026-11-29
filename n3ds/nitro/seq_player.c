@@ -371,6 +371,7 @@ typedef struct {
     u32 modGen;    /* bumped by 0xCA-0xCD / 0xE0 and the API setters */
     BOOL portamento; /* the driver's PortamentoBit: 0xC9/0xCE/0xE3 */
     u8 portaTime;    /* 0xCF */
+    BOOL lastCmp;    /* result of the last 0xB8-0xBD compare, read by 0xA2 IF */
     s16 sweepPitch;  /* 0xE3, 1/64 semitones */
     int portaKey;    /* key the next note glides from (incl. transpose) */
     s16 pitch;     /* SetTrackPitch, 64 units per semitone */
@@ -403,7 +404,13 @@ typedef struct {
     BOOL stopAtFadeEnd;
     BOOL paused;
     int tempoRatio; /* 256 = 1.0 */
+    /* SSEQ player variables (0xA0-0xBD command family): one array
+     * per sequence instance, every slot initialised to -1 at
+     * StartSeqEx, as in the driver (FSS Player: variables[32],
+     * memset to -1). */
+    s16 variables[32];
     u32 noteCount, droppedNotes, gatedNotes;
+    u32 calcOps, noiseNotes, psgNotes; /* round-4 instrumentation */
     unsigned missingWave, synthesisFailed, channelUnavailable, queueFailed;
     SeqTrack tracks[SEQ_TRACKS];
 } SeqSlot;
@@ -618,7 +625,20 @@ static BOOL seq_resolve_wave(int bankNo, int program, int note, SeqWave *out) {
         out->kind = 0;
         out->format = format;
         out->loop = info[1] ? TRUE : FALSE;
+        /* The driver plays the SWAV timer, not the header rate:
+         * NoteOn sets TIMER = time, and rate is that value rounded
+         * to whole Hz at authoring time (FSS Track::NoteOn). Using
+         * rate left every sampled note flat by the rounding —
+         * median 0.126% (~2.2 cents), max 0.379% (~6.6 cents)
+         * across the SDAT's wave archives (round-4 census). Derive
+         * the rate from the timer exactly as the hardware rate
+         * falls out: 16777216 / time. (The cry path already does
+         * this via its speed derivation; sequences now match.) */
         rate = seq_rd16(info + 2);
+        {
+            int timer = seq_rd16(info + 4);
+            if (timer > 0) rate = (int)((16777216u + (u32)timer / 2) / (u32)timer);
+        }
         if (rate <= 0) return FALSE;
         out->rate = rate;
         loopStartWords = seq_rd16(info + 6);
@@ -1084,7 +1104,6 @@ static void seq_synth_apply_overrides(SeqWave *wave, const SeqTrack *track) {
 static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSeconds,
                           float *releaseSeconds) {
     float freq = 440.0f * powf(2.0f, (float)((note - 69) * 64 + pitch) / (12 * 64));
-    float duty = (float)((wave->duty < 0 ? 0 : wave->duty > 7 ? 7 : wave->duty) + 1) / 8.0f;
     /* The baked envelope is the driver envelope (SeqEnv), stepped
      * at the driver's tick: the gate spans a whole number of
      * ticks, then the release falls from the level the gate
@@ -1095,9 +1114,33 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
     u32 relTicks = 0;
     u32 samples;
     u32 i;
-    float phase = 0.0f;
-    u32 lfsr = 0xACE1u | ((u32)(note + 1) << 16);
     int curTick = 0;
+    /* Driver step clock for both PSG voices (FSS Track::NoteOn +
+     * Channel.cpp): a PSG/noise channel's timer starts at
+     * -SOUND_FREQ(440*8) at key 69 and Timer_Adjust scales it by
+     * the note's full pitch, so the waveform advances ONE step at
+     * 8*freq and holds its value between steps. Square reads
+     * wavedutytbl[duty][step & 7]; noise steps the 15-bit LFSR
+     * (seeded 0x7FFF at note-on) and holds psgLast, -0x7FFF when
+     * the outgoing bit is 1, +0x7FFF when it is 0. The old
+     * renderer stepped the LFSR once per 32000 Hz output sample
+     * and ignored pitch: every noise note played at ~key 107's
+     * step rate — across the SDAT's 683 SE noise notes (keys
+     * 33-120, median 74) a median 6.81x too fast, range
+     * 0.48x-72.7x (round-4 census) — and the square's edges were
+     * never stepped at all. */
+    static const s8 s_dutyTbl[8][8] = { /* FSS wavedutytbl, as +/-1 */
+        {-1, -1, -1, -1, -1, -1, -1, 1}, {-1, -1, -1, -1, -1, -1, 1, 1},
+        {-1, -1, -1, -1, -1, 1, 1, 1},    {-1, -1, -1, -1, 1, 1, 1, 1},
+        {-1, -1, -1, 1, 1, 1, 1, 1},    {-1, -1, 1, 1, 1, 1, 1, 1},
+        {-1, 1, 1, 1, 1, 1, 1, 1},    {-1, -1, -1, -1, -1, -1, -1, -1},
+    };
+    float stepRate = 8.0f * freq;
+    float stepAcc = 0.0f;
+    u32 dutyStep = 0;
+    u32 lfsr = 0x7FFFu;
+    int dutyIdx = wave->duty < 0 ? 0 : wave->duty > 7 ? 7 : wave->duty;
+    int hold = wave->kind == 1 ? -1 : 0; /* wavedutytbl[*][0]; psgLast starts 0 */
     seq_env_init(&env, wave->attack, wave->decay, wave->sustain, wave->release);
     {
         SeqEnv probe = env;
@@ -1122,15 +1165,20 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
             seq_env_step(&env);
         }
         envGain = seq_env_gain(env.amp);
-        if (wave->kind == 1) {
-            phase += freq / (float)SEQ_SYNTH_RATE;
-            if (phase >= 1.0f) phase -= 1.0f;
-            v = (phase < duty) ? 1.0f : -1.0f;
-        } else {
-            /* 15-bit LFSR noise, DS-style. */
-            lfsr = (lfsr >> 1) ^ (-(s32)(lfsr & 1u) & 0x6000u);
-            v = (lfsr & 1u) ? 1.0f : -1.0f;
+        stepAcc += stepRate / (float)SEQ_SYNTH_RATE;
+        while (stepAcc >= 1.0f) {
+            stepAcc -= 1.0f;
+            if (wave->kind == 1) {
+                ++dutyStep;
+            } else if (lfsr & 1u) {
+                lfsr = (lfsr >> 1) ^ 0x6000u;
+                hold = -1;
+            } else {
+                lfsr >>= 1;
+                hold = 1;
+            }
         }
+        v = wave->kind == 1 ? (float)s_dutyTbl[dutyIdx][dutyStep & 7] : (float)hold;
         s_synthBuf[i] = (s16)(v * envGain * 32767.0f);
     }
     return samples;
@@ -1285,6 +1333,8 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         speed = 0x8000;
     }
     ++slot->noteCount;
+    if (wave.kind == 2) ++slot->noiseNotes;
+    else if (wave.kind == 1) ++slot->psgNotes;
     SeqNote *voice = &track->notes[freeIdx];
     *voice = (SeqNote){
         .dsCh = -1, .note = (u8)note, .velocity = (u8)velocity, .instrumentPan = wave.pan,
@@ -1350,6 +1400,83 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
 
 /* Walk one track's events until a NOTE/REST sets a wait, or the track
  * ends. Zero-wait events (controls, jumps, calls) are consumed inline. */
+/* ---- SSEQ calc/variable commands (0xA0-0xBD) ----
+ * Round 4 (sfx-audit.md, Defect 2): the parser used to stop the
+ * track at any of these bytes on a round-2 assumption that no
+ * inventoried sequence uses them. SE sequences do: 60 RANDOM
+ * prefixes in the SE regimes alone (randomised pitch bend, volume,
+ * pan, rest, transpose), plus one RANDVAR/CMP/IF variation picker;
+ * 23 sequences lose notes, SEQ_SE_SW_CHAMPIRIS_05 loses 57 of 58.
+ * The semantics below follow the driver as witnessed by FSS /
+ * in_xsf Track.cpp (see n3ds/THIRD_PARTY.md):
+ *  - 0xA0 RANDOM / 0xA1 FROMVAR are PREFIXES: they name the next
+ *    command and replace its value argument with a random value
+ *    in [min, max] (two s16 stream words) or with
+ *    variables[varNo]. A prefixed note takes its LENGTH from the
+ *    prefix value and its velocity from an extra stream byte;
+ *    a prefixed var/compare command takes its variable number
+ *    from an extra stream byte. Commands whose handler never
+ *    reads a substitutable value (jumps, tempo, ...) read their
+ *    arguments from the stream as usual and ignore the prefix.
+ *  - 0xA2 IF executes the next command only when the track's
+ *    last compare (0xB8-0xBD) was true; otherwise that command is
+ *    skipped using the driver's command byte counts.
+ *  - 0xB0-0xB6 write variables[varNo] (set/add/sub/mul/div with
+ *    divide-by-zero skipped, shift, random); 0xB8-0xBD compare.
+ * The driver's exact PRNG sequence is not audible; what matters
+ * is a uniform draw over the authored range, so a local xorshift
+ * seeded from the system tick stands in for it. */
+static u32 s_seqRandState;
+
+static u32 seq_rand_u32(void) {
+    u32 x = s_seqRandState;
+    if (!x) x = (u32)svcGetSystemTick() | 1u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    s_seqRandState = x;
+    return x;
+}
+
+static int seq_rand_below(int n) { /* uniform 0..n-1, n > 0 */
+    return (int)((seq_rand_u32() >> 8) % (u32)n);
+}
+
+/* Skip the command at track->pos without executing it (the 0xA2
+ * IF false path), using the driver's argument byte counts
+ * (in_xsf SseqCommandByteCount). */
+static void seq_skip_command(SeqSlot *slot, SeqTrack *track) {
+    const u8 *p = track->pos;
+    u8 cmd = *p;
+    u32 adv;
+    if (cmd < 0x80) { /* note: velocity byte + length varlen */
+        seq_rd_varlen(p + 2, &adv);
+        track->pos += 2 + adv;
+        return;
+    }
+    if (cmd == 0x80 || cmd == 0x81) { /* rest / program varlen */
+        seq_rd_varlen(p + 1, &adv);
+        track->pos += 1 + adv;
+        return;
+    }
+    if (cmd == 0xA0 || cmd == 0xA1) { /* prefix: sub, [extra], value source */
+        const u8 *q = p + 1;
+        u8 sub = *q++;
+        if (sub < 0x80 || (sub >= 0xB0 && sub <= 0xBD)) ++q;
+        q += cmd == 0xA0 ? 4 : 1;
+        track->pos = q;
+        return;
+    }
+    if (cmd == 0x93) adv = 4;                        /* open track */
+    else if (cmd == 0x94 || cmd == 0x95) adv = 3;    /* goto / call */
+    else if (cmd >= 0xB0 && cmd <= 0xBD) adv = 3;    /* var / compare */
+    else if (cmd == 0xE0 || cmd == 0xE1 || cmd == 0xE3) adv = 2;
+    else if (cmd == 0xFC || cmd == 0xFD || cmd == 0xFF || cmd == 0xA2) adv = 0;
+    else adv = 1;                                    /* the 0xC0-0xD7 group */
+    track->pos += 1 + adv;
+    (void)slot;
+}
+
 static void seq_process_events(SeqSlot *slot, int trackIdx) {
     SeqTrack *track = &slot->tracks[trackIdx];
     u32 guard = 0;
@@ -1362,26 +1489,81 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
         }
         p = track->pos;
         op = *p;
+        /* 0xA0 RANDOM / 0xA1 FROMVAR prefix: consume the prefix
+         * and dispatch the command it names with its value
+         * argument replaced (see the calc-command block above).
+         * track->pos ends up past the prefix, at the named
+         * command's stream arguments — which, for a substitutable
+         * value, are absent by construction. */
+        int ovrValue = 0, ovrExtra = 0;
+        BOOL hasOvr = FALSE;
+        if (op == 0xA0 || op == 0xA1) {
+            const u8 *q = p + 1;
+            u8 sub = *q++;
+            int extra = -1;
+            if (sub < 0x80 || (sub >= 0xB0 && sub <= 0xBD)) extra = *q++;
+            if (op == 0xA0) {
+                int lo = (s16)seq_rd16(q), hi = (s16)seq_rd16(q + 2);
+                q += 4;
+                ovrValue = hi > lo ? lo + seq_rand_below(hi - lo + 1) : lo;
+            } else {
+                ovrValue = slot->variables[*q & 31];
+                ++q;
+            }
+            ovrExtra = extra < 0 ? 0 : extra;
+            hasOvr = TRUE;
+            ++slot->calcOps;
+            track->pos = q;
+            if (track->pos >= slot->seqData + slot->seqLen) {
+                track->active = FALSE;
+                break;
+            }
+            p = track->pos;
+            op = sub;
+        }
+        if (!track->active) break;
         if (op < 0x80) {
-            /* NOTE-ON: note, velocity, duration varlen. */
-            int note = op, vel = p[1];
-            u32 adv = 0, dur = seq_rd_varlen(p + 2, &adv);
-            track->pos += 2 + adv;
+            /* NOTE-ON: note, velocity, duration varlen. Under a
+             * prefix the velocity is the prefix's extra byte and
+             * the duration is the prefix value (no stream args). */
+            int note = op, vel;
+            u32 dur;
+            if (hasOvr) {
+                vel = ovrExtra;
+                dur = ovrValue > 0 ? (u32)ovrValue : 0;
+            } else {
+                u32 adv = 0;
+                vel = p[1];
+                dur = seq_rd_varlen(p + 2, &adv);
+                track->pos += 2 + adv;
+            }
             seq_note_on(slot, trackIdx, note, vel, dur);
             if (!track->noteWait || !dur) continue;
             track->wait = dur;
             return;
         }
         if (op == 0x80) {
-            u32 adv = 0, dur = seq_rd_varlen(p + 1, &adv);
-            track->pos += 1 + adv;
+            u32 dur;
+            if (hasOvr) {
+                dur = ovrValue > 0 ? (u32)ovrValue : 0;
+            } else {
+                u32 adv = 0;
+                dur = seq_rd_varlen(p + 1, &adv);
+                track->pos += 1 + adv;
+            }
             if (!dur) continue;
             track->wait = dur;
             return;
         }
         if (op == 0x81) {
-            u32 adv = 0, v = seq_rd_varlen(p + 1, &adv);
-            track->pos += 1 + adv;
+            u32 v;
+            if (hasOvr) {
+                v = (u32)ovrValue;
+            } else {
+                u32 adv = 0;
+                v = seq_rd_varlen(p + 1, &adv);
+                track->pos += 1 + adv;
+            }
             track->program = (u8)(v & 0x7f);
             /* The bank field is 0 in every real sequence; the track's
              * bank stays the sequence's bank. A nonzero field is
@@ -1389,11 +1571,12 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
             continue;
         }
         if (op == 0x93) {
-            track->pos += 5;
+            track->pos += hasOvr ? 4 : 5;
             continue;
         }
         if (op == 0x94) {
-            u32 addr = (u32)p[1] | ((u32)p[2] << 8) | ((u32)p[3] << 16);
+            const u8 *ap = hasOvr ? p : p + 1;
+            u32 addr = (u32)ap[0] | ((u32)ap[1] << 8) | ((u32)ap[2] << 16);
             if (addr >= slot->seqLen) {
                 track->active = FALSE;
                 break;
@@ -1402,14 +1585,15 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
             continue;
         }
         if (op == 0x95) {
-            u32 addr = (u32)p[1] | ((u32)p[2] << 8) | ((u32)p[3] << 16);
+            const u8 *ap = hasOvr ? p : p + 1;
+            u32 addr = (u32)ap[0] | ((u32)ap[1] << 8) | ((u32)ap[2] << 16);
             if (addr >= slot->seqLen) {
                 track->active = FALSE;
                 break;
             }
             if (track->callDepth < SEQ_CALL_DEPTH) {
                 track->callStack[track->callDepth++] =
-                    (u32)(track->pos - slot->seqData) + 4;
+                    (u32)(track->pos - slot->seqData) + (hasOvr ? 3 : 4);
             }
             track->pos = slot->seqData + addr;
             continue;
@@ -1418,12 +1602,12 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
             if (track->callDepth > 0) {
                 track->pos = slot->seqData + track->callStack[--track->callDepth];
             } else {
-                track->pos += 1;
+                track->pos += hasOvr ? 0 : 1;
             }
             continue;
         }
         if (op == 0xFC) {
-            track->pos += 1;
+            track->pos += hasOvr ? 0 : 1;
             if (track->loopDepth > 0) {
                 if (track->loopStack[track->loopDepth - 1].remaining > 1) {
                     track->loopStack[track->loopDepth - 1].remaining--;
@@ -1434,18 +1618,90 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
             }
             continue;
         }
+        if (op == 0xA2) {
+            /* IF: execute the next command only when the track's
+             * last compare was true; skip it otherwise. */
+            track->pos += hasOvr ? 0 : 1;
+            ++slot->calcOps;
+            if (!track->lastCmp) seq_skip_command(slot, track);
+            continue;
+        }
+        if ((op >= 0xB0 && op <= 0xB6) || (op >= 0xB8 && op <= 0xBD)) {
+            /* Variable write / compare: varNo byte + s16 value.
+             * Under a prefix the varNo is the prefix's extra byte
+             * and the value is the prefix value. */
+            int varNo, value;
+            if (hasOvr) {
+                varNo = ovrExtra;
+                value = ovrValue;
+            } else {
+                varNo = p[1];
+                value = (s16)seq_rd16(p + 2);
+                track->pos += 4;
+            }
+            varNo &= 31;
+            ++slot->calcOps;
+            if (op <= 0xB6) {
+                int var = slot->variables[varNo];
+                switch (op) {
+                case 0xB0: var = value; break;
+                case 0xB1: var += value; break;
+                case 0xB2: var -= value; break;
+                case 0xB3: var *= value; break;
+                case 0xB4: /* the driver skips divide-by-zero */
+                    if (value) var /= value;
+                    break;
+                case 0xB5:
+                    if (value < 0) var = value < -31 ? (var < 0 ? -1 : 0) : var >> -value;
+                    else if (value > 31) var = 0;
+                    else var = (int)((u32)(u16)var << value);
+                    break;
+                case 0xB6: /* RANDVAR: uniform draw over [0, value] (sign-aware) */
+                    var = value < 0 ? -seq_rand_below(-value + 1) : seq_rand_below(value + 1);
+                    break;
+                }
+                slot->variables[varNo] = (s16)var;
+            } else {
+                int var = slot->variables[varNo];
+                switch (op) {
+                case 0xB8: track->lastCmp = var == value; break;
+                case 0xB9: track->lastCmp = var >= value; break;
+                case 0xBA: track->lastCmp = var > value; break;
+                case 0xBB: track->lastCmp = var <= value; break;
+                case 0xBC: track->lastCmp = var < value; break;
+                case 0xBD: track->lastCmp = var != value; break;
+                }
+            }
+            continue;
+        }
         if (op >= 0xA0 && op <= 0xBF) {
-            /* Arithmetic/compare: not implemented in slice A and no
-             * inventoried sequence uses them. Stop the track rather
-             * than desync the parser. */
+            /* 0xB7 / 0xBE / 0xBF are unassigned in the driver and
+             * appear in no inventoried sequence. Stop the track
+             * rather than desync the parser. */
             Log_Line("AUDIO", "SeqPlayer seq=%d track=%d: arithmetic op 0x%02x, track stopped",
                      slot->seqNo, trackIdx, op);
             track->active = FALSE;
             break;
         }
         if (op >= 0xC0 && op <= 0xD6) {
-            u8 v = p[1];
-            track->pos += 2;
+            /* Under a prefix, the commands the driver substitutes
+             * (pan, volume, master volume, transpose, bend, mod
+             * depth/speed, portamento time, ADSR, loop count,
+             * expression) take the prefix value and have no stream
+             * byte; the rest read their byte as usual. */
+            BOOL substitutable = op == 0xC0 || op == 0xC1 || op == 0xC2 || op == 0xC3 ||
+                                 op == 0xC4 || op == 0xCA || op == 0xCB || op == 0xCF ||
+                                 (op >= 0xD0 && op <= 0xD5);
+            u8 v;
+            if (hasOvr && substitutable) {
+                v = (u8)ovrValue;
+            } else if (hasOvr) {
+                v = p[0];
+                track->pos += 1;
+            } else {
+                v = p[1];
+                track->pos += 2;
+            }
             switch (op) {
             case 0xC0:
                 track->pan = v & 127;
@@ -1504,8 +1760,19 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
             continue;
         }
         if (op == 0xE0 || op == 0xE1 || op == 0xE3) {
-            u16 v = seq_rd16(p + 1);
-            track->pos += 3;
+            /* Modulation delay and sweep pitch take a prefix value;
+             * tempo does not (the driver's TEMPO handler reads the
+             * stream even under a prefix). */
+            u16 v;
+            if (hasOvr && op != 0xE1) {
+                v = (u16)ovrValue;
+            } else if (hasOvr) {
+                v = seq_rd16(p);
+                track->pos += 2;
+            } else {
+                v = seq_rd16(p + 1);
+                track->pos += 3;
+            }
             if (op == 0xE0) { /* MODULATION DELAY, in driver ticks */
                 track->modDelay = v;
                 track->modGen++;
@@ -1560,6 +1827,10 @@ static void seq_finish_slot(int idx) {
     if (slot->droppedNotes)
         Log_Line("AUDIO", "SeqPlayer seq=%d drop reasons: wave=%u synth=%u channels=%u queue=%u",
                  slot->seqNo, slot->missingWave, slot->synthesisFailed, slot->channelUnavailable, slot->queueFailed);
+    if (slot->calcOps || slot->noiseNotes || slot->psgNotes)
+        Log_Line("AUDIO", "SeqPlayer seq=%d sfx detail: calcOps=%lu noise=%lu psg=%lu",
+                 slot->seqNo, (unsigned long)slot->calcOps, (unsigned long)slot->noiseNotes,
+                 (unsigned long)slot->psgNotes);
     free(slot->seqData);
     memset(slot, 0, sizeof *slot);
 }
@@ -1917,6 +2188,7 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
     }
     slot = &s_slots[idx];
     memset(slot, 0, sizeof *slot);
+    memset(slot->variables, 0xff, sizeof slot->variables); /* driver init: -1 */
     slot->inUse = TRUE;
     slot->playerNo = playerNo;
     slot->seqNo = seqNo;

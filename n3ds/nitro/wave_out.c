@@ -312,7 +312,16 @@ BOOL NNS_SndWaveOutStart(NNSSndWaveOutHandle handle, NNSSndWaveFormat format, co
     waveOut->pan = pan < 0 ? 0 : pan > 127 ? 127 : pan;
     ndspChnSetFormat(waveOut->ndspCh,
                      format == NNS_SND_WAVE_FORMAT_PCM8 ? NDSP_FORMAT_PCM8 : NDSP_FORMAT_PCM16);
-    ndspChnSetInterp(waveOut->ndspCh, NDSP_INTERP_LINEAR);
+    /* No interpolation: the DS mixer is zero-order hold (each
+     * sample held until the next timer step; the FSS reference
+     * player defaults to INTERPOLATION_NONE). Linear interpolation
+     * measurably smears exactly the low-rate material this path
+     * carries — round 4 (diag/measure-interp.py, LINEAR render at
+     * 48 kHz vs the DS held-value waveform): 36.2% of signal RMS
+     * waveform error on the 10512 Hz Bulbasaur cry, 20.5% on a
+     * 44100 Hz cry, 2.9-35.1% on 22050 Hz SE waves. NDSP's NONE is
+     * sample-and-hold, the DS waveform by construction. */
+    ndspChnSetInterp(waveOut->ndspCh, NDSP_INTERP_NONE);
     /* Use the RAW rate divided by the decimation factor: the clamped
      * helper would divide 48000 by decim and play an octave flat. By
      * construction raw/decim <= 48000 here. */
