@@ -359,21 +359,14 @@ static void compose_text_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmo
         /* FOE DEEPER row split (SoulSilver stereo_2d mode 4): while
          * armed for a right-eye battle compose, priority-3 layers
          * sit e px deeper above the split row and e px shallower
-         * below it. The split row is Gen 5's, derived from the
-         * decomp's battle scene (Build 30): the stage grounds stand
-         * at z = +5.449 (player) and z = -12.718 (foe) --
-         * GROUND_POSITIONS in src/battle/graphic/btlv_stage.c -- and
-         * the default battle camera (btlv_camera.c: pos (6.7, 6.7,
-         * 17.3), target (0, 2.6, 0), perspective cot = 0xf97/0x399
-         * per MTX_PerspectiveW) projects the ground-plane midpoint
-         * between them (z = -3.63) to DS row 128.9. Cross-check in
-         * SoulSilver's edge terms (its 128 = foe platform ends
-         * ~120, yours starts ~140): for ground radii of 5-7 units
-         * the inter-platform gap spans rows ~115-146, midpoint
-         * 130-132. HGSS's 128 is therefore replaced by 130. */
+         * below it. The split row is PBW2_BATTLE_SPLIT_ROW
+         * (g3_raster.h), shared with the 3D battle lock's foe
+         * zones so both mechanisms step at the same horizon row;
+         * the header carries the derivation from the decomp's
+         * battle scene. */
         u32 hofs_row = hofs_base;
         if (s_stereo2dSplitE && !is_sub && (cnt & 3) == 3)
-            hofs_row = (u32)((int)hofs_base + (y < 130 ? -s_stereo2dSplitE : s_stereo2dSplitE)) & 0x1ffu;
+            hofs_row = (u32)((int)hofs_base + (y < PBW2_BATTLE_SPLIT_ROW ? -s_stereo2dSplitE : s_stereo2dSplitE)) & 0x1ffu;
         u32 vofs = (y + vofs_base) & (ph * 8 - 1);
         u32 row = vofs / 8;
         const u16 *mapRow = map + (row >> 5) * (pw >> 5) * 1024 + (row & 31) * 32;
@@ -1073,6 +1066,17 @@ const u16 *PbW2_TopSides(void) {
     return s_haveSides ? s_sides : NULL;
 }
 
+/* The last main compose's extension-gate inputs (see the header).
+ * Written by compose_engine for the main engine only, read by
+ * present when an eye's variant changes. The right-eye compose
+ * runs on the compose worker; present reads the snapshot only
+ * after joining it, the same discipline as s_haveSides. */
+static PbW2_ExtendGate s_extendGate;
+
+const PbW2_ExtendGate *PbW2_ComposeExtendGate(void) {
+    return &s_extendGate;
+}
+
 static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     /* One blend state per engine: the main and sub engines can
      * compose concurrently since Build 19 (sub on the compose
@@ -1110,12 +1114,29 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     /* Whether BG0 itself takes part in the effect. The wide side
      * extension replaces only BG0 (the 3D layer), so an effect aimed
      * at other layers must not veto it - weather and flash blends
-     * strobed the wide picture off and on - while an effect that
-     * does touch BG0 must, or the unmodified sides would seam
-     * against the modified centre. */
+     * strobed the wide picture off and on. An effect that does
+     * touch BG0 still vetoes the native handoff below (the
+     * unmodified GPU frame would mismatch the modified centre
+     * across the whole screen); the side margins are decoupled
+     * from these terms - see sidesExtend in the BG0 branch. */
     bool bg0Brightness = (effect == REG_G2_BLDCNT_EFFECT_INCREASE || effect == REG_G2_BLDCNT_EFFECT_DECREASE)
                          && (bldcnt & 0x0001) && factor;
     bool bg0Alpha = effect == REG_G2_BLDCNT_EFFECT_ALPHA && ((bldcnt & 0x0001) || (bldcnt & 0x0100));
+    if (!is_sub) {
+        /* Observation only, for present's variant-change logging:
+         * the inputs this compose's extension gate is decided by,
+         * plus the wide camera's POWCNT routing bit (read from the
+         * io block directly - the regs pointer here can be the
+         * right-eye compose's 0x70-byte register copy, which does
+         * not cover 0x304). */
+        s_extendGate.publishedWide = PbW2_G3PublishedWide();
+        s_extendGate.displayMode = (int)((dc >> 16) & 3);
+        s_extendGate.bg0Brightness = bg0Brightness;
+        s_extendGate.bg0Alpha = bg0Alpha;
+        s_extendGate.publishedNative = PbW2_G3PublishedNative();
+        s_extendGate.bg0On3d = (dc & REG_GX_DISPCNT_BG02D3D_MASK) != 0;
+        s_extendGate.powcntRouted = (*(const u16 *)(pbw2_io + 0x304) & 0x8000u) != 0;
+    }
     bg_blend->window = window;
     bg_blend->track = layerAlpha || layerBrightness;
     bg_blend->first = 0;
@@ -1160,6 +1181,21 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 bool extend = PbW2_G3PublishedWide() && ((dc >> 16) & 3) == 1 &&
                               !bg0Brightness && !bg0Alpha &&
                               PbW2_G3PublishedNative();
+                /* Margin sampling is decoupled from the BG0 blend
+                 * terms (battle-stereo-seams Problem 3, fix 2):
+                 * those terms belong to the native handoff above,
+                 * which substitutes the whole centre with a GPU
+                 * frame the 2D effect machinery never touched - an
+                 * effect mismatch there corrupts the entire
+                 * picture, so its gates stay exactly as they were.
+                 * The sides are the 3D layer's own pixels over the
+                 * backdrop, sampled by composite_body, whose wide
+                 * return still has the final say; vetoing them on
+                 * every BG0-touching effect dropped the margins
+                 * wholesale for the effect's duration and left the
+                 * bare-centre variant (bars, pinched picture). */
+                bool sidesExtend = PbW2_G3PublishedWide() && ((dc >> 16) & 3) == 1 &&
+                                   PbW2_G3PublishedNative();
                 if (extend) memcpy(underGeometry, out, sizeof underGeometry);
                 /* Eye passes (s_mainEyeShift != 0) go through the
                  * stereo entry point, which substitutes the
@@ -1168,11 +1204,11 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                  * the original call, untouched. */
                 s_haveSides = s_mainEyeShift
                     ? PbW2_G3RasterCompositeStereo(out, window, bg_blend->track ? bg_blend->planes : NULL,
-                                                   layerAlpha ? bg_blend->colors : NULL, extend ? s_sides : NULL,
+                                                   layerAlpha ? bg_blend->colors : NULL, sidesExtend ? s_sides : NULL,
                                                    backdrop, extend ? &nativeFrame : NULL, bg_blend->ink,
                                                    s_mainEyeShift)
                     : PbW2_G3RasterComposite(out, window, bg_blend->track ? bg_blend->planes : NULL,
-                                             layerAlpha ? bg_blend->colors : NULL, extend ? s_sides : NULL,
+                                             layerAlpha ? bg_blend->colors : NULL, sidesExtend ? s_sides : NULL,
                                              backdrop, extend ? &nativeFrame : NULL, bg_blend->ink,
                                              s_mainEyeShift);
                 if (nativeFrame) {
@@ -1373,17 +1409,15 @@ static bool main_inputs(MainInputs *in, const u8 *regs, bool hasText) {
     if (bg0_3d) {
         /* The wide/native path replaces the composed picture with
          * the renderer's native frame; a cache hit must never skip
-         * producing it, so decline exactly when compose_engine would
-         * extend (its own preconditions, on the snapshot regs). */
-        u16 bldcnt = reg_u16(snapshot, 0x50);
-        unsigned effect = bldcnt & REG_G2_BLDCNT_EFFECT_MASK;
-        unsigned factor = reg_u16(snapshot, 0x54) & 31;
-        bool bg0Brightness = (effect == REG_G2_BLDCNT_EFFECT_INCREASE ||
-                              effect == REG_G2_BLDCNT_EFFECT_DECREASE) &&
-                             (bldcnt & 0x0001) && factor;
-        bool bg0Alpha = effect == REG_G2_BLDCNT_EFFECT_ALPHA &&
-                        ((bldcnt & 0x0001) || (bldcnt & 0x0100));
-        if (PbW2_G3PublishedWide() && ((dc >> 16) & 3) == 1 && !bg0Brightness && !bg0Alpha &&
+         * producing it, so decline exactly when compose_engine
+         * would produce side outputs (its own preconditions, on
+         * the snapshot regs). Since the sides gate was decoupled
+         * from the BG0 blend terms, that is the wider of the two
+         * gates: published wide + graphics display mode + a
+         * published native frame, regardless of BLDCNT. (The
+         * native handoff's gate only adds the blend terms on top
+         * of these, so declining here covers it too.) */
+        if (PbW2_G3PublishedWide() && ((dc >> 16) & 3) == 1 &&
             PbW2_G3PublishedNative()) return false;
         in->generation = PbW2_G3PublishedGeneration();
         in->hasGeneration = 1;

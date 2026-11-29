@@ -1741,23 +1741,31 @@ static void submit_triangle(const ClipVertex *a, const ClipVertex *b, const Clip
              * split — the left eye is the reference and the right
              * eye takes (sd + 1) / 2 px, the same shift stereo_2d
              * gives the priority-3 backdrop, so battlers sit on
-             * their platforms. FOE DEEPER adds a per-draw offset
-             * from the draw's mean screen x (foe side deeper). SS
-             * rounds the offset to whole pixels per draw; B2W2
-             * submits per triangle, where rounding would seam a
-             * quad's two halves by a pixel at the rounding
-             * boundary, so the offset stays fractional — the float
-             * pipeline carries it exactly. */
+             * their platforms. FOE DEEPER adds a foe offset.
+             * SoulSilver grades it continuously by the draw's mean
+             * screen x, but Gen 5's backdrop is continuous 3D
+             * scenery: a per-polygon gradient shifted every polygon
+             * by its own amount and sheared the stage along polygon
+             * boundaries all over it (Run 20: the background
+             * "split... like seams"). The offset is therefore
+             * quantised to two zones stepped on the draw's mean
+             * screen y against the battle split row: every
+             * foe-zone polygon takes the gradient's deep endpoint
+             * +(sd + 1) / 3 and every player-zone polygon its
+             * shallow endpoint -(sd + 1) / 3, so all polygons in a
+             * zone share one identical shift and cannot shear
+             * against each other. The single remaining step sits
+             * at the horizon row, where the 2D row split steps
+             * too. A straddling polygon takes its mean's zone
+             * wholesale — the same mean rule SS already uses. */
             float base = (float)((s_frameSd + 1) / 2);
-            float meanX = 0.0f;
-            for (unsigned i = 0; i < count; ++i) meanX += input[i].x;
-            meanX /= (float)count;
             float e = 0.0f;
             if (s_frameStereo2d == 2) {
-                float t = (meanX - 128.0f) / 48.0f;
-                if (t < -1.0f) t = -1.0f;
-                if (t > 1.0f) t = 1.0f;
-                e = t * (float)(s_frameSd + 1) / 3.0f;
+                float meanY = 0.0f;
+                for (unsigned i = 0; i < count; ++i) meanY += input[i].y;
+                meanY /= (float)count;
+                float zone = (float)(s_frameSd + 1) / 3.0f;
+                e = meanY < (float)PBW2_BATTLE_SPLIT_ROW ? zone : -zone;
             }
             for (unsigned i = 0; i < count; ++i) shR[i] = base + e;
         } else {

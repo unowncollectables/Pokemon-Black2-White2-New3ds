@@ -5,6 +5,7 @@
 #pragma once
 
 #include "types.h"
+#include <stdbool.h>
 
 #if defined(PBW2_LINK_GAME)
 
@@ -34,6 +35,23 @@ void PbW2_ComposeSetEyeShift(int shiftPx);
 void PbW2_ComposeSetStereo2dMode(int mode);
 const u16 *PbW2_TopSides(void);
 const u16 *PbW2_NativeTop(void);
+/* Snapshot of the inputs to the main engine's wide-extension gate
+ * from its most recent compose, kept only for present's
+ * variant-change logging: the five extend terms (published wide,
+ * DISPCNT display mode, BG0 brightness, BG0 alpha, published
+ * native), whether BG0 carried the 3D layer at all, and the wide
+ * camera's POWCNT routing bit. Observation only - nothing consumes
+ * it for behaviour. */
+typedef struct {
+    bool publishedWide;
+    int displayMode;
+    bool bg0Brightness;
+    bool bg0Alpha;
+    bool publishedNative;
+    bool bg0On3d;
+    bool powcntRouted;
+} PbW2_ExtendGate;
+const PbW2_ExtendGate *PbW2_ComposeExtendGate(void);
 /* 320x192 wide-layout pictures for the current frame (wide_layout.c),
  * or NULL when the scene has no layout or the layout declined. */
 const u16 *PbW2_WideTop(void);

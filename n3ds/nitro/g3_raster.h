@@ -7,6 +7,22 @@
 
 enum { PBW2_NATIVE_TOP_WIDTH = 400, PBW2_NATIVE_TOP_HEIGHT = 240 };
 
+/* The battle stereo split row (DS screen rows): the horizon between
+ * the foe zone and the player zone, shared by the 3D battle lock's
+ * foe offset (g3_raster.c submit_triangle) and the 2D FOE DEEPER row
+ * split (ds2d_compose.c compose_text_bg) so both step at the same
+ * row. Derived from the decomp's battle scene: the stage grounds
+ * stand at z = +5.449 (player) and z = -12.718 (foe) --
+ * GROUND_POSITIONS in src/battle/graphic/btlv_stage.c -- and the
+ * default battle camera (btlv_camera.c: pos (6.7, 6.7, 17.3),
+ * target (0, 2.6, 0), perspective cot = 0xf97/0x399 per
+ * MTX_PerspectiveW) projects the ground-plane midpoint between
+ * them (z = -3.63) to DS row 128.9. Cross-check in SoulSilver's
+ * edge terms (its 128 = foe platform ends ~120, yours starts
+ * ~140): for ground radii of 5-7 units the inter-platform gap
+ * spans rows ~115-146, midpoint 130-132. Hence 130. */
+enum { PBW2_BATTLE_SPLIT_ROW = 130 };
+
 void PbW2_G3SetWide(bool enabled);
 bool PbW2_G3WideCamera(void);
 /* The wide toggle itself (DISPLAY_WIDE_FIELD), without the per-frame

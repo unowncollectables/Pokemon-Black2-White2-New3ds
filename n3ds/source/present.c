@@ -258,12 +258,46 @@ static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bo
     const u16 *sides = PbW2_TopSides();
     const u16 *native = stereo ? NULL : PbW2_NativeTop();
     const u16 *wideTop = PbW2_WideTop();
-    if (wideTop && (options & DISPLAY_WIDE_FIELD)) {
+    /* The chosen variant, logged once per change per eye
+     * (presentation uniformity F4): which variant an eye got
+     * decides whether the wide/native treatments are visible at
+     * all, and the bare-centre fallback is silent by design, so a
+     * "the wide dropped" report was previously unanswerable from
+     * the log. The line names the inputs that decided it - this
+     * chain's own terms, then the compositor's extension-gate
+     * terms and the wide camera's POWCNT routing bit, snapshotted
+     * by the compose this eye presents. Logging only; the chain
+     * itself is unchanged. */
+    enum { V_CENTRE, V_SIDES, V_NATIVE, V_WIDE_LAYOUT };
+    int variant = wideTop && (options & DISPLAY_WIDE_FIELD) ? V_WIDE_LAYOUT
+                  : native && (options & DISPLAY_WIDE_FIELD) ? V_NATIVE
+                  : sides && (options & DISPLAY_WIDE_FIELD) ? V_SIDES
+                                                             : V_CENTRE;
+    static int s_lastVariant[2] = {-1, -1};
+    int eye = s_drawSide == GFX_RIGHT ? 1 : 0;
+    if (variant != s_lastVariant[eye]) {
+        s_lastVariant[eye] = variant;
+        const PbW2_ExtendGate *gate = PbW2_ComposeExtendGate();
+        Log_Line("PRES",
+                 "top variant %s: %s (wideTop=%d native=%d sides=%d wideField=%d stereo=%d; "
+                 "gate wide=%d mode=%d bg0Bright=%d bg0Alpha=%d native=%d bg0On3d=%d powcnt=%d)",
+                 eye ? "right" : (stereo ? "left" : "flat"),
+                 variant == V_WIDE_LAYOUT ? "wide layout"
+                 : variant == V_NATIVE    ? "native"
+                 : variant == V_SIDES     ? "wide sides"
+                                          : "centre",
+                 wideTop != NULL, native != NULL, sides != NULL,
+                 (options & DISPLAY_WIDE_FIELD) != 0, stereo,
+                 gate->publishedWide, gate->displayMode, gate->bg0Brightness,
+                 gate->bg0Alpha, gate->publishedNative, gate->bg0On3d,
+                 gate->powcntRouted);
+    }
+    if (variant == V_WIDE_LAYOUT) {
         draw_scaled(GFX_TOP, wideTop, 320, options, ink);
-    } else if (native && (options & DISPLAY_WIDE_FIELD)) {
+    } else if (variant == V_NATIVE) {
         Present_BlitRGB565(GFX_TOP, native, PBW2_NATIVE_TOP_WIDTH, PBW2_NATIVE_TOP_HEIGHT);
         if (ink) draw_native_text(GFX_TOP, centre, GAME_WIDTH, ink, true);
-    } else if (sides && (options & DISPLAY_WIDE_FIELD)) {
+    } else if (variant == V_SIDES) {
         static u16 wide[320 * GAME_HEIGHT];
         for (unsigned y = 0; y < GAME_HEIGHT; ++y) {
             memcpy(wide + y * 320, sides + y * 64, 32 * sizeof(u16));
