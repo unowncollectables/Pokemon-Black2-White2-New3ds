@@ -1400,9 +1400,12 @@ static float repeat_shift(float a, float b, float c, float period) {
  * same per-vertex model as the CPU rasterizer with no shader
  * change. Texture uploads are content-keyed, so the second eye's
  * uploads are all cache hits. */
+/* pairRole: 0 = an ordinary eye (its own submission), 1 = the left
+ * eye of a stereo pair being staged for pair-async, 2 = the right
+ * eye, whose finish submits the staged pair as one pending unit. */
 static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *textures, bool wBuffer,
-                                 float depthScale, float clearDepth, bool trace) {
-    if (!PbW2_PicaBegin(s_alphaRef)) return false;
+                                 float depthScale, float clearDepth, bool trace, int pairRole) {
+    if (pairRole == 2 ? !PbW2_PicaBeginPairRight(s_alphaRef) : !PbW2_PicaBegin(s_alphaRef)) return false;
     int gpuSlots[GPU_TEXTURES_MAX];
     float invWidth[GPU_TEXTURES_MAX], invHeight[GPU_TEXTURES_MAX];
     unsigned formats = 0, textured = 0, blank = 0;
@@ -1512,15 +1515,17 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
                            native ? s_nativeAlpha[s_nativeDraw] : NULL);
     /* A capture frame must read back its own pixels, not the previous
      * frame's: force this finish synchronous under async readback.
-     * Stereo frames force it too: the async queue holds a single
-     * frame, and an eye pair must publish together at this swap —
-     * async stays in force for flat frames. */
-    PbW2_PicaSetForceSync(s_frameCapture || s_frameStereoActive);
+     * Stereo frames force it too — unless this eye is part of a
+     * pair-async submission, where the pair itself is the pending
+     * unit and publishing together is the pair's whole construction. */
+    PbW2_PicaSetForceSync(s_frameCapture || (s_frameStereoActive && !pairRole));
     if (trace && eye == 0) {
         Log_Line("GPU", "scene frame %u: %u triangles, %u/%u materials textured (%u transparent), formats=%02x, width=%u%s",
                  s_sceneSwaps + 1, s_gpuCount, textured, s_gpuMaterialCount, blank, formats, s_width,
                  s_nativeFrame ? " native" : "");
     }
+    if (pairRole == 1) return PbW2_PicaStagePairLeft(color, clearDepth, target);
+    if (pairRole == 2) return PbW2_PicaFinishPairRight(color, clearDepth, target);
     return PbW2_PicaFinish(color, clearDepth, target);
 }
 
@@ -1590,11 +1595,36 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
         clearDepth = 1.0f - depthScale / clearW;
     }
 
-    if (!render_eye_with_pica(0, s_frameBuffers[0].color, textures, wBuffer, depthScale, clearDepth, trace))
-        return false;
-    if (s_frameStereoActive &&
-        !render_eye_with_pica(1, s_frameBuffers[1].color, textures, wBuffer, depthScale, clearDepth, trace))
-        return false;
+    /* Stereo pair-async: at WIDTH (battles, menus — where the sync
+     * readback tax is felt) with gpu_async on, the pair is submitted
+     * as one pending unit instead of force-syncing both eyes. Wide
+     * stereo field frames keep the force-sync path for now. If the
+     * pair cannot be staged or submitted (arena capacity across two
+     * eyes is the realistic cause), degrade to exactly the force-sync
+     * stereo rendering below — never to a half-submitted pair. */
+    bool pairAsync = s_frameStereoActive && !s_frameCapture && s_width == WIDTH &&
+                     PbW2_PicaAsyncEnabled() && PbW2_PicaPairReady();
+    if (pairAsync) {
+        if (render_eye_with_pica(0, s_frameBuffers[0].color, textures, wBuffer, depthScale, clearDepth, trace, 1) &&
+            render_eye_with_pica(1, s_frameBuffers[1].color, textures, wBuffer, depthScale, clearDepth, trace, 2)) {
+            /* Queued as one pending pair; publish_swap records it via
+             * PbW2_PicaAsyncPending like any async frame. */
+        } else {
+            static bool pairDegraded;
+            if (!pairDegraded) {
+                pairDegraded = true;
+                Log_Line("GPU", "stereo pair async could not stage a pair; stereo stays force-sync");
+            }
+            pairAsync = false;
+        }
+    }
+    if (!pairAsync) {
+        if (!render_eye_with_pica(0, s_frameBuffers[0].color, textures, wBuffer, depthScale, clearDepth, trace, 0))
+            return false;
+        if (s_frameStereoActive &&
+            !render_eye_with_pica(1, s_frameBuffers[1].color, textures, wBuffer, depthScale, clearDepth, trace, 0))
+            return false;
+    }
     s_previousGpuFrame = true;
     s_previousFrame = frame;
     memcpy(s_previousTextures, textures, s_gpuMaterialCount * sizeof(*textures));
@@ -1958,6 +1988,20 @@ static void publish_swap(u32 flags, bool afterVBlank) {
         s_displayHasDepth = false; /* GPU frames never publish depth. */
         s_displayScene = s_pendingAsyncScene;
         s_publishGeneration++;
+        if (PbW2_PicaResolvedPair()) {
+            /* The pair publishes atomically with its left eye: same
+             * lock, same generation. CompositeStereo's pairing check
+             * (s_xformGeneration == s_publishGeneration) can only
+             * ever see the two eyes of one frame together — a pair
+             * that failed to resolve published neither eye. */
+            s_hasAlpha[1] = true;
+            memcpy(s_displayAlpha[1], s_drawAlpha[1], s_pendingAsyncWidth * HEIGHT);
+            memcpy(s_displayRight, PbW2_PicaResolvedCentreRight(),
+                   s_pendingAsyncWidth * HEIGHT * sizeof(*s_displayRight));
+            s_xformWidth = s_pendingAsyncWidth;
+            s_xformGeneration = s_publishGeneration;
+            s_xformValid = true;
+        }
         unlock_display();
     }
     if (s_gpuFrame && !render_with_pica(flags, afterVBlank)) {

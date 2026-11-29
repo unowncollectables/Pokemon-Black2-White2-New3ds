@@ -66,6 +66,28 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result);
 bool PbW2_PicaResolvePending(void);
 const uint16_t *PbW2_PicaResolvedCentre(void);
 bool PbW2_PicaAsyncPending(void);
+/* Whether the gpu_async toggle is currently in force, and whether the
+ * stereo pair path's buffers exist (their init allocation is allowed
+ * to fail without taking the GPU path down with it). */
+bool PbW2_PicaAsyncEnabled(void);
+bool PbW2_PicaPairReady(void);
+/* Stereo pair-async: with gpu_async on, a WIDTH stereo frame submits
+ * both eyes as one pending unit instead of force-syncing each eye.
+ * PbW2_PicaStagePairLeft replaces the left eye's PbW2_PicaFinish (it
+ * only records the eye; nothing is submitted), PbW2_PicaBeginPairRight
+ * replaces the right eye's PbW2_PicaBegin (the arena and batch table
+ * continue, so both eyes land in one command list), and
+ * PbW2_PicaFinishPairRight submits the pair and queues it as a single
+ * pending frame. PbW2_PicaResolvePending then converts both eyes, and
+ * PbW2_PicaResolvedPair / PbW2_PicaResolvedCentreRight report the
+ * right eye alongside the left — the pair publishes atomically under
+ * one generation, or not at all. Any stage/finish failure happens
+ * before GPU submission and degrades to the force-sync stereo path. */
+bool PbW2_PicaStagePairLeft(uint32_t clearColor, float clearDepth, uint16_t *result);
+bool PbW2_PicaBeginPairRight(unsigned alphaRef);
+bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *result);
+bool PbW2_PicaResolvedPair(void);
+const uint16_t *PbW2_PicaResolvedCentreRight(void);
 /* Forces the next PbW2_PicaFinish to run synchronously (DS capture
  * frames must read back the frame they capture, not the previous one).
  * Consumed by that Finish call. */

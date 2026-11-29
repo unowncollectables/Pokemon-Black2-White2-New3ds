@@ -22,6 +22,38 @@ static volatile uint32_t s_saveGeneration;
 static volatile uint64_t s_lastWriteTick;
 static volatile bool s_writeInProgress;
 
+/* Write-burst accounting (hitch audit): a game save is dozens of
+ * stepped Save_GameWrite calls, each paying fopen + fwrite + fflush +
+ * fsync + fclose on the game thread, and none of it is visible to the
+ * FS fill instrument (fills count content-cache reads only). Price the
+ * burst here instead: accumulate per-call totals, and emit one line
+ * when the burst has been quiet for the same 2 s settle the save
+ * backup poll uses. Diagnostics only; no behaviour change. */
+static const uint64_t kTicksPerSecond = 268111856;
+static uint32_t s_burstCalls;
+static uint32_t s_burstBytes;
+static uint64_t s_burstTicks;
+static uint64_t s_burstSyncTicks;
+static uint64_t s_burstSlowTicks;
+static uint64_t s_burstLastTick;
+
+static uint32_t ticks_to_ms(uint64_t ticks) {
+    return (uint32_t)(ticks * 1000ull / kTicksPerSecond);
+}
+
+static void save_burst_flush_if_settled(void) {
+    if (!s_burstCalls) return;
+    if (svcGetSystemTick() - s_burstLastTick < 2 * kTicksPerSecond) return;
+    Log_Line("SAVE", "write burst: %u calls, %u bytes, %u ms total, %u ms in fflush+fsync, slowest call %u ms",
+             s_burstCalls, s_burstBytes, ticks_to_ms(s_burstTicks), ticks_to_ms(s_burstSyncTicks),
+             ticks_to_ms(s_burstSlowTicks));
+    s_burstCalls = 0;
+    s_burstBytes = 0;
+    s_burstTicks = 0;
+    s_burstSyncTicks = 0;
+    s_burstSlowTicks = 0;
+}
+
 bool Save_WriteInProgress(void) {
     return s_writeInProgress;
 }
@@ -63,6 +95,7 @@ static bool seek_flash(FILE *file, uint32_t offset) {
 }
 
 bool Save_GameRead(uint32_t offset, void *data, uint32_t size) {
+    save_burst_flush_if_settled();
     if (!flash_range(offset, size) || (size && !data)) return false;
     if (!size) return true;
     FILE *file = fopen(s_savePath, "rb");
@@ -84,10 +117,27 @@ static bool write_erased_flash(FILE *file) {
     return true;
 }
 
+/* Cached handle for the existing-save path (hitch audit Fix A2).
+ * A save burst is ~150 stepped writes; opening and closing the file
+ * per write pays a FAT directory lookup on fopen and a directory-
+ * entry update on fclose for every single block, on the game thread.
+ * The handle stays open across writes instead. Durability is
+ * unchanged: every call still ends in fflush + fsync before it
+ * returns, all writes are in place inside the fixed 512 KB file (so
+ * the directory entry never needs updating), and seek_flash still
+ * revalidates the file size on every call. The new-save tmp+rename
+ * flow keeps its own open/close exactly as before. On any failure
+ * the cached handle is closed and dropped, and the next call falls
+ * back to a fresh open. */
+static FILE *s_writeFile;
+
 bool Save_GameWrite(uint32_t offset, const void *data, uint32_t size) {
+    save_burst_flush_if_settled();
     if (!flash_range(offset, size) || (size && !data)) return false;
     if (!size) return true;
-    FILE *file = fopen(s_savePath, "r+b");
+    uint64_t callStart = svcGetSystemTick();
+    FILE *file = s_writeFile;
+    if (!file) file = fopen(s_savePath, "r+b");
     bool newSave = !file && errno == ENOENT;
     if (newSave) file = fopen(s_temporaryPath, "wb");
     if (!file) return false;
@@ -95,10 +145,29 @@ bool Save_GameWrite(uint32_t offset, const void *data, uint32_t size) {
     /* Existing saves keep the game's incremental write ordering. Publish
      * a new file only after its full erased flash and first write are saved. */
     s_writeInProgress = true;
-    bool written = (!newSave || write_erased_flash(file)) && seek_flash(file, offset) &&
-                   fwrite(data, 1, size, file) == size && fflush(file) == 0 && fsync(fileno(file)) == 0;
-    written = fclose(file) == 0 && written;
+    bool seeked = (!newSave || write_erased_flash(file)) && seek_flash(file, offset) &&
+                  fwrite(data, 1, size, file) == size;
+    uint64_t syncStart = svcGetSystemTick();
+    bool written = seeked && fflush(file) == 0 && fsync(fileno(file)) == 0;
+    uint64_t syncTicks = svcGetSystemTick() - syncStart;
+    if (newSave) {
+        written = fclose(file) == 0 && written;
+    } else if (written) {
+        s_writeFile = file; /* keep open for the next stepped write */
+    } else {
+        fclose(file);
+        if (s_writeFile == file) s_writeFile = NULL;
+    }
     s_writeInProgress = false;
+    {
+        uint64_t callTicks = svcGetSystemTick() - callStart;
+        ++s_burstCalls;
+        s_burstBytes += size;
+        s_burstTicks += callTicks;
+        s_burstSyncTicks += syncTicks;
+        if (callTicks > s_burstSlowTicks) s_burstSlowTicks = callTicks;
+        s_burstLastTick = svcGetSystemTick();
+    }
     if (newSave) {
         if (written) written = rename(s_temporaryPath, s_savePath) == 0;
         if (!written) remove(s_temporaryPath);

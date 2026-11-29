@@ -41,6 +41,13 @@ void G3i_LookAt_(const VecFx32 *camPos, const VecFx32 *camUp, const VecFx32 *tar
 }
 
 void G3_RotX(fx32 sin, fx32 cos) {
+#ifdef PBW2_N3DS
+    /* The MTX_MULT_3x3 port is a nine-write stream on hardware; in the
+     * port it is a plain shadow word nothing consumes, so the writes
+     * would vanish. Send the multiply as a command instead, in the
+     * same element order (see G3_Translate's branch in gx.h). */
+    PbW2_G3Command(G3OP_MTX_MULT_3x3, (const u32[]){ FX32_ONE, 0, 0, 0, (u32)cos, (u32)sin, 0, (u32)-sin, (u32)cos });
+#else
     reg_G3_MTX_MULT_3x3 = FX32_ONE;
     reg_G3_MTX_MULT_3x3 = 0;
     reg_G3_MTX_MULT_3x3 = 0;
@@ -50,9 +57,13 @@ void G3_RotX(fx32 sin, fx32 cos) {
     reg_G3_MTX_MULT_3x3 = 0;
     reg_G3_MTX_MULT_3x3 = -sin;
     reg_G3_MTX_MULT_3x3 = cos;
+#endif
 }
 
 void G3_RotY(fx32 sin, fx32 cos) {
+#ifdef PBW2_N3DS
+    PbW2_G3Command(G3OP_MTX_MULT_3x3, (const u32[]){ (u32)cos, 0, (u32)-sin, 0, FX32_ONE, 0, (u32)sin, 0, (u32)cos });
+#else
     reg_G3_MTX_MULT_3x3 = cos;
     reg_G3_MTX_MULT_3x3 = 0;
     reg_G3_MTX_MULT_3x3 = -sin;
@@ -62,9 +73,13 @@ void G3_RotY(fx32 sin, fx32 cos) {
     reg_G3_MTX_MULT_3x3 = sin;
     reg_G3_MTX_MULT_3x3 = 0;
     reg_G3_MTX_MULT_3x3 = cos;
+#endif
 }
 
 void G3_RotZ(fx32 sin, fx32 cos) {
+#ifdef PBW2_N3DS
+    PbW2_G3Command(G3OP_MTX_MULT_3x3, (const u32[]){ (u32)cos, (u32)sin, 0, (u32)-sin, (u32)cos, 0, 0, 0, FX32_ONE });
+#else
     reg_G3_MTX_MULT_3x3 = cos;
     reg_G3_MTX_MULT_3x3 = sin;
     reg_G3_MTX_MULT_3x3 = 0;
@@ -74,4 +89,5 @@ void G3_RotZ(fx32 sin, fx32 cos) {
     reg_G3_MTX_MULT_3x3 = 0;
     reg_G3_MTX_MULT_3x3 = 0;
     reg_G3_MTX_MULT_3x3 = FX32_ONE;
+#endif
 }

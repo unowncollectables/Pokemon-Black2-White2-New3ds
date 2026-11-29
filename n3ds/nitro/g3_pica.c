@@ -28,6 +28,13 @@ static u16 *s_native;
 static u8 *s_centreAlpha, *s_nativeAlpha;
 static C3D_RenderTarget *s_wideTarget;
 static u32 *s_widePixels;
+/* Stereo pair-async: the right eye's own render target and readback
+ * buffer, so a stereo pair can be submitted as one command list and
+ * fenced once (see PbW2_PicaStagePairLeft). Either may be NULL if its
+ * allocation failed at init; the pair path then stays unavailable and
+ * stereo keeps the force-sync path. */
+static C3D_RenderTarget *s_targetRight;
+static u32 *s_pixelsRight;
 
 void PbW2_PicaSetFrameWidth(unsigned width, u16 *native, u8 *centreAlpha, u8 *nativeAlpha) {
     s_renderWidth = width;
@@ -61,16 +68,51 @@ enum { PICA_ENABLED = 1u << 0, PICA_SKIP_EDGES = 1u << 1, PICA_ASYNC = 1u << 2 }
  * its native image converts into the native buffer captured here. */
 typedef struct {
     bool active;
+    /* A stereo pair queued as ONE pending unit: both eyes were drawn
+     * by a single command list under one fence, and both convert at
+     * this resolve, so the raster publishes them under one generation
+     * and the compositor can never pair a left from one frame with a
+     * right from another. pixelsRight/centreAlphaRight are the right
+     * eye's readback buffer and coverage plane; native is always NULL
+     * for a pair (the native frame is flat-only). */
+    bool pair;
     u32 *pixels;
+    u32 *pixelsRight;
     unsigned stride, height, outputWidth, renderWidth;
     u16 *native;
     u8 *centreAlpha, *nativeAlpha;
+    u8 *centreAlphaRight;
     uint64_t queueTicks;
 } PicaPending;
 
 static PicaPending s_pending;
 static u16 s_stage[LCD_WIDTH * LCD_HEIGHT];
+static u16 s_stageRight[WIDTH * HEIGHT];
+static bool s_resolvedPair;
 static bool s_forceSync;
+
+/* Pair staging: the left eye's batches sit in the shared vertex arena
+ * and batch table, unsubmitted, while the right eye's walk appends its
+ * own after them; PbW2_PicaFinishPairRight then submits both eyes in
+ * one command list. The record below is everything the combined
+ * submission and the later resolve need about the left eye. A fresh
+ * PbW2_PicaBegin abandons a staged pair (its arena contents are reset
+ * by that same call), which is what makes a failed right-eye walk
+ * safe to degrade from. */
+typedef struct {
+    bool staged;
+    unsigned batchSplit;
+    uint32_t clearColor;
+    float clearDepth;
+    uint16_t *result;
+    uint8_t *centreAlpha;
+    unsigned outputWidth, renderWidth;
+    uint64_t start;
+} PicaPairStage;
+
+static PicaPairStage s_pairStage;
+static bool s_pairForceNewBatch;
+static unsigned s_pairQueued;
 
 bool PbW2_PicaInit(void) {
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return false;
@@ -78,6 +120,11 @@ bool PbW2_PicaInit(void) {
     s_target = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
     s_vertices = linearAlloc(sizeof(*s_vertices) * VERTICES);
     s_pixels = linearAlloc(WIDTH * HEIGHT * sizeof(*s_pixels));
+    /* Pair-async buffers: optional — an allocation failure here only
+     * retires the pair path (PbW2_PicaPairReady), never the GPU path. */
+    s_pixelsRight = linearAlloc(WIDTH * HEIGHT * sizeof(*s_pixelsRight));
+    if (s_pixelsRight)
+        s_targetRight = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
     s_shader = DVLB_ParseFile((u32 *)_binary_g3_pass_shbin_start,
                               _binary_g3_pass_shbin_end - _binary_g3_pass_shbin_start);
     if (!s_target || !s_vertices || !s_pixels || !s_shader) {
@@ -112,6 +159,14 @@ static bool pica_async(void) {
     return (__atomic_load_n(&s_options, __ATOMIC_RELAXED) & PICA_ASYNC) != 0;
 }
 
+bool PbW2_PicaAsyncEnabled(void) {
+    return pica_async();
+}
+
+bool PbW2_PicaPairReady(void) {
+    return s_targetRight && s_pixelsRight;
+}
+
 /* Waits until the pending frame's draw + transfer have completed (the
  * same FrameBegin/End pair the sync path fences with: beginning a
  * frame waits for its predecessor, including the transfer). Returns
@@ -135,6 +190,7 @@ void PbW2_PicaInvalidate(void) {
     /* A pending async frame may still be sampling resident textures;
      * fence it before any eviction (the playdoh lesson). */
     drop_pending();
+    s_pairStage.staged = false;
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) evict(i);
     s_cacheBytes = 0;
     ++s_invalidations;
@@ -150,6 +206,8 @@ void PbW2_PicaExit(void) {
     }
     if (s_widePixels) linearFree(s_widePixels);
     if (s_wideTarget) C3D_RenderTargetDelete(s_wideTarget);
+    if (s_pixelsRight) linearFree(s_pixelsRight);
+    if (s_targetRight) C3D_RenderTargetDelete(s_targetRight);
     if (s_pixels) linearFree(s_pixels);
     if (s_vertices) linearFree(s_vertices);
     if (s_target) C3D_RenderTargetDelete(s_target);
@@ -191,14 +249,22 @@ bool PbW2_PicaEnabled(void) {
     return s_ready;
 }
 
-bool PbW2_PicaBegin(unsigned alphaRef) {
-    if (!PbW2_PicaEnabled()) return false;
-    ++s_frame;
-    s_batchCount = s_vertexCount = 0;
+static void set_alpha_ref(unsigned alphaRef) {
     /* A midpoint between consecutive GX alpha values tolerates either
      * rounding direction in PICA's eight-bit alpha conversion. */
     if (alphaRef == 0) s_alphaRef = 3;
     else s_alphaRef = alphaRef == 31 ? 255 : ((2 * alphaRef + 1) * 255) / 62;
+}
+
+bool PbW2_PicaBegin(unsigned alphaRef) {
+    if (!PbW2_PicaEnabled()) return false;
+    ++s_frame;
+    s_batchCount = s_vertexCount = 0;
+    /* A fresh walk abandons any staged pair: the arena and batch
+     * table it pointed into are reset by this same call. */
+    s_pairStage.staged = false;
+    s_pairForceNewBatch = false;
+    set_alpha_ref(alphaRef);
     return true;
 }
 
@@ -302,6 +368,14 @@ bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest te
                       bool decal, unsigned translucentId, bool writeDepth) {
     if (s_vertexCount + 3 > VERTICES) return false;
     Batch *batch = s_batchCount ? &s_batch[s_batchCount - 1] : NULL;
+    /* The right eye of a staged pair always opens a fresh batch, even
+     * when its first triangle's state matches the left eye's last
+     * batch: the batch table is split at the eye boundary when the
+     * pair is submitted, and a merged batch would straddle it. */
+    if (s_pairForceNewBatch) {
+        batch = NULL;
+        s_pairForceNewBatch = false;
+    }
     if (!batch || batch->texture != texture || batch->test != test || batch->translucentId != translucentId
         || batch->writeDepth != writeDepth || batch->decal != decal) {
         if (s_batchCount == BATCHES) return false;
@@ -391,6 +465,10 @@ static void finish_stats(uint64_t ticks, uint64_t queueTicks, uint64_t resolveTi
             asyncQueueTicks = asyncResolveTicks = 0;
             asyncCount = 0;
         }
+        if (s_pairQueued) {
+            Log_Line("GPU", "stereo pair readback: %u pairs queued in window", s_pairQueued);
+            s_pairQueued = 0;
+        }
         totalTicks = 0;
         sampleCount = 0;
     }
@@ -415,6 +493,17 @@ bool PbW2_PicaResolvePending(void) {
     GSPGPU_InvalidateDataCache(s_pending.pixels, s_pending.stride * s_pending.height * sizeof(*s_pending.pixels));
     convert_frame(s_pending.pixels, s_pending.stride, s_pending.height, s_pending.outputWidth,
                   s_pending.renderWidth, s_pending.native, s_stage, s_pending.centreAlpha, s_pending.nativeAlpha);
+    if (s_pending.pair) {
+        /* The right eye converts in the same resolve, from the same
+         * fence: the pair is never half-converted, so the raster can
+         * publish both eyes under one generation (see the pending
+         * record's comment). */
+        GSPGPU_InvalidateDataCache(s_pending.pixelsRight,
+                                   s_pending.stride * s_pending.height * sizeof(*s_pending.pixelsRight));
+        convert_frame(s_pending.pixelsRight, s_pending.stride, s_pending.height, s_pending.outputWidth,
+                      s_pending.renderWidth, NULL, s_stageRight, s_pending.centreAlphaRight, NULL);
+    }
+    s_resolvedPair = s_pending.pair;
     uint64_t resolveTicks = svcGetSystemTick() - start;
     uint64_t queueTicks = s_pending.queueTicks;
     s_pending.active = false;
@@ -422,37 +511,24 @@ bool PbW2_PicaResolvePending(void) {
     return true;
 }
 
-bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
-    u64 start = svcGetSystemTick();
-    if (!s_batchCount) return false;
-    /* The ordinary DS viewport has its own smaller target. Wide capture
-     * uses a 320-wide viewport in the same allocation as native widescreen. */
-    bool wide = s_renderWidth > WIDTH;
-    if (wide && !s_wideTarget) {
-        s_widePixels = linearAlloc(LCD_WIDTH * LCD_HEIGHT * sizeof(*s_widePixels));
-        if (!s_widePixels) return false;
-        s_wideTarget = C3D_RenderTargetCreate(LCD_WIDTH, LCD_HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-        if (!s_wideTarget) {
-            linearFree(s_widePixels);
-            s_widePixels = NULL;
-            return false;
-        }
-    }
-    bool async = pica_async() && !s_forceSync;
-    s_forceSync = false;
-    /* Never queue over an unresolved frame. The raster resolves at the
-     * top of every publish, so this is only a safety net. */
-    if (async && s_pending.active && !PbW2_PicaResolvePending()) return false;
-    if (!C3D_FrameBegin(0)) return false;
-    C3D_RenderTarget *target = wide ? s_wideTarget : s_target;
-    u32 *pixels = wide ? s_widePixels : s_pixels;
-    unsigned stride = wide ? LCD_WIDTH : WIDTH;
-    unsigned height = s_native ? LCD_HEIGHT : HEIGHT;
-    unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
-    GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
+bool PbW2_PicaResolvedPair(void) {
+    return s_resolvedPair;
+}
+
+const uint16_t *PbW2_PicaResolvedCentreRight(void) {
+    return s_stageRight;
+}
+
+/* Emits one eye's clear + batch draws into the open frame. All render
+ * state is (re)written per eye: a stereo pair submits both eyes in one
+ * command list, and the second eye's draws must not inherit the first
+ * eye's batch-state tracking. The batch range is [first, last) so the
+ * pair can split the shared batch table at the eye boundary. */
+static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
+                     unsigned viewportWidth, unsigned height, unsigned first, unsigned last) {
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, (unsigned)(0xffffff * clearDepth));
     C3D_FrameDrawOn(target);
-    C3D_SetViewport(0, 0, s_native ? LCD_WIDTH : s_renderWidth, height);
+    C3D_SetViewport(0, 0, viewportWidth, height);
     C3D_BindProgram(&s_program);
     C3D_AttrInfo *attrs = C3D_GetAttrInfo();
     AttrInfo_Init(attrs);
@@ -467,7 +543,7 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
     for (unsigned i = 1; i < 6; ++i) C3D_TexEnvInit(C3D_GetTexEnv(i));
     const Batch *previous = NULL;
-    for (unsigned i = 0; i < s_batchCount; ++i) {
+    for (unsigned i = first; i < last; ++i) {
         const Batch *batch = &s_batch[i];
         if (!previous || batch->test != previous->test) {
             switch (batch->test) {
@@ -513,6 +589,37 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
         C3D_DrawArrays(GPU_TRIANGLES, batch->first, batch->count);
         previous = batch;
     }
+}
+
+bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
+    u64 start = svcGetSystemTick();
+    if (!s_batchCount) return false;
+    /* The ordinary DS viewport has its own smaller target. Wide capture
+     * uses a 320-wide viewport in the same allocation as native widescreen. */
+    bool wide = s_renderWidth > WIDTH;
+    if (wide && !s_wideTarget) {
+        s_widePixels = linearAlloc(LCD_WIDTH * LCD_HEIGHT * sizeof(*s_widePixels));
+        if (!s_widePixels) return false;
+        s_wideTarget = C3D_RenderTargetCreate(LCD_WIDTH, LCD_HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+        if (!s_wideTarget) {
+            linearFree(s_widePixels);
+            s_widePixels = NULL;
+            return false;
+        }
+    }
+    bool async = pica_async() && !s_forceSync;
+    s_forceSync = false;
+    /* Never queue over an unresolved frame. The raster resolves at the
+     * top of every publish, so this is only a safety net. */
+    if (async && s_pending.active && !PbW2_PicaResolvePending()) return false;
+    if (!C3D_FrameBegin(0)) return false;
+    C3D_RenderTarget *target = wide ? s_wideTarget : s_target;
+    u32 *pixels = wide ? s_widePixels : s_pixels;
+    unsigned stride = wide ? LCD_WIDTH : WIDTH;
+    unsigned height = s_native ? LCD_HEIGHT : HEIGHT;
+    unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
+    GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
+    emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, 0, s_batchCount);
     u32 dims = GX_BUFFER_DIM(stride, targetHeight);
     u32 flags = GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)
                 | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8);
@@ -527,8 +634,8 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
          * resolve, after a full frame of game update has given the GPU
          * time to finish. The draw + transfer wait leaves the game
          * thread's serial path — that is the entire saving. */
-        s_pending = (PicaPending){true, pixels, stride, height, outputWidth, s_renderWidth,
-                                  s_native, s_centreAlpha, s_nativeAlpha, svcGetSystemTick() - start};
+        s_pending = (PicaPending){true, false, pixels, NULL, stride, height, outputWidth, s_renderWidth,
+                                  s_native, s_centreAlpha, s_nativeAlpha, NULL, svcGetSystemTick() - start};
         return true;
     }
     /* Beginning the next frame waits for its predecessor, including the transfer. */
@@ -536,6 +643,109 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     GSPGPU_InvalidateDataCache(pixels, stride * height * sizeof(*pixels));
     convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result, s_centreAlpha, s_nativeAlpha);
+    finish_stats(svcGetSystemTick() - start, 0, 0);
+    return true;
+}
+
+/* Stereo pair-async (WIDTH frames only for now): the left eye's
+ * finish becomes a stage, not a submission. Nothing is drawn yet —
+ * the batches and vertices stay in the shared arena and the right
+ * eye's walk appends after them. Returns false when the pair cannot
+ * be staged (no batches, wrong width, pair buffers missing, async
+ * revoked, or a previous frame still in flight and unresolvable);
+ * the caller then degrades to the force-sync stereo path, and the
+ * next PbW2_PicaBegin abandons the arena state staged here. */
+bool PbW2_PicaStagePairLeft(uint32_t clearColor, float clearDepth, uint16_t *result) {
+    if (s_pairStage.staged) return false;
+    if (!s_batchCount) return false;
+    if (s_renderWidth != WIDTH) return false;
+    if (!s_targetRight || !s_pixelsRight) return false;
+    if (!pica_async() || s_forceSync) return false;
+    /* Same safety net as PbW2_PicaFinish: never stage over an
+     * unresolved frame. The raster resolves at the top of every
+     * publish, so this only fires on a fence failure there. */
+    if (s_pending.active && !PbW2_PicaResolvePending()) return false;
+    s_pairStage = (PicaPairStage){true, s_batchCount, clearColor, clearDepth, result,
+                                  s_centreAlpha, s_renderWidth, s_renderWidth, svcGetSystemTick()};
+    return true;
+}
+
+/* The right eye's begin: continues the staged pair's arena and batch
+ * table instead of resetting them (and does not advance the texture
+ * cache's frame stamp — both eyes are one game frame). The first
+ * triangle submitted after this call always opens a fresh batch. */
+bool PbW2_PicaBeginPairRight(unsigned alphaRef) {
+    if (!s_pairStage.staged) return false;
+    if (!PbW2_PicaEnabled()) return false;
+    set_alpha_ref(alphaRef);
+    s_pairForceNewBatch = true;
+    return true;
+}
+
+/* Submits the staged pair as ONE command list — left eye into its
+ * target and readback buffer, right eye into its own, one FrameEnd —
+ * and queues the pair as a single pending unit (or, if async was
+ * revoked between the eyes, fences and converts both eyes on the
+ * spot, exactly as two sync finishes would have). Every failure
+ * return happens before any GPU submission, so the caller can safely
+ * degrade to re-rendering both eyes on the force-sync path. */
+bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *result) {
+    if (!s_pairStage.staged) return false;
+    uint64_t start = s_pairStage.start;
+    bool async = pica_async() && !s_forceSync;
+    s_forceSync = false;
+    if (async && s_pending.active && !PbW2_PicaResolvePending()) {
+        s_pairStage.staged = false;
+        return false;
+    }
+    if (!C3D_FrameBegin(0)) {
+        s_pairStage.staged = false;
+        return false;
+    }
+    GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
+    u32 dims = GX_BUFFER_DIM(WIDTH, HEIGHT);
+    u32 flags = GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)
+                | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8);
+    emit_eye(s_target, s_pairStage.clearColor, s_pairStage.clearDepth,
+             s_pairStage.renderWidth, HEIGHT, 0, s_pairStage.batchSplit);
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer(s_target->frameBuf.colorBuf, dims, s_pixels, dims, flags);
+    emit_eye(s_targetRight, clearColor, clearDepth, s_renderWidth, HEIGHT,
+             s_pairStage.batchSplit, s_batchCount);
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer(s_targetRight->frameBuf.colorBuf, dims, s_pixelsRight, dims, flags);
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    if (async) {
+        /* Queue only: one fence at the next publish's resolve covers
+         * both eyes' draws and transfers, and both converts run
+         * there — the pair reaches the screen one publish late,
+         * together, or not at all. */
+        s_pending = (PicaPending){true, true, s_pixels, s_pixelsRight, WIDTH, HEIGHT,
+                                  s_pairStage.outputWidth, s_pairStage.renderWidth, NULL,
+                                  s_pairStage.centreAlpha, NULL, s_centreAlpha,
+                                  svcGetSystemTick() - start};
+        s_pairStage.staged = false;
+        ++s_pairQueued;
+        static bool pairReported;
+        if (!pairReported) {
+            pairReported = true;
+            Log_Line("GPU", "stereo pair async engaged: both eyes in one submission, one fence");
+        }
+        return true;
+    }
+    /* Beginning the next frame waits for its predecessor, including the transfers. */
+    if (!C3D_FrameBegin(0)) {
+        s_pairStage.staged = false;
+        return false;
+    }
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    GSPGPU_InvalidateDataCache(s_pixels, WIDTH * HEIGHT * sizeof(*s_pixels));
+    convert_frame(s_pixels, WIDTH, HEIGHT, s_pairStage.outputWidth, s_pairStage.renderWidth,
+                  NULL, s_pairStage.result, s_pairStage.centreAlpha, NULL);
+    GSPGPU_InvalidateDataCache(s_pixelsRight, WIDTH * HEIGHT * sizeof(*s_pixelsRight));
+    convert_frame(s_pixelsRight, WIDTH, HEIGHT, s_renderWidth, s_renderWidth,
+                  NULL, result, s_centreAlpha, NULL);
+    s_pairStage.staged = false;
     finish_stats(svcGetSystemTick() - start, 0, 0);
     return true;
 }
