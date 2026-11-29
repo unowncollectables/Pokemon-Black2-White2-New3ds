@@ -201,6 +201,11 @@ NNSSndWaveOutHandle NNS_SndWaveOutAllocChannel(int channel) {
     LightLock_Lock(&s_waveLock);
     handle = alloc_channel(channel, false);
     LightLock_Unlock(&s_waveLock);
+    if (!handle) {
+        /* Battle-SE hunt (ghost/battle-se-hunt): a busy DS channel
+         * drops the caller's one-shot (cries) with no other trace. */
+        Log_Line("BTLSE", "wavealloc FAIL ch=%d (busy)", channel);
+    }
     return handle;
 }
 

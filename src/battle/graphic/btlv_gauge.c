@@ -35,6 +35,10 @@
 #include "system/savedata/pokedex_savedata.h"
 #include "system/str_tool.h"
 
+#ifdef PBW2_N3DS
+#include "log.h"
+#endif
+
 // A gauge's animated value before its first step
 #define GAUGE_ANIM_START ((s32)0x80000000)
 
@@ -746,6 +750,13 @@ void BtlvGauge_SetHpAtOnce(BtlvGauge *gauge, int index, s32 hp) {
 }
 
 void BtlvGauge_StartExpGain(BtlvGauge *gauge, int index, s32 exp) {
+#ifdef PBW2_N3DS
+    /* Battle-SE hunt (ghost/battle-se-hunt): the EXP-gain sound
+     * (SEQ_SE_EXP) is requested from BtlvGauge_Update on the first
+     * expMoving frame after this call; logging the call itself pins
+     * whether the award ever reached the gauge. */
+    Log_Line("BTLSE", "gauge expgain index=%d exp=%ld", index, (long)exp);
+#endif
     gauge->entries[index].mon.expSeFrames = 0;
     gauge->entries[index].mon.expSe = TRUE;
     BtlvGauge_SetExpTarget(&gauge->entries[index], exp);

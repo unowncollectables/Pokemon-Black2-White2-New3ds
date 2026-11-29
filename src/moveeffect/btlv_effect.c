@@ -43,6 +43,10 @@
 #include "system/palanm.h"
 #include "system/vm.h"
 
+#ifdef PBW2_N3DS
+#include "log.h"
+#endif
+
 // Built by BtlvEffect_Create (swan's name), 0x34 bytes, copied into the work by the init
 struct BtlvEffectSetup {
     u32 battleStyle;           // 0x00
@@ -730,6 +734,15 @@ void BtlvEffect_CalcGaugeExp(u32 viewPos, s32 exp, BattleMon *mon) {
     if (level < 100) {
         BtlvGauge_StartExpGain(sBtlvEffect->gauge, viewPos, exp);
     }
+#ifdef PBW2_N3DS
+    else {
+        /* Battle-SE hunt (ghost/battle-se-hunt): an EXP award to a
+         * level-100 mon legitimately produces no gauge and no
+         * SEQ_SE_EXP; this line keeps that case distinguishable from
+         * the award never arriving. */
+        Log_Line("BTLSE", "gauge exp skipped lv100 viewPos=%lu exp=%ld", (unsigned long)viewPos, (long)exp);
+    }
+#endif
 }
 
 void BtlvEffect_CalcGaugeExpLevelUp(u32 viewPos, BattleMon *mon) {

@@ -1958,6 +1958,14 @@ void BtlvCore_PlaySE(BtlvCore *core, u32 se) {
     if (!BattleClient_IsChapterSkipping(core->client)) {
         GFL_SndSEPlay(se);
     }
+#ifdef PBW2_N3DS
+    else {
+        /* Battle-SE hunt (ghost/battle-se-hunt): chapter-skip drops
+         * are correct in recorded battles; log them so a live-battle
+         * drop here would be visible instead of silent. */
+        Log_Line("BTLSE", "core DROP chapskip se=%lu", (unsigned long)se);
+    }
+#endif
 }
 
 // Function names from swan.

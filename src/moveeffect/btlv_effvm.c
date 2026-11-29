@@ -35,6 +35,10 @@
 #include "system/palanm.h"
 #include "system/vm.h"
 
+#ifdef PBW2_N3DS
+#include "log.h"
+#endif
+
 struct BtlvEffvm {
     u32 flipSides : 1;   // bit 0   swaps the sides of the positions; nothing in the file sets it
     u32 cameraReset : 1; // bit 1   the camera returns to its default with the effect's end
@@ -720,6 +724,13 @@ void BtlvEffvm_PlaySEAt(VM *vm, u32 se, u32 player, u32 pan, int pitch, int volu
     BtlvEffvmSeWork *work;
 
     if (BtlvEffect_GetMuteSE() == TRUE) {
+#ifdef PBW2_N3DS
+        /* Battle-SE hunt (ghost/battle-se-hunt): a muted effvm SE is
+         * dropped before it can reach the GFL choke point, so it must
+         * leave its own trace here. */
+        Log_Line("BTLSE", "effvm DROP muted se=%lu player=%lu wait=%d", (unsigned long)se, (unsigned long)player,
+                 wait);
+#endif
         return;
     }
     wk->sePlayed = TRUE;
@@ -2508,6 +2519,11 @@ static BOOL BtlvEffvm_CmdPlayCry(VM *vm, void *env) {
     int i;
 
     if (count != 0) {
+#ifdef PBW2_N3DS
+        /* Battle-SE hunt (ghost/battle-se-hunt): in-animation cry
+         * requests (Growl/Roar-class moves), immediate and delayed. */
+        Log_Line("BTLSE", "effvm cry cmd count=%d delay=%d speed=%d vol=%d", count, delay, speed, volume);
+#endif
         if (delay == 0) {
             for (i = 0; i < count; i++) {
                 int slot = BtlvEffvm_GetFreeVoiceSlot(wk);

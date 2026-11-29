@@ -2126,11 +2126,16 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
              seqNo);
     LightLock_Lock(&s_seqLock);
     if (!handle || playerNo < 0 || playerNo >= 32) {
+        /* Battle-SE hunt (ghost/battle-se-hunt): every silent
+         * StartSeqEx refusal below gets a [BTLSE] startfail line, so a
+         * requested-but-never-started sequence is visible in the log. */
+        Log_Line("BTLSE", "startfail seq=%d reason=badplayer player=%d", seqNo, playerNo);
         LightLock_Unlock(&s_seqLock);
         return FALSE;
     }
     info = SndArc_GetSeqInfo(seqNo);
     if (!info) {
+        Log_Line("BTLSE", "startfail seq=%d reason=noinfo", seqNo);
         LightLock_Unlock(&s_seqLock);
         return FALSE;
     }
@@ -2146,6 +2151,8 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
             }
         }
         if (lowest < 0 || playerPrio < lowestPrio) {
+            Log_Line("BTLSE", "startfail seq=%d reason=playerfull player=%d active=%d prio=%d", seqNo, playerNo,
+                     active, playerPrio);
             LightLock_Unlock(&s_seqLock);
             return FALSE;
         }
@@ -2154,22 +2161,27 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
     if (!NNS_SndArcLoadSeqEx(seqNo,
                              NNS_SND_ARC_LOAD_SEQ | NNS_SND_ARC_LOAD_BANK | NNS_SND_ARC_LOAD_WAVE,
                              s_heap)) {
+        Log_Line("BTLSE", "startfail seq=%d reason=loadfail", seqNo);
         LightLock_Unlock(&s_seqLock);
         return FALSE;
     }
     seqBytes = NNS_SndArcGetFileAddress(info->fileId);
     if (!seqBytes) {
+        Log_Line("BTLSE", "startfail seq=%d reason=nofileaddr", seqNo);
         LightLock_Unlock(&s_seqLock);
         return FALSE;
     }
     dataOff = seq_rd32(seqBytes + 0x18);
     fileSize = SndArc_GetFileSize(info->fileId);
     if (dataOff >= fileSize) {
+        Log_Line("BTLSE", "startfail seq=%d reason=badoffset off=%lu size=%lu", seqNo, (unsigned long)dataOff,
+                 (unsigned long)fileSize);
         LightLock_Unlock(&s_seqLock);
         return FALSE;
     }
     copy = malloc(fileSize - dataOff);
     if (!copy) {
+        Log_Line("BTLSE", "startfail seq=%d reason=nomem", seqNo);
         LightLock_Unlock(&s_seqLock);
         return FALSE;
     }
@@ -2182,6 +2194,7 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
         }
     }
     if (idx < 0) {
+        Log_Line("BTLSE", "startfail seq=%d reason=noslot", seqNo);
         free(copy);
         LightLock_Unlock(&s_seqLock);
         return FALSE;

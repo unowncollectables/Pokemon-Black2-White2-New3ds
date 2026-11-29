@@ -7,6 +7,7 @@
 
 #ifdef PBW2_N3DS
 #include "seq_player.h"
+#include "log.h"
 #endif
 
 // The game's sound system: it opens the sound archive and sets up the players, plays the BGM (with the BGM stack of
@@ -573,31 +574,50 @@ s32 GFL_SndSeqGetPlayerIndex(u32 seq) {
 
 void GFL_SEPlayKeepVol(u32 se, s32 player) {
     SndPlayerState *state;
+    BOOL verified = GFL_SndSeqVerify(se);
+    BOOL started = FALSE;
 
-    if (GFL_SndSeqVerify(se)) {
+    if (verified) {
         state = &g_SndPlayerStates[player];
         state->seq = 0;
         if (NNS_SndArcPlayerStartSeqEx(&state->handle, player + 1, -1, -1, se) == TRUE) {
             state->seq = se;
+            started = TRUE;
         }
     }
+#ifdef PBW2_N3DS
+    /* Battle-SE hunt (ghost/battle-se-hunt): every SE request that
+     * reaches the GFL choke point, with its verify/start outcome, so a
+     * hardware log inventories requests — absence upstream of here is
+     * then visible by comparison. */
+    Log_Line("BTLSE", "req seq=%lu route=keepvol player=%ld verify=%d started=%d", (unsigned long)se, (long)player,
+             (int)verified, (int)started);
+#endif
 }
 
 static void GFL_SndSEPlayCore(u32 seq, u32 volume) {
-    s32 player;
+    s32 player = -1;
     SndPlayerState *state;
+    BOOL verified = GFL_SndSeqVerify(seq);
+    BOOL started = FALSE;
 
-    if (GFL_SndSeqVerify(seq)) {
+    if (verified) {
         player = GFL_SndSeqGetPlayerIndex(seq);
         state = &g_SndPlayerStates[player];
         state->seq = 0;
         if (NNS_SndArcPlayerStartSeq(&state->handle, seq) == TRUE) {
             state->seq = seq;
+            started = TRUE;
             if (volume < 128) {
                 GFL_SndPlayerSetVolume(player, volume);
             }
         }
     }
+#ifdef PBW2_N3DS
+    /* Battle-SE hunt (ghost/battle-se-hunt): see GFL_SEPlayKeepVol. */
+    Log_Line("BTLSE", "req seq=%lu route=core player=%ld verify=%d started=%d", (unsigned long)seq, (long)player,
+             (int)verified, (int)started);
+#endif
 }
 
 void GFL_SndSEPlay(u32 se) {

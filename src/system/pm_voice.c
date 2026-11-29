@@ -8,6 +8,10 @@
 #include "nitro/snd.h"
 #include "nnsys/snd.h"
 #include "save/chatter.h"
+
+#ifdef PBW2_N3DS
+#include "log.h"
+#endif
 #include "system/savedata/save_control.h"
 
 // The cries of the Pokémon, each a wave archive of one 8-bit wave that is read whole and played through NitroSystem's
@@ -320,22 +324,39 @@ static BOOL PokeVoice_StartPlaybackCore(PokeVoiceEntry *entry) {
     int volume;
 
     if (entry->buffer == NULL) {
+#ifdef PBW2_N3DS
+        /* Battle-SE hunt (ghost/battle-se-hunt): cry playback used to
+         * fail silently at every one of these returns. */
+        Log_Line("BTLSE", "cry FAIL nobuffer ch=%d", entry->channel);
+#endif
         return FALSE;
     }
     if (entry->size == 0) {
+#ifdef PBW2_N3DS
+        Log_Line("BTLSE", "cry FAIL nosamples ch=%d", entry->channel);
+#endif
         return FALSE;
     }
     entry->handle = NNS_SndWaveOutAllocChannel(entry->channel);
     if (entry->handle == NULL) {
+#ifdef PBW2_N3DS
+        Log_Line("BTLSE", "cry FAIL alloc ch=%d (channel busy)", entry->channel);
+#endif
         return FALSE;
     }
     if (!NNS_SndWaveOutStart(entry->handle, NNS_SND_WAVE_FORMAT_PCM8, entry->samples, FALSE, 0, entry->size,
                              entry->sampleRate, PokeVoice_CalcVolume(entry->volume), entry->speed, entry->pan)) {
+#ifdef PBW2_N3DS
+        Log_Line("BTLSE", "cry FAIL start ch=%d", entry->channel);
+#endif
         return FALSE;
     }
     if (entry->chorus == TRUE) {
         entry->chorusHandle = NNS_SndWaveOutAllocChannel(entry->chorusChannel);
         if (entry->chorusHandle == NULL) {
+#ifdef PBW2_N3DS
+            Log_Line("BTLSE", "cry FAIL alloc chorus ch=%d (channel busy)", entry->chorusChannel);
+#endif
             return FALSE;
         }
         volume = entry->volume + entry->chorusVolume;
@@ -376,6 +397,12 @@ u32 PokeVoice_Play(u32 species, u32 form, u32 pan, u32 chorus, u32 chorusVolume,
     while (GFL_SndIsLoadThreadRunning() == TRUE) {
         OS_Sleep(2);
     }
+#ifdef PBW2_N3DS
+    /* Battle-SE hunt (ghost/battle-se-hunt): every cry request, so a
+     * hardware log can be diffed against the wave-out starts below. */
+    Log_Line("BTLSE", "cry req species=%lu form=%lu pan=%lu chorus=%lu", (unsigned long)species, (unsigned long)form,
+             (unsigned long)pan, (unsigned long)chorus);
+#endif
     handle = PokeVoice_Load(species, form, pan, chorus, chorusVolume, chorusSpeed, reverse, chatterInfo);
     PokeVoice_StartPlayback(handle);
     return handle;
