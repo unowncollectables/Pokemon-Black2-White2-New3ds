@@ -68,7 +68,14 @@
 
 #define SEQ_SLOTS 32
 #define SEQ_TRACKS 16
-#define SEQ_TRACK_NOTES 4
+/* Per-track note slots. The driver has no per-track cap at all —
+ * a note-on allocates a fresh channel and leaves every sounding
+ * note untouched; the port's slots are the bookkeeping mirror of
+ * its (wider) host voice pool. 8 covers the measured gate-only
+ * concurrency peaks (exactly 4 on the busiest named-patient
+ * tracks) with headroom for the release tails the driver lets
+ * ring out (audio-round3.md Target 2b). */
+#define SEQ_TRACK_NOTES 8
 #define SEQ_DS_CHANNELS 16
 #define SEQ_CRY_CHANNEL 15
 /* Host overflow voices (polyphony lift): the game's channel
@@ -183,20 +190,23 @@ static const u32 s_envFallCycles[128] = {
     72, 60, 48, 36, 24, 12, 6, 1,
 };
 
-/* The driver's sustain conversion: DECIBEL_SQUARE_TABLE from
- * VGMTrans's NDSInstrSet.cpp (zlib license; see
- * n3ds/THIRD_PARTY.md), transcribed verbatim — tenths of a dB
- * for sustain bytes 0..127. It equals max(2 x SNDi_DecibelTable,
- * -481) to within 0.2 dB at every byte >= 9 (verified against
- * the in-tree SDK table in the round-2 audit). FSS's Cnv_Sust
- * (fincs' FeOS Sound System, from a disassembly of the driver)
- * agrees at every byte >= 9 and continues the same 2x curve
- * unclamped for bytes 1..8 (down to -72.2 dB) where this table
- * clamps at -48.1 dB; either way those bytes sustain at or
- * below -48 dB. Byte 0 is not read from the table: seq_env_init
- * maps it to the silence floor, as before. */
+/* The driver's sustain conversion, tenths of a dB for sustain
+ * bytes 0..127: the table the shipped driver itself carries.
+ * Round 2 embedded VGMTrans's DECIBEL_SQUARE_TABLE, which equals
+ * this table at every byte >= 8 but clamps bytes 1..7 at -480
+ * (-48.0 dB). Round 3 (audio-round3.md, Target 5) settled the
+ * divergence against the ROM: the ARM7 sound-driver binary in
+ * black2.nds stores this table at ARM7 offset 0x114ac, and it
+ * matches FSS's Cnv_Sust dump (fincs' FeOS Sound System, from a
+ * disassembly of the driver; see n3ds/THIRD_PARTY.md) at all 128
+ * entries, while the clamped variant occurs nowhere in the ROM.
+ * Byte 0 is the driver's -32768 sentinel: seq_env_init never
+ * reads it (sustain 0 maps to the silence floor first), but the
+ * volume conversion in seq_volume_attenuation does, and there
+ * the sentinel is what makes a 0 volume byte true silence in
+ * the driver (the sum clamps at -723). */
 static const s16 s_seqSustainSquareDb[128] = {
-    -481, -480, -480, -480, -480, -480, -480, -480,
+    -32768, -722, -721, -651, -601, -562, -530, -503,
     -480, -460, -442, -425, -410, -396, -383, -371,
     -360, -349, -339, -330, -321, -313, -305, -297,
     -289, -282, -276, -269, -263, -257, -251, -245,
@@ -377,6 +387,7 @@ typedef struct {
 typedef struct {
     BOOL inUse;
     int playerNo, seqNo, bankNo, playerPrio;
+    int channelPrio; /* SDAT SEQ param cpr: base of every note's channel priority */
     NNSSndHandle *handle;
     u8 *seqData;
     u32 seqLen;
@@ -725,15 +736,30 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
 
     /* 4. Only with the whole pool sounding does priority-stealing
      * remain, across DS and overflow voices alike: the lowest
-     * priority, oldest first, at or below the new note's priority. */
+     * priority first; among equals the QUIETEST channel, then the
+     * oldest — the driver's Chn_Alloc compares the victim's current
+     * volume (FSS_ChnVol). envLevel is the gain the owning note
+     * maintains for enveloped notes; baked (synth) notes report
+     * full level so they are never preferred on a guess. A victim
+     * must sit at or below the new note's priority: notes never
+     * steal up. */
+    float victimLevel = 2.0f;
     for (int ch = 0; ch < SEQ_VOICE_SLOTS; ++ch) {
         SeqChannel *channel = &s_channels[ch];
+        SeqNote *cnote;
+        float level;
         if (!seq_voice_eligible(ch, allowed) || !channel->inUse) continue;
-        if (!NNS_SndWaveOutIsPlaying(seq_channel_note(channel)->wave)) continue;
+        cnote = seq_channel_note(channel);
+        if (!NNS_SndWaveOutIsPlaying(cnote->wave)) continue;
         if (channel->priority > priority) continue;
+        level = cnote->enveloped ? cnote->envLevel : 1.0f;
         if (victim < 0 || channel->priority < s_channels[victim].priority ||
-            (channel->priority == s_channels[victim].priority && channel->order < s_channels[victim].order))
+            (channel->priority == s_channels[victim].priority && level < victimLevel) ||
+            (channel->priority == s_channels[victim].priority && level == victimLevel &&
+             channel->order < s_channels[victim].order)) {
             victim = ch;
+            victimLevel = level;
+        }
     }
 
     if (victim < 0) {
@@ -771,8 +797,26 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
     return seq_claim_channel(slot, trackIdx, noteIdx, priority, victim);
 }
 
+/* The driver's conversion for EVERY 0..127 volume byte in the
+ * sequencer — velocity, track volume, expression, the sequence
+ * (0xC2 / SetVolume) volume, the player volume and the fade level
+ * alike: Cnv_Sust, the square-law table above (FSS Snd_UpdChannel /
+ * Chn_UpdateVol / NoteOn; audio-round3.md Target 3). Round 2
+ * cleared this sum against the SDK's SND_CalcChannelVolume, but
+ * that function's SNDi_DecibelTable is the DIRECT-channel law;
+ * the sequencer never uses it (FSS's copy of that table, Cnv_Scale,
+ * is defined and never called). The shipped conversion left every
+ * component up to +36.0 dB too hot (byte 2; +22.1 dB at byte 10,
+ * +5.9 dB at 64; 101 of 127 bytes >= 2 dB), compressing all
+ * dynamics: 47% of the SDAT's 253,792 walked notes were >= 2 dB
+ * hot on the velocity component alone. The final stage is NOT in
+ * question: FSS's getvoltbl is byte-identical to the SDK
+ * VolumeTable the port's SND_CalcChannelVolume applies, divisors
+ * included, so only this conversion table was wrong. Byte 0
+ * converts to the -32768 sentinel, so the sum clamps to true
+ * silence exactly as the driver's does. */
 static int seq_volume_attenuation(unsigned volume) {
-    return SNDi_DecibelTable[volume > 127 ? 127 : volume];
+    return s_seqSustainSquareDb[volume > 127 ? 127 : volume];
 }
 
 static int seq_final_volume(SeqSlot *slot, SeqTrack *track, int velocity) {
@@ -860,7 +904,13 @@ static void seq_note_off(SeqSlot *slot, int trackIdx, int noteIdx) {
 static s16 s_synthBuf[SEQ_SYNTH_MAX_SAMPLES];
 
 static int seq_track_pitch(const SeqTrack *track) {
-    return track->pitch + (int)track->bend * track->bendRange;
+    /* The driver's bend term is (bend x bendRange) >> 1 (FSS
+     * Chn_UpdateTune), so the bendRange byte means what it says:
+     * full deflection at the default range 2 is +/-2 semitones.
+     * Without the shift every bend played at twice the authored
+     * deflection — 19,128 bend events SDAT-wide; VS_TRAINER's
+     * largest overshot by +1200 cents (audio-round3.md). */
+    return track->pitch + (((int)track->bend * (int)track->bendRange) >> 1);
 }
 
 static int seq_sample_speed(int pitch) {
@@ -887,8 +937,8 @@ static int seq_sample_speed(int pitch) {
  *    increments and no modulation is produced (the phase does NOT
  *    advance during the delay). Otherwise the term is
  *    Cnv_Sine(phase >> 8) * modRange * modDepth, scaled by type:
- *    pitch (0) >> 8 in 1/64 semitones, volume (1) (x * 60) >> 14
- *    in tenths of a dB, pan (2) >> 8 in pan units. The phase then
+ *    pitch (0) (x * 60) >> 14 in 1/64 semitones, volume (1) and
+ *    pan (2) >> 8 (tenths of a dB / pan units). The phase then
  *    advances by modSpeed << 6, wrapping at 0x8000 — an LFO rate
  *    of modSpeed * 0.375 Hz (the default speed 16 is ~6 Hz).
  *  - Portamento: at note-on, if the track's portamento bit is
@@ -991,8 +1041,14 @@ static void seq_mod_step(SeqTrack *track, SeqNote *note) {
         int param = seq_cnv_sine(note->modCounter >> 8) * (int)note->modRange * (int)note->modDepth;
         u32 counter;
         switch (note->modType) {
-        case 0: note->modPitch = param >> 8; break;
-        case 1: note->modVolMul = powf(10.0f, (float)((param * 60) >> 14) / 200.0f); break;
+        /* The driver's per-type scalings (FSS Snd_UpdChannel):
+         * pitch (0) takes (param * 60) >> 14 in 1/64 semitones;
+         * volume (1) and pan (2) take param >> 8 (tenths of a dB /
+         * pan units). Round 2 had pitch and volume swapped
+         * (audio-round3.md Target 3b): pitch mod ran 6.8% hot,
+         * volume mod 6.3% shallow; pan was already right. */
+        case 0: note->modPitch = (param * 60) >> 14; break;
+        case 1: note->modVolMul = powf(10.0f, (float)(param >> 8) / 200.0f); break;
         case 2: note->modPan = param >> 8; break;
         default: break;
         }
@@ -1102,7 +1158,7 @@ static bool seq_continue_tied_note(SeqSlot *slot, int trackIdx, int note, int ve
         if (voice->wave) {
             int total = voice->samplePitch + seq_track_pitch(track) + voice->modPitch +
                         voice->sweepOffset;
-            s_channels[voice->dsCh].priority = track->priority;
+            s_channels[voice->dsCh].priority = slot->channelPrio + track->priority;
             voice->dynPitch = total;
             NNS_SndWaveOutSetSpeed(voice->wave, seq_sample_speed(total));
             seq_apply_note_volume(slot, track, voice);
@@ -1151,24 +1207,35 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         return;
     }
     if (track->tie && seq_continue_tied_note(slot, trackIdx, note, velocity, duration)) return;
-    /* Retrigger the same pitch on this track. */
-    for (i = 0; i < SEQ_TRACK_NOTES; ++i) {
-        if (track->notes[i].active && track->notes[i].note == (u8)note) seq_note_off(slot, trackIdx, i);
-    }
-    for (i = 0; i < SEQ_TRACK_NOTES; ++i) {
-        if (!track->notes[i].active) {
-            freeIdx = i;
-            break;
+    /* No same-pitch retrigger cut: the driver allocates a fresh
+     * channel for the new note and leaves the earlier note —
+     * gated or releasing — completely untouched, so repeated
+     * same-pitch hits and overlapping tails ring out subject only
+     * to channel stealing. The port used to hard-cut the earlier
+     * note instantly, truncating thousands of authored overlaps
+     * per song pass (audio-round3.md Target 2b). */
+    {
+        int releasingIdx = -1;
+        for (i = 0; i < SEQ_TRACK_NOTES; ++i) {
+            if (!track->notes[i].active) {
+                freeIdx = i;
+                break;
+            }
+            if (track->notes[i].releasing && releasingIdx < 0) releasingIdx = i;
+            if (track->notes[i].endTick < oldestEnd) {
+                oldestEnd = track->notes[i].endTick;
+                oldestIdx = i;
+            }
         }
-        if (track->notes[i].endTick < oldestEnd) {
-            oldestEnd = track->notes[i].endTick;
-            oldestIdx = i;
+        if (freeIdx < 0) {
+            /* Reuse prefers a releasing note — the track-local form
+             * of the driver's priority-1 rule — over the
+             * earliest-ending gated one. */
+            int reuseIdx = releasingIdx >= 0 ? releasingIdx : oldestIdx;
+            if (reuseIdx < 0) return;
+            seq_note_off(slot, trackIdx, reuseIdx);
+            freeIdx = reuseIdx;
         }
-    }
-    if (freeIdx < 0) {
-        if (oldestIdx < 0) return;
-        seq_note_off(slot, trackIdx, oldestIdx);
-        freeIdx = oldestIdx;
     }
     if (!seq_resolve_wave(slot->bankNo, track->program, note, &wave)) {
         slot->missingWave++;
@@ -1256,7 +1323,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         voice->active = TRUE;
         return;
     }
-    waveOut = seq_alloc_channel(slot, trackIdx, freeIdx, track->priority);
+    waveOut = seq_alloc_channel(slot, trackIdx, freeIdx, slot->channelPrio + track->priority);
     if (!waveOut) {
         track->portaKey = prevPortaKey;
         slot->channelUnavailable++;
@@ -1543,6 +1610,16 @@ static void seq_advance(SeqSlot *slot, float ticks) {
                      * level, as the driver does. */
                     note->releasing = TRUE;
                     note->endTick = note->releaseEndTick;
+                    /* The driver drops a released channel's priority
+                     * to 1 (FSS Chn_Release), making tails the first
+                     * steal victims. Mirror it on the channel record
+                     * (same ownership check as seq_note_off). */
+                    if (note->dsCh >= 0 && note->dsCh < SEQ_VOICE_SLOTS &&
+                        s_channels[note->dsCh].inUse &&
+                        s_channels[note->dsCh].slot == (int)(slot - s_slots) &&
+                        s_channels[note->dsCh].noteIdx == n &&
+                        s_channels[note->dsCh].track == t)
+                        s_channels[note->dsCh].priority = 1;
                 } else {
                     seq_note_off(slot, t, n);
                 }
@@ -1845,6 +1922,7 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
     slot->seqNo = seqNo;
     slot->bankNo = bankNo;
     slot->playerPrio = playerPrio;
+    slot->channelPrio = (int)info->param.channelPrio;
     slot->seqData = copy;
     slot->seqLen = fileSize - dataOff;
     slot->tempo = 120;
@@ -2015,7 +2093,14 @@ void NNS_SndPlayerSetChannelPriority(NNSSndHandle *handle, int prio) {
     SeqSlot *slot;
     LightLock_Lock(&s_seqLock);
     slot = seq_slot_from_handle(handle);
-    if (slot) slot->playerPrio = prio;
+    /* In the real library this sets the CHANNEL priority base the
+     * driver adds to each track's 0xC6 byte (NNS snd_arc_player.c
+     * calls it from StartSeq with the SEQ param's channelPrio).
+     * It is not the playerPrio: that field is sequence-admission
+     * only, set at StartSeqEx. Until round 3 this setter wrote
+     * playerPrio, corrupting admission bookkeeping while the real
+     * channel priority never reached the allocator at all. */
+    if (slot) slot->channelPrio = prio;
     LightLock_Unlock(&s_seqLock);
 }
 
