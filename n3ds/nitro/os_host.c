@@ -5,6 +5,9 @@
 #include "nitro/os.h"
 #include "nitro/hw.h"
 #include "host.h"
+#if defined(PBW2_GPU_GEOMETRY) && defined(PBW2_LINK_GAME)
+#include "g3_pica.h"
+#endif
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -328,6 +331,13 @@ void OS_WaitIrq(BOOL clear, OSIrqMask interrupts) {
      * the only sense teardown needs: it holds no host lock (the sound
      * thread is asleep, put there by the game loop before this wait)
      * and submits nothing. */
+#if defined(PBW2_GPU_GEOMETRY) && defined(PBW2_LINK_GAME)
+    /* GPU present lane (setting gpu_present): its non-blocking C3D
+     * frame, on the thread that owns citro3d, at the one point every
+     * game frame passes with no frame of its own open. A no-op unless
+     * the present has staged a picture. */
+    PbW2_PicaPresentIdle();
+#endif
     Pbw2_HostGamePhaseSet(PBW2_PHASE_VBLANK);
     Pbw2_GspVblank();
     Pbw2_HostParkPoint();
