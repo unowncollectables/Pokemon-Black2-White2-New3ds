@@ -208,6 +208,7 @@ void Audio_Start(void) {
         Audio_NdspExit();
         return;
     }
+    WaveOut_Init();
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
     LightLock_Init(&s_request.lock);
     s_request.ready = Workers_Start("audio", Audio_Thread, 0x20, 2, NULL);
