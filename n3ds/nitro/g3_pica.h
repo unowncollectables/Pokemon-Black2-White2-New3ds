@@ -196,10 +196,29 @@ void PbW2_PicaPresentIdle(void);
  * count atlas quads in list order over the backdrop (RGB565) into a
  * 256x192 RGB565 picture. Game thread, outside any frame; false when
  * the pass cannot run (no GPU, a frame in flight, too many quads, or
- * no memory). Not used by the live compose yet. */
+ * no memory). Test harness only. */
 struct GcAtlas;
 struct GcQuad;
+struct GcFrame;
 bool PbW2_PicaGcCompose(const struct GcAtlas *atlas, const struct GcQuad *quads, unsigned count, uint16_t backdrop,
                         uint16_t *out);
+/* Stage 2 (grok/mega-perf-5): game thread. Arm: the next native
+ * PbW2_PicaFinish composes *frame over its 3D layer on the GPU and
+ * skips the readback (the frame must stay valid until that finish
+ * returns). TakeGcFinish: whether the last finish did that (and
+ * clears it). Recompose: compose *frame again over the 3D layer the
+ * last composed finish copied (a reused 3D frame), in a frame of its
+ * own; false if it cannot. */
+void PbW2_PicaArmGc(const struct GcFrame *frame);
+bool PbW2_PicaTakeGcFinish(void);
+bool PbW2_PicaGcRecompose(const struct GcFrame *frame);
+/* Present thread: the newest finished composed picture (-1 if none),
+ * then Acquire it for reading (NULL if the game thread reclaimed it
+ * meanwhile; retry NewestDone) and Release it after the copy. The
+ * picture is 240x400 RGB5A1 in top-framebuffer layout. */
+int PbW2_GcNewestDone(uint32_t *seq);
+const uint16_t *PbW2_GcAcquire(int set, uint32_t seq);
+void PbW2_GcRelease(void);
+void PbW2_GcCounters(unsigned *emitted, unsigned *fenced, unsigned *recomposed, unsigned *refused);
 
 #endif

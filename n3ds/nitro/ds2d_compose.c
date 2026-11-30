@@ -5,6 +5,9 @@
 #if defined(PBW2_LINK_GAME)
 
 #include "g3_intercept.h"
+#ifdef PBW2_GPU_GEOMETRY
+#include "g3_pica.h"
+#endif
 #include "g3_raster.h"
 #include "gc_atlas.h"
 #include "gpu_compose.h"
@@ -759,6 +762,20 @@ static void prepare_obj_scene(ObjScene *scene, u32 dc, int is_sub) {
     }
 }
 
+/* The GPU compositor's OBJ inputs (gc_atlas.h): the same OAM, OBJ
+ * VRAM window, palette and mapping prepare_obj_scene uses. Read-only. */
+bool PbW2_ComposeObjSource(const u8 *regs, int is_sub, GcObjScene *scene) {
+    u32 dc = reg_u32(regs, 0);
+    if (!(dc & 0x1000u) || (dc & REG_GX_DISPCNT_O_MASK)) return false;
+    memcpy(scene->oam, vram_ptr(is_sub ? HW_DB_OAM : HW_OAM), sizeof scene->oam);
+    scene->vram = vram_ptr(engine_obj_vram_mapped(is_sub));
+    const u16 *palette = engine_obj_pltt(is_sub);
+    for (unsigned i = 0; i < 256; ++i) scene->colors[i] = rgb555_to_565(palette[i]);
+    scene->oneDimensional = (dc & REG_GX_DISPCNT_OBJMAP_CH_MASK) != 0;
+    scene->tileShift = 5 + (scene->oneDimensional ? (dc >> REG_GX_DISPCNT_EXOBJ_SHIFT) & 3u : 0);
+    return true;
+}
+
 static inline void put_obj_pixel(const ObjScene *scene, u16 *out, BgBlend *blend, u8 *window,
                                  u8 inside, unsigned pixel, unsigned paletteIndex) {
     if (!out) window[pixel] = inside;
@@ -1034,6 +1051,45 @@ static bool s_haveWideTop, s_haveWideBottom;
 
 const u16 *PbW2_NativeTop(void) {
     return s_haveNativeTop ? s_nativeTop : NULL;
+}
+
+static const u16 *s_gcTop;
+static u32 s_gcTopSeq;
+
+const u16 *PbW2_ComposeGcTop(u32 *seq) {
+    if (s_gcTop && seq) *seq = s_gcTopSeq;
+    return s_gcTop;
+}
+
+void PbW2_ComposeReleaseGcTop(void) {
+#ifdef PBW2_GPU_GEOMETRY
+    if (s_gcTop) PbW2_GcRelease();
+#endif
+    s_gcTop = NULL;
+}
+
+/* GPU compositor stage 2: a flat present of a GPU-composed published
+ * frame shows the compositor's newest finished picture instead of
+ * composing the main engine. Two tries: the game thread may reclaim
+ * the newest set between the pick and the acquire. */
+static bool take_gc_top(void) {
+#ifdef PBW2_GPU_GEOMETRY
+    if (PbW2_GpuComposeLevel() != GPUC_DRAW || !PbW2_GpuComposePresentAllowed() || !PbW2_G3PublishedGc())
+        return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        uint32_t seq = 0;
+        int set = PbW2_GcNewestDone(&seq);
+        if (set < 0) break;
+        const u16 *pic = PbW2_GcAcquire(set, seq);
+        if (pic) {
+            s_gcTop = pic;
+            s_gcTopSeq = seq;
+            return true;
+        }
+    }
+    PbW2_GpuComposeNoteFallback();
+#endif
+    return false;
 }
 
 const u16 *PbW2_WideTop(void) {
@@ -1569,6 +1625,7 @@ void PbW2_ComposeBegin(u32 *topInk, u32 *bottomInk) {
     s_frameMainUpper = (*(const u16 *)(pbw2_io + 0x304) & 0x8000u) != 0;
     s_haveSides = s_haveNativeTop = false;
     s_haveWideTop = s_haveWideBottom = false;
+    PbW2_ComposeReleaseGcTop(); /* safety net: present releases after its blit */
     if (topInk) memset(topInk, 0, 256 * 192 * sizeof(*topInk));
     if (bottomInk) memset(bottomInk, 0, 256 * 192 * sizeof(*bottomInk));
     s_mode5_diag.compose_frames++;
@@ -1586,6 +1643,12 @@ void PbW2_ComposeMainScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u3
         /* The eye shift applies only when the main engine lands on
          * the top screen; a swapped or capture-only compose is flat. */
         s_mainEyeShift = (s_eyeShiftSetting && main_upper && top_rgb565) ? s_eyeShiftSetting : 0;
+        /* Flat top only: stereo eyes and the bottom LCD compose on the
+         * CPU (the composed picture is the flat native top). */
+        if (main_upper && top_rgb565 && !s_eyeShiftSetting && take_gc_top()) {
+            s_mainEyeShift = 0;
+            return;
+        }
         const u8 *regs = pbw2_io + 0;
         /* Stereo 2D depth: right eye only, and only alongside the
          * parallax transform — the gate keys off the PUBLISHED

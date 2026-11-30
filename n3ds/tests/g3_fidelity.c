@@ -3,6 +3,7 @@
 #include "ds2d_compose.h"
 #include "g3_fast.h"
 #include "gc_atlas.h"
+#include "gpu_compose.h"
 #include "g3_intercept.h"
 #include "g3_pica.h"
 #include "g3_raster.h"
@@ -1905,6 +1906,310 @@ static const char *check_gc_pica(char *detail, size_t size) {
     return states >= 32 && covered > 500000 ? NULL : detail;
 }
 
+/* Random OAM for the OBJ checks: `live` ordinary OBJs (4bpp/8bpp, every
+ * shape and size, flips, palette rows, random priority when prio < 0),
+ * the rest disabled. Positions include partly offscreen and wrapped
+ * coordinates. */
+static void random_oam(unsigned live, int prio) {
+    u16 *oam = PbW2_VramMap((void *)HW_OAM);
+    for (unsigned i = 0; i < 128; ++i) {
+        oam[4 * i] = 0x0200;
+        oam[4 * i + 1] = oam[4 * i + 2] = 0;
+    }
+    for (unsigned n = 0; n < live; ++n) {
+        unsigned i = fuzz32() % 128;
+        unsigned shape = fuzz32() % 3, size = fuzz32() % 4;
+        if (size == 3 && (fuzz32() & 1)) size = fuzz32() % 3; /* fewer 64-pixel OBJs */
+        oam[4 * i] = (u16)((fuzz32() & 255) | (shape << 14) | ((fuzz32() % 3 == 0) << 13));
+        oam[4 * i + 1] = (u16)((fuzz32() & 0x1ff) | ((fuzz32() & 3) << 12) | (size << 14));
+        unsigned p = prio < 0 ? fuzz32() % 4 : (unsigned)prio;
+        oam[4 * i + 2] = (u16)((fuzz32() % 384) | (p << 10) | ((fuzz32() & 15) << 12));
+    }
+}
+
+/* GPU compositor stage 2 (grok/mega-perf-5), OBJs: random OBJ-only
+ * main-engine states (1D and 2D mapping, 1D boundaries 32 and 64),
+ * composed on the CPU (PbW2_ComposeScreens, the shipping path) and as
+ * OBJ atlas quads (PbW2_GcBuildObjs, priorities 3 -> 0) drawn by the
+ * PICA pass. Every pixel must be equal. */
+static const char *check_gc_objs(char *detail, size_t size) {
+    unsigned states = 0, quadsTotal = 0, skipped = 0;
+    unsigned long covered = 0;
+    s_fuzz = 0x9e3779b97f4a7c15ull;
+    static GcObjScene scene;
+    for (unsigned state = 0; state < 48; ++state) {
+        memset(pbw2_io, 0, sizeof pbw2_io);
+        PbW2_VramHostInit();
+        PBW2_VU16(0x04000304) = 0x8000;
+        unsigned dim = fuzz32() & 1;
+        reg_GX_DISPCNT = (1u << 16) | 0x1000u | (dim << 4) | (dim ? (fuzz32() & 1) << REG_GX_DISPCNT_EXOBJ_SHIFT : 0);
+        u8 *tiles = PbW2_VramMap((void *)HW_OBJ_VRAM);
+        for (unsigned i = 0; i < 0x20000; ++i) tiles[i] = fuzz32() % 3 ? (u8)fuzz32() : 0;
+        u16 *objPltt = PbW2_VramMap((void *)HW_OBJ_PLTT);
+        u16 *bgPltt = PbW2_VramMap((void *)HW_BG_PLTT);
+        for (unsigned i = 0; i < 256; ++i) objPltt[i] = fuzz32() & 0x7fff;
+        bgPltt[0] = fuzz32() & 0x7fff;
+        random_oam(30 + fuzz32() % 40, -1);
+        PbW2_ComposeScreens(s_passRef, NULL);
+        if (!PbW2_ComposeObjSource(pbw2_io, 0, &scene)) return "OBJ source not recognised";
+        PbW2_GcAtlasReset(&s_atlas);
+        unsigned count = 0;
+        bool overflow = false;
+        for (int prio = 3; prio >= 0; --prio) {
+            int n = PbW2_GcBuildObjs(&scene, (unsigned)prio, &s_atlas, s_passQuads + count, 4 * GC_QUADS_MAX - count);
+            if (n < 0) { overflow = true; break; }
+            count += (unsigned)n;
+        }
+        if (overflow) { ++skipped; continue; }
+        u16 backdrop = s_passRef[0];
+        u16 b555 = bgPltt[0];
+        backdrop = (u16)(((b555 & 31) << 11) | ((b555 & 0x3e0) << 1) | ((b555 >> 10) & 31));
+        if (!PbW2_PicaGcCompose(&s_atlas, s_passQuads, count, backdrop, s_passGpu)) return "compose pass refused";
+        unsigned differ = 0;
+        for (unsigned i = 0; i < 256 * 192; ++i) {
+            differ += s_passRef[i] != s_passGpu[i];
+            covered += s_passRef[i] != backdrop;
+        }
+        if (differ) {
+            unsigned first = 0;
+            while (s_passRef[first] == s_passGpu[first]) ++first;
+            snprintf(detail, size, "state %u (dim %u): %u pixels differ, first (%u,%u) ref %04x gpu %04x", state, dim,
+                     differ, first % 256, first / 256, s_passRef[first], s_passGpu[first]);
+            return detail;
+        }
+        ++states;
+        quadsTotal += count;
+    }
+    snprintf(detail, size, "%u frames, %u OBJ quads, %lu OBJ pixels equal (all 49152 per frame compared), %u overflows",
+             states, quadsTotal, covered, skipped);
+    return states >= 32 && covered > 200000 ? NULL : detail;
+}
+
+/* Stage 2 end to end: a native widescreen frame (400x240) with the 3D
+ * layer on BG0, a text BG1 and OBJs at random priorities, drawn once
+ * with gpu_compose = draw (3D copied into the held texture, 2D atlas
+ * quads scaled 5:4 over it, wide margins, the output transfer) and
+ * once with it off (readback + the CPU native-top compose). The GPU
+ * picture is taken the way present takes it (PbW2_ComposeScreens ->
+ * PbW2_ComposeGcTop) and converted like draw_gc_top. */
+static u16 s_gcRef[400 * 240], s_gcPic[400 * 240];
+
+static void gc_scene_triangles(u32 alpha, u16 seed) {
+    cmd(G3OP_POLYGON_ATTR, (alpha << 16) | (3u << 6));
+    cmd(G3OP_COLOR, GX_RGB(31, seed & 31, 0));
+    cmd(G3OP_BEGIN, GX_BEGIN_TRIANGLES);
+    vertex(-5080, -2048, 0); /* reaches the left margin */
+    vertex(-4120, -2048, 0);
+    vertex(-4608, 2048, 0);
+    cmd(G3OP_END, 0);
+    cmd(G3OP_POLYGON_ATTR, (alpha << 16) | (3u << 6) | (1u << 24));
+    cmd(G3OP_COLOR, GX_RGB(seed & 31, 31, (seed >> 5) & 31));
+    cmd(G3OP_BEGIN, GX_BEGIN_TRIANGLES);
+    vertex(-3000, -1800, 0);
+    vertex(3600, -1200, 0);
+    vertex(400, 1900, 0);
+    cmd(G3OP_END, 0);
+    cmd(G3OP_POLYGON_ATTR, (alpha << 16) | (3u << 6) | (2u << 24));
+    cmd(G3OP_COLOR, GX_RGB(0, (seed >> 3) & 31, 31));
+    cmd(G3OP_BEGIN, GX_BEGIN_TRIANGLES);
+    vertex(4100, -2048, 0); /* reaches the right margin */
+    vertex(5100, 0, 0);
+    vertex(4300, 2048, 0);
+    cmd(G3OP_END, 0);
+    cmd(0x50, 0);
+}
+
+static bool gc_take_picture(void) {
+    /* Fence every queued composition (the present's idle frame does
+     * this in the game), so the newest finished picture is the last
+     * one composed. */
+    for (int i = 0; i < 200; ++i) {
+        unsigned emitted, fenced, recomposed, refused;
+        PbW2_GcCounters(&emitted, &fenced, &recomposed, &refused);
+        if (fenced == emitted) break;
+        PbW2_PicaPresentIdle();
+        svcSleepThread(1000000);
+    }
+    PbW2_ComposeScreens(pixels, NULL);
+    u32 seq = 0;
+    const u16 *pic = PbW2_ComposeGcTop(&seq);
+    if (!pic) return false;
+    for (unsigned x = 0; x < 400; ++x)
+        for (unsigned y = 0; y < 240; ++y) {
+            u16 w = pic[x * 240 + 239 - y];
+            s_gcPic[y * 400 + x] = (u16)((w & 0xffc0u) | ((w >> 1) & 0x1fu));
+        }
+    PbW2_ComposeReleaseGcTop();
+    return true;
+}
+
+static bool gc_reference(u32 alpha, u16 seed) {
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    gc_scene_triangles(alpha, seed);
+    PbW2_ComposeScreens(pixels, NULL);
+    const u16 *top = PbW2_NativeTop();
+    if (!top) return false;
+    memcpy(s_gcRef, top, sizeof s_gcRef);
+    return true;
+}
+
+static unsigned gc_diff(unsigned *first, unsigned *maxDelta) {
+    unsigned differ = 0;
+    *maxDelta = 0;
+    for (unsigned i = 0; i < 400 * 240; ++i) {
+        if (s_gcRef[i] == s_gcPic[i]) continue;
+        if (!differ) *first = i;
+        ++differ;
+        u16 a = s_gcRef[i], b = s_gcPic[i];
+        int d[3] = { (a >> 11) - (b >> 11), ((a >> 5) & 63) - ((b >> 5) & 63), (a & 31) - (b & 31) };
+        for (int c = 0; c < 3; ++c) {
+            unsigned m = (unsigned)(d[c] < 0 ? -d[c] : d[c]);
+            if (m > *maxDelta) *maxDelta = m;
+        }
+    }
+    return differ;
+}
+
+/* Failure evidence for the box: both pictures, raw 400x240 RGB565. */
+void PbW2_GcDebugBuffers(const void **held, const void **target3d);
+void PbW2_G3ForceGcTranslucent(bool force);
+static void gc_dump(void) {
+    const void *held, *target3d;
+    PbW2_GcDebugBuffers(&held, &target3d);
+    FILE *d;
+    if (held && (d = fopen("sdmc:/gc-held.bin", "wb"))) { fwrite(held, 512 * 256 * 4, 1, d); fclose(d); }
+    if (target3d && (d = fopen("sdmc:/gc-3d.bin", "wb"))) { fwrite(target3d, 400 * 240 * 4, 1, d); fclose(d); }
+    d = fopen("sdmc:/gc-ref.bin", "wb");
+    if (d) { fwrite(s_gcRef, sizeof s_gcRef, 1, d); fclose(d); }
+    d = fopen("sdmc:/gc-pic.bin", "wb");
+    if (d) { fwrite(s_gcPic, sizeof s_gcPic, 1, d); fclose(d); }
+}
+
+static void gc_frame_setup(void) {
+    memset(pbw2_io, 0, sizeof pbw2_io);
+    PbW2_VramHostInit();
+    PbW2_G3InterceptInit();
+    PBW2_VU16(0x04000304) = 0x8000;
+    reg_G3X_CLEAR_DEPTH = 0x7fff;
+    PbW2_G3SetWide(true);
+    PbW2_PicaSetOptions(true, false);
+    reg_GX_DISPCNT = (1u << REG_GX_DISPCNT_MODE_SHIFT) | REG_GX_DISPCNT_BG02D3D_MASK | 0x100u | 0x200u | 0x1000u |
+                     0x10u;
+    reg_GX_VRAMCNT_A = GX_VRAMCNT(1, 0);
+    u8 *vram = PbW2_VramMap((void *)HW_BG_VRAM);
+    for (unsigned i = 0; i < 0x1000; ++i) vram[i] = fuzz32() % 3 ? (u8)fuzz32() : 0;
+    u16 *map = (u16 *)(void *)(vram + 0x1000);
+    for (unsigned i = 0; i < 1024; ++i) map[i] = fuzz32() % 4 ? (u16)((fuzz32() % 128) | ((fuzz32() & 0xf) << 12) | ((fuzz32() & 3) << 10)) : 0;
+    u16 *palette = PbW2_VramMap((void *)HW_BG_PLTT);
+    for (unsigned i = 0; i < 256; ++i) palette[i] = fuzz32() & 0x7fff;
+    PBW2_VU16(0x04000008) = (u16)(fuzz32() % 4);
+    PBW2_VU16(0x0400000a) = (u16)((2u << REG_G2_BG0CNT_SCREENBASE_SHIFT) | (fuzz32() % 4));
+    PBW2_VU16(0x04000014) = (u16)(fuzz32() & 0x1ff);
+    PBW2_VU16(0x04000016) = (u16)(fuzz32() & 0x1ff);
+    u8 *tiles = PbW2_VramMap((void *)HW_OBJ_VRAM);
+    for (unsigned i = 0; i < 0x20000; ++i) tiles[i] = fuzz32() % 3 ? (u8)fuzz32() : 0;
+    u16 *objPltt = PbW2_VramMap((void *)HW_OBJ_PLTT);
+    for (unsigned i = 0; i < 256; ++i) objPltt[i] = fuzz32() & 0x7fff;
+    random_oam(4 + fuzz32() % 10, -1);
+}
+
+static const char *check_gc_frame(char *detail, size_t size, char *blendDetail, size_t blendSize) {
+    unsigned frames = 0, recomposed = 0, mutations = 0;
+    unsigned long compared = 0;
+    unsigned blendFrames = 0, blendDiffer = 0, blendMax = 0;
+    s_fuzz = 0x2f6b3b1c8d3a5e77ull;
+    PbW2_GpuComposeSetPresentState(true, false);
+    for (unsigned state = 0; state < 12; ++state) {
+        gc_frame_setup();
+        u16 seed = (u16)fuzz32();
+        /* A different frame first, so the composed frame is never a reuse. */
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, (u16)(seed ^ 0x5555));
+        PbW2_ComposeScreens(pixels, NULL);
+
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, seed);
+        if (!PbW2_G3PublishedGc()) {
+            snprintf(detail, size, "state %u: frame not composed on the GPU", state);
+            return detail;
+        }
+        if (!gc_take_picture()) {
+            snprintf(detail, size, "state %u: no composed picture", state);
+            return detail;
+        }
+        if (!gc_reference(31, seed)) return "no CPU native reference";
+        unsigned first = 0, maxDelta = 0;
+        unsigned differ = gc_diff(&first, &maxDelta);
+        if (differ) {
+            gc_dump();
+            snprintf(detail, size, "state %u: %u pixels differ, first (%u,%u) cpu %04x gpu %04x", state, differ,
+                     first % 400, first / 400, s_gcRef[first], s_gcPic[first]);
+            return detail;
+        }
+        ++frames;
+        compared += 400 * 240;
+
+        /* Reused 3D frame: same triangles, BG1 scrolled: the 2D layers
+         * are composed again over the held 3D texture. */
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, (u16)(seed ^ 0x2a));
+        unsigned emitted0, fenced0, recomposed0, refused0;
+        PbW2_GcCounters(&emitted0, &fenced0, &recomposed0, &refused0);
+        PBW2_VU16(0x04000014) = (u16)((PBW2_VU16(0x04000014) + 3) & 0x1ff);
+        gc_scene_triangles(31, (u16)(seed ^ 0x2a));
+        unsigned emitted1, fenced1, recomposed1, refused1;
+        PbW2_GcCounters(&emitted1, &fenced1, &recomposed1, &refused1);
+        if (recomposed1 == recomposed0 || !gc_take_picture()) {
+            snprintf(detail, size, "state %u: reused frame not recomposed", state);
+            return detail;
+        }
+        if (!gc_reference(31, (u16)(seed ^ 0x2a))) return "no CPU native reference";
+        differ = gc_diff(&first, &maxDelta);
+        if (differ) {
+            snprintf(detail, size, "state %u recompose: %u pixels differ, first (%u,%u) cpu %04x gpu %04x", state,
+                     differ, first % 400, first / 400, s_gcRef[first], s_gcPic[first]);
+            return detail;
+        }
+        ++recomposed;
+
+        /* Mutation: the comparison must see a one-pixel BG1 scroll. */
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, seed);
+        if (!gc_take_picture()) return "mutation: no composed picture";
+        PBW2_VU16(0x04000014) = (u16)((PBW2_VU16(0x04000014) + 1) & 0x1ff);
+        if (!gc_reference(31, seed)) return "no CPU native reference";
+        if (!gc_diff(&first, &maxDelta)) {
+            snprintf(detail, size, "state %u: a one-pixel scroll went unnoticed", state);
+            return detail;
+        }
+        ++mutations;
+
+        /* Blending stage (measured, not exact): translucent 3D. The
+         * game keeps such frames on the CPU; the check confirms that,
+         * then forces the GPU path through the test hook to measure. */
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(15, seed);
+        if (PbW2_G3PublishedGc()) return "translucent 3D frame composed on the GPU";
+        PbW2_G3ForceGcTranslucent(true);
+        gc_scene_triangles(15, (u16)(seed ^ 1));
+        PbW2_G3ForceGcTranslucent(false);
+        if (PbW2_G3PublishedGc() && gc_take_picture() && gc_reference(15, (u16)(seed ^ 1))) {
+            unsigned d = gc_diff(&first, &maxDelta);
+            blendDiffer += d;
+            if (maxDelta > blendMax) blendMax = maxDelta;
+            ++blendFrames;
+        }
+    }
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    PbW2_GpuComposeSetPresentState(false, false);
+    PbW2_G3SetWide(false);
+    snprintf(blendDetail, blendSize, "%u translucent frames, %u pixels differ, max channel delta %u (565 units)",
+             blendFrames, blendDiffer, blendMax);
+    snprintf(detail, size, "%u frames + %u recomposed frames equal (%lu pixels compared, 400x240 each), %u mutations caught",
+             frames, recomposed, compared, mutations);
+    return frames == 12 && recomposed == 12 && mutations == 12 ? NULL : detail;
+}
+
 int main(void) {
     gfxInitDefault();
     archiveMountSdmc();
@@ -1954,6 +2259,14 @@ int main(void) {
         PbW2_PicaSetOptions(true, false);
         failure = PbW2_PicaEnabled() ? check_gc_pica(detail, sizeof detail) : "GPU initialization";
         fprintf(f, "GPU compose pass vs CPU layers %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
+        failure = PbW2_PicaEnabled() ? check_gc_objs(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose OBJs vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
+        static char blendDetail[160];
+        blendDetail[0] = 0;
+        failure = PbW2_PicaEnabled() ? check_gc_frame(detail, sizeof detail, blendDetail, sizeof blendDetail)
+                                     : "GPU initialization";
+        fprintf(f, "GPU compose native frame vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
+        fprintf(f, "GPU compose blending stage (measured) %s\n", blendDetail);
         fclose(f);
     }
     for (;;)

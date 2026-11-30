@@ -14,6 +14,7 @@ void Pbw2_GspVblank(void) {
 #include "settings.h"
 #if defined(PBW2_LINK_GAME)
 #include "ds2d_compose.h"
+#include "gpu_compose.h"
 #include "game_present.h"
 #include "g3_raster.h"
 #include "g3_replay.h"
@@ -458,6 +459,36 @@ static void draw_top_lane(const u16 *src, unsigned srcW, uint32_t options, const
  * The GPU renderer itself is untouched by stereo — every frame is
  * still GPU-rendered, with its texture cache and edge settings; only
  * the native-resolution upscale is flat-only. */
+/* GPU compositor stage 2: the composed picture is 240x400 RGB5A1 in
+ * the top framebuffer's own layout (column-major, the output transfer
+ * flips it), so it lands with a per-word 5551 -> 565 conversion: red
+ * and green move up one bit, blue stays, green's low bit is 0 — the
+ * same values rgb555_to_565 gives the CPU compositor. The alpha bit
+ * (bit 0) is dropped. */
+static void draw_gc_top(const u16 *pic) {
+    u16 stride, width;
+    u16 *fb = landscape_fb(GFX_TOP, &stride, &width);
+    if (!fb) return;
+    if (stride == 240 && width == 400) {
+        const u32 *in = (const u32 *)(const void *)pic;
+        u32 *out = (u32 *)(void *)fb;
+        for (unsigned i = 0; i < 240 * 400 / 2; ++i) {
+            u32 w = in[i];
+            out[i] = (w & 0xFFC0FFC0u) | ((w >> 1) & 0x001F001Fu);
+        }
+        return;
+    }
+    /* Any other framebuffer shape: unrotate and take the blit. */
+    static u16 flat[400 * 240];
+    for (unsigned x = 0; x < 400; ++x) {
+        for (unsigned y = 0; y < 240; ++y) {
+            u16 w = pic[x * 240 + 239 - y];
+            flat[y * 400 + x] = (u16)((w & 0xFFC0u) | ((w >> 1) & 0x001Fu));
+        }
+    }
+    Present_BlitRGB565(GFX_TOP, flat, 400, 240);
+}
+
 static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bool stereo) {
     const u16 *sides = s_eyeOverrideActive ? s_eyeSidesOverride : PbW2_TopSides();
     const u16 *native = stereo ? NULL : PbW2_NativeTop();
@@ -605,6 +636,12 @@ void GxShim_Present(uint32_t flags) {
              * composes overlapped. If no worker is available the sub
              * engine composes inline after the main engine, as
              * before. */
+            /* GPU compositor stage 2 (gpu_compose = draw): the game
+             * thread composes field frames on the GPU only for what
+             * this present can show — a flat wide-field top. */
+            PbW2_GpuComposeSetPresentState(PbW2_GpuComposeLevel() == GPUC_DRAW && top && !s_stereoOn &&
+                                               (options & DISPLAY_WIDE_FIELD),
+                                           topInk != NULL);
             uint64_t phStart = svcGetSystemTick();
             PbW2_ComposeBegin(topInk, bottomInk);
             bool subKicked = false;
@@ -620,7 +657,17 @@ void GxShim_Present(uint32_t flags) {
 #endif
             if (!has_text_ink(topInk)) topInk = NULL;
             if (!has_text_ink(bottomInk)) bottomInk = NULL;
-            if (top) {
+            u32 gcSeq = 0;
+            if (top && PbW2_ComposeGcTop(&gcSeq)) {
+                /* A GPU-composed top: its compositor sequence number
+                 * is the freshness fingerprint (the picture was not
+                 * composed into top). */
+                static u32 s_lastGcSeq;
+                s_topFresh = !s_topHashValid || gcSeq != s_lastGcSeq;
+                s_lastGcSeq = gcSeq;
+                s_topHashValid = false; /* the next CPU top counts as fresh */
+                PbW2_GpuComposeNoteShown(s_topFresh);
+            } else if (top) {
                 /* Fingerprint the composed top picture for the FPS
                  * stats: a present whose picture matches the previous
                  * present's is a re-present, not a new frame. */
@@ -687,7 +734,11 @@ void GxShim_Present(uint32_t flags) {
                 if (!rightKicked)
                     PbW2_ComposeScreensWithText(s_topRight, NULL, rightInk, NULL);
             }
-            if (top) {
+            const u16 *gcTop = top ? PbW2_ComposeGcTop(NULL) : NULL;
+            if (gcTop) {
+                draw_gc_top(gcTop);
+                PbW2_ComposeReleaseGcTop();
+            } else if (top) {
                 /* Through the configured presentation chain (wide
                  * layout / native / wide sides / centre), for the
                  * flat draw and the stereo left eye alike: in stereo

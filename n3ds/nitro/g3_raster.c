@@ -10,6 +10,8 @@
 #include "vram_host.h"
 #ifdef PBW2_GPU_GEOMETRY
 #include "g3_pica.h"
+#include "gc_atlas.h"
+#include "gpu_compose.h"
 #include "log.h"
 #endif
 
@@ -52,6 +54,18 @@ typedef struct {
 } Frame;
 
 #ifdef PBW2_GPU_GEOMETRY
+/* GPU compositor stage 2 (grok/mega-perf-5): the frame the game
+ * thread builds for a GPU-composed native frame, and whether the
+ * published frame is one (its picture then exists only as the GPU
+ * compositor's output; s_display keeps the last read-back image). */
+static GcFrame s_gcFrame;
+static bool s_publishedGc;
+#ifdef PBW2_G3_SELFCHECK
+static bool s_forceGcTranslucent; /* test-g3: measure the blending stage */
+void PbW2_G3ForceGcTranslucent(bool force) {
+    s_forceGcTranslucent = force;
+}
+#endif
 enum { NATIVE_BUFFERS = 3 };
 static u16 s_nativeFrames[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
 static u8 s_nativeAlpha[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
@@ -1784,6 +1798,12 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
             }
         }
     }
+    /* Partial 3D alpha anywhere in the frame (translucent polygons,
+     * fractional texels, a translucent clear): the GPU compositor's
+     * "over" blend is 8-bit where the CPU's is RGB565, so such frames
+     * stay on the CPU compositor (test-g3's blending stage). */
+    unsigned clearAlpha = (s_clearColor >> 16) & 31;
+    bool partialAlpha = clearAlpha && clearAlpha < 31;
     for (unsigned i = 0; i < s_gpuCount; ++i) {
         const GpuTriangle *tri = &s_gpuTriangles[i];
         unsigned material = tri->material;
@@ -1829,6 +1849,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
             /* PICA interpolation agrees at the endpoints. Fractional GX decals
              * need the software path for their fixed-point color rounding. */
             if (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL) return refuse(PBW2_GPU_REFUSE_DECAL_FRACTIONAL);
+            if (alpha < 31) partialAlpha = true;
             if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, true, alpha < 31 ? translucentId : 0,
                                    alpha == 31 || translucentDepth)) return refuse_pica(PBW2_GPU_REFUSE_ARENA);
             continue;
@@ -1839,6 +1860,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         if (s_alphaTest && alpha < 31 && (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL))
             return refuse(PBW2_GPU_REFUSE_ALPHATEST_FRACTIONAL);
         bool blend = alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL);
+        if (blend) partialAlpha = true;
         if (alpha == 31 &&
             textureAlpha == (PICA_TEX_ALPHA_OPAQUE | PICA_TEX_ALPHA_FRACTIONAL)) {
             /* Reject alpha zero in the first pass. The opaque pass replaces
@@ -1886,6 +1908,15 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
     }
     if (pairRole == 1) return PbW2_PicaStagePairLeft(color, clearDepth, target) || refuse(PBW2_GPU_REFUSE_PAIR);
     if (pairRole == 2) return PbW2_PicaFinishPairRight(color, clearDepth, target) || refuse(PBW2_GPU_REFUSE_PAIR);
+    /* GPU compositor stage 2 (gpu_compose = draw): a native frame whose
+     * 2D state is in the GPU subset is composed on the GPU; the finish
+     * then skips the readback and publish_swap publishes it as a
+     * GPU-composed frame. */
+#ifdef PBW2_G3_SELFCHECK
+    if (s_forceGcTranslucent) partialAlpha = false;
+#endif
+    if (native && partialAlpha) PbW2_GpuComposeNoteTranslucent();
+    else if (native && PbW2_GpuComposeBuildFrame(&s_gcFrame)) PbW2_PicaArmGc(&s_gcFrame);
     return PbW2_PicaFinish(color, clearDepth, target) || refuse_pica(PBW2_GPU_REFUSE_FRAME_BEGIN);
 }
 
@@ -1899,6 +1930,17 @@ static const char *pair_fail_name(int reason) {
     };
     if (reason < 0 || reason >= PBW2_PAIR_FAIL_COUNT) reason = 0;
     return names[reason];
+}
+
+/* A reused 3D frame keeps the published image. When that image is a
+ * GPU-composed frame, its 2D layers are only in the composed picture,
+ * so they are composed again over the held 3D layer (the 2D state may
+ * have moved while the 3D did not); if this frame is no longer in the
+ * GPU subset, the reuse is declined and the frame renders and reads
+ * back normally. */
+static bool reuse_keeps_gc(void) {
+    if (!__atomic_load_n(&s_publishedGc, __ATOMIC_RELAXED)) return true;
+    return s_nativeFrame && PbW2_GpuComposeBuildFrame(&s_gcFrame) && PbW2_PicaGcRecompose(&s_gcFrame);
 }
 
 static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
@@ -1949,7 +1991,8 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
      * Texture revision keys include palette and compressed descriptor data. */
     if (s_previousGpuFrame && !memcmp(&frame, &s_previousFrame, sizeof frame) &&
         !memcmp(textures, s_previousTextures, s_gpuMaterialCount * sizeof(*textures)) &&
-        !memcmp(s_gpuTriangles, s_previousTriangles, s_gpuCount * sizeof(*s_gpuTriangles))) {
+        !memcmp(s_gpuTriangles, s_previousTriangles, s_gpuCount * sizeof(*s_gpuTriangles)) &&
+        reuse_keeps_gc()) {
         s_reusedFrame = true;
         if (trace) Log_Line("GPU", "scene frame %u: reuses previous 3D output", s_sceneSwaps + 1);
         return true;
@@ -2654,6 +2697,7 @@ static void publish_swap(u32 flags, bool afterVBlank) {
         memcpy(s_display, PbW2_PicaResolvedCentre(), s_pendingAsyncWidth * HEIGHT * sizeof(*s_display));
         s_displayHasDepth = false; /* GPU frames never publish depth. */
         s_displayScene = s_pendingAsyncScene;
+        __atomic_store_n(&s_publishedGc, false, __ATOMIC_RELAXED);
         s_publishGeneration++;
         if (PbW2_PicaResolvedPair()) {
             /* The pair publishes atomically with its left eye: same
@@ -2728,6 +2772,16 @@ static void publish_swap(u32 flags, bool afterVBlank) {
 #endif
     s_displayWidth = s_width;
     s_publishedCapture = s_frameCapture;
+#ifdef PBW2_GPU_GEOMETRY
+    /* A GPU-composed frame read nothing back: s_display keeps the last
+     * read-back image (the CPU compositor's fallback for a present
+     * that cannot show the composed picture) and no native frame is
+     * published. */
+    bool composedOnGpu = s_gpuFrame && PbW2_PicaTakeGcFinish();
+    __atomic_store_n(&s_publishedGc, composedOnGpu, __ATOMIC_RELAXED);
+    if (composedOnGpu) s_haveNative = false;
+    else
+#endif
     memcpy(s_display, s_drawing->color, s_width * HEIGHT * sizeof(*s_display));
     /* Stereo depth publish: only CPU Z-buffer frames carry a depth
      * buffer the compositor can grade the per-eye shift with. */
@@ -2791,6 +2845,10 @@ bool PbW2_G3PublishedWide(void) {
 
 bool PbW2_G3PublishedNative(void) {
     return !s_publishedCapture;
+}
+
+bool PbW2_G3PublishedGc(void) {
+    return __atomic_load_n(&s_publishedGc, __ATOMIC_RELAXED);
 }
 
 void PbW2_G3RasterDeferSwap(bool enabled) {
