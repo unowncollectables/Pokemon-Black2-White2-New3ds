@@ -41,6 +41,13 @@ Mega-perf-7: DRAW also takes frames whose colour effect compose ignores
 compose's function to the GPU picture); test-g3 "GPU compose effects and
 master brightness vs CPU". Wide field adds edge-extension tables for the
 surveyed uniform screens (overlay 33 top/bottom, 80/162/264 bottom).
+Mega-perf-8: the "settings don't stick until I open the Bag" report was
+the compositor's alpha gate, not lost settings: the game leaves BLDCNT
+0x1b44 (BG0 only a second target) after battles until the field menu
+writes 0x0081, and that dropped the native top and sharp text. Only BG0 as
+a FIRST target vetoes now; front layers use a cover mask, blended glyphs
+downgrade per pixel (test-g3 "Armed alpha keeps native top and sharp
+text"; Run 34 read-out in the catalogue, "Mega-perf-8").
 GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
 int64->float, lighting memo, clip cache on RESTORE, material memo,
 whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and

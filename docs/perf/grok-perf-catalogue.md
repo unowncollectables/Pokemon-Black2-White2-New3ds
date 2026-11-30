@@ -369,6 +369,95 @@ Run 33's census (overlay 80, main engine) names the DRAW vetoes after the transl
 
 **Battle decode/dispatch:** no exact cut is identifiable from Run 33's estimate alone (decode+dispatch is fifo minus the sampled classes, ~2,970 us in battle); left for a per-stage hardware split.
 
+## Mega-perf-8: Run 34 read-out and the "settings don't stick" fix (grok/mega-perf-8)
+
+### Run 34 (build 47 = #47, hardware)
+
+The run boots with `gpu_compose` 0 and `readback_split` 0. Both are switched on in Settings in the field (overlay 80), then the run walks, takes one wild battle (overlay 170), returns to the field and exits through HOME. The numbers come from `runsum.py` plus a split by overlay.
+
+- **Field, DRAW on (overlay 80, 22 windows):**
+  - LCD 39.6 fps (Run 33 DRAW: 16.2).
+  - update+compose 12,999 us (Run 33: 19,587).
+  - PRES2 compose 8,712 us. In the composed windows it is about 4,200 us, against 11-15 ms on the CPU path.
+- **Field, before DRAW (20 windows):** LCD 12.2 fps, update+compose 24,825 us.
+- **Battle (overlay 170, 13 windows):** LCD 25.9 / swaps 27.7 fps, update+compose 22,318 us, battle total 10,654 us.
+- **`[GPUC] draw` before the battle:**
+  - 949 of 960 asked frames were GPU-composed (240, 240, 240, 229).
+  - Shown = fresh every window, cpu-fallback 0.
+  - The only CPU reason was `present` = 11 frames.
+- **`[GPUC] draw` in battle:** 129/240, then 0/240 with reason `subset`. The census names `effect`: battle BLDCNT 0x3d42 is a real alpha effect (BG1 over BG0, BG2-5).
+- **`[GPUC] draw` after the battle (field):** 0/240 in all three windows, `subset`.
+  - The census shows `effect` from BLDCNT 0x1b44 until the field menu was opened, then 0x0081 with BLDY 0.
+  - #48 (mega-perf-7) already composes 0x0081/BLDY 0 on the GPU.
+  - 0x1b44 is the register state behind the bug fixed below.
+- **Readback split (`invalidate+convert`, 120-frame windows):**
+
+  | Path | Windows | invalidate+convert avg | Range | Fence avg |
+  |---|---|---|---|---|
+  | Field, split off | 11 | 9,500 us | 7,356-12,823 us | 128 us |
+  | Field, split on (CPU path after the battle) | 6 | 7,302 us | 6,727-8,654 us | 14 us |
+  | Battle, split on | 12 | 7,818 us | 6,407-9,885 us | — |
+
+  Run 33's field figure was 6,529 us. The split takes about 23% off the field average. The bigger lever is DRAW, which skips the readback entirely: no readback split lines appear in the composed windows.
+- **Vertex memo hit rate:**
+
+  | Overlay | Hit rate | Hits / vertices per frame |
+  |---|---|---|
+  | Field 80 | 18.9% | about 540 of 2,925 |
+  | Battle 170 | 14.6% | — |
+  | 162 | 35.2% | — |
+
+  It is kept. Each hit skips a full clip transform, and the lookup is one compare against a short history. A drop needs a measured lookup cost, not just the rate.
+- **Exit:** HOME → `exit: game side held in the frame fence for 300 ms`. Workers joined, GPU and audio down, summary `errors=0 dropped=0`. The boot history shows the previous run clean.
+- **Glitches:** 31 software-fallback frames (`no-batches`, capture=1) in the encounter transition (overlay 149, 3.5 s), as designed for capture frames.
+- **Wide:** the edge tables are #48's, so this run has none. The survey adds 149 bottom and 170 bottom as uniform in one 60-frame window each. No table is added: the battle bottom screen changes with the menus, so it needs more windows first.
+
+**Ranked next steps:**
+1. Hardware-check this PR: after battles and doors, the native top and sharp text should stay on, with no Bag needed.
+2. DRAW for acting alpha effects (battle 0x3d42, field 0x1b44): this is the largest remaining CPU share. Battle is 0/240 composed.
+3. Battle-bottom wide table, once a few more 170-bottom survey windows agree.
+4. Add a vertex-memo lookup cost counter, then decide keep or drop.
+5. Readback split: keep it. It only matters on the CPU path, which DRAW keeps shrinking.
+
+### The bug: "settings don't stay applied after menus/transitions until I open the Bag"
+
+**Root cause (from the Run 33 and Run 34 logs).** The settings are not lost: `Settings_DisplayFlags()` is read live every present, and the setters (`PbW2_G3SetWide`, `PbW2_PicaSetOptions`, ...) are only ever called from Settings. What drops is a **gate inside the compositor**.
+
+- After battles and some transitions, the game leaves BLDCNT = **0x1b44** armed in the field: alpha, BG2 first, BG0/BG1/BG3/OBJ second, BLDALPHA 0x0410.
+- It stays until the field menu (Bag/X menu: overlay 80 → 74 → 80) rewrites BLDCNT to 0x0081.
+- `compose_engine` treated any alpha effect touching BG0 as a veto for the **native 400x240 top** (`bg0Alpha` included BG0 as a second target).
+- It treated any alpha effect at all as a veto for **sharp text** (`nativeText` required `!layerAlpha`).
+- So both silently fell back to the DS-resolution picture ("wide sides") until the menu reset the register. That is exactly "open the Bag to refresh".
+
+**Log evidence:**
+- Run 34, the PRES variant after the battle:
+  - Line 1218: `wide sides ... bg0Alpha=1` while the battle starts.
+  - Line 2087: back in the field; the census at line 2120 shows `last effect bldcnt=1b44`.
+  - Lines 2137/2154: menu, overlay 74 → 80.
+  - Line 2157: `native held=1889`, i.e. 1,889 presents without the native top.
+- Run 33 shows the same pattern three times: lines 1494 → 1580, 1940 → 1983 and 3043 → 3069.
+
+**Fix (exact, general, no per-screen code).**
+- **BG0 as first target:** only this vetoes the native handoff now. BG0 as a second target changes only pixels where a first-target layer sits in front of the 3D layer.
+- **The `planes[]` problem:** the native top already takes every "something in front of the 3D" pixel from the DS composite. The handoff used to clear `planes[]`, which also stopped later layers from blending against BG0. With an alpha effect armed it now keeps `planes[]` and marks front layers in a separate `cover` mask (BG and OBJ writes). The native top and the sharp-text checks read that mask.
+- **Without an alpha effect:** the code path is the old one (planes cleared, no mask).
+- **Sharp text under an armed alpha effect:** it stays native. Only the glyph pixels the effect actually blended, or whose stamp target it blended, keep their DS rendering. This is a per-pixel `blended` mask set where `put_bg_pixel` blends.
+- **Unchanged:**
+  - BLDY>0 brightness still vetoes, as before.
+  - DRAW still vetoes 0x1b44, so those frames take this CPU path.
+  - Game logic, save and settings storage are untouched.
+
+**Proof (test-g3 `Armed alpha keeps native top and sharp text`, Azahar):**
+- With 0x1b44 armed, the native top and the 256x192 composite are **identical** to no effect.
+- With BG1 first over BG0 second (eva = evb = 8):
+  - The DS composite blends the covered tile correctly.
+  - The covered native pixel equals that blend.
+  - Uncovered native pixels equal the no-effect native top.
+  - Nothing outside the tile changes.
+- BG0 as a first target still drops the native top.
+- Sharp text stays native under a no-op armed effect. A glyph the effect blends onto the backdrop loses its native stamp and has the DS blend colour.
+- **Mutation:** restoring the old `bg0Alpha` term fails the check ("0x1b44 dropped the native top").
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.

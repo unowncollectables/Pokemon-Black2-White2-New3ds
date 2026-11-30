@@ -1096,6 +1096,133 @@ static bool check_sharp_text(void) {
            pixels[6] == 0x001f && pixels[7] == 0xf800;
 }
 
+/* Settings-persistence fix (mega-perf-8): an alpha effect the game
+ * leaves armed with BG0 only as a SECOND target (field BLDCNT 0x1b44
+ * after battles) must keep the native top, exactly: untouched pixels
+ * equal the no-effect native top, pixels a first-target layer blends
+ * over the 3D layer take the DS composite. BG0 as a first target
+ * still vetoes. Sharp text keeps native glyphs except the ones the
+ * effect actually blends. */
+static u16 armed_mix(u16 a, u16 b, unsigned eva, unsigned evb) {
+    unsigned r = ((a >> 11) * eva + (b >> 11) * evb) >> 4;
+    unsigned g = (((a >> 6) & 31) * eva + ((b >> 6) & 31) * evb) >> 4;
+    unsigned bl = ((a & 31) * eva + (b & 31) * evb) >> 4;
+    return (u16)(((r > 31 ? 31 : r) << 11) | ((g > 31 ? 31 : g) << 6) | (bl > 31 ? 31 : bl));
+}
+
+static const u16 *armed_frame(u16 bldcnt, u16 bldalpha) {
+    PBW2_VU16(0x04000050) = bldcnt;
+    PBW2_VU16(0x04000052) = bldalpha;
+    triangle(GX_RGB(31, 0, 0), 0);
+    cmd(0x50, 0);
+    PbW2_ComposeScreens(pixels, NULL);
+    return PbW2_NativeTop();
+}
+
+static const char *check_armed_alpha(void) {
+    static u16 refTop[400 * 240], refPix[256 * 192];
+    memset(pbw2_io, 0, sizeof pbw2_io);
+    PbW2_G3InterceptInit();
+    PBW2_VU16(0x04000304) = 0x8000;
+    reg_G3X_CLEAR_DEPTH = 0x7fff;
+    PbW2_G3SetWide(true);
+    PbW2_PicaSetOptions(true, false);
+    reg_GX_DISPCNT = (1u << REG_GX_DISPCNT_MODE_SHIFT) | REG_GX_DISPCNT_BG02D3D_MASK | 0x100u | 0x200u;
+    u16 *palette = PbW2_VramMap((void *)HW_BG_PLTT);
+    palette[0] = GX_RGB(0, 0, 31);
+    PBW2_VU16(0x04000008) = 1;
+    PBW2_VU16(0x0400000a) = 2u << REG_G2_BG0CNT_SCREENBASE_SHIFT;
+    reg_GX_VRAMCNT_A = GX_VRAMCNT(1, 0);
+    u8 *vram = PbW2_VramMap((void *)HW_BG_VRAM);
+    u16 *map = (u16 *)(vram + 0x1000);
+    memset(vram, 0, 64);
+    memset(map, 0, 0x800);
+    map[12 * 32 + 15] = 1; /* DS x 120..127: over the red triangle (native x 197 -> DS 126) */
+    memset(vram + 32, 0x11, 32);
+    palette[1] = GX_RGB(0, 31, 0);
+    const char *failure = NULL;
+    const u16 *top = armed_frame(0, 0);
+    if (!top) failure = "no native top without an effect";
+    else {
+        memcpy(refTop, top, sizeof refTop);
+        memcpy(refPix, pixels, sizeof refPix);
+    }
+    /* 0x1b44: BG2 first (disabled here), BG0 among the second targets. */
+    if (!failure) {
+        top = armed_frame(0x1b44, 0x0410);
+        if (!top) failure = "0x1b44 dropped the native top";
+        else if (memcmp(top, refTop, sizeof refTop) || memcmp(pixels, refPix, sizeof refPix))
+            failure = "0x1b44 changed the picture";
+    }
+    /* BG1 first over BG0 second: the covered pixels blend at DS
+     * resolution, the rest stays the native 3D. */
+    if (!failure) {
+        top = armed_frame(0x0142, 0x0808);
+        u16 expect = armed_mix(0x07c0, 0xf800, 8, 8);
+        if (!top) failure = "BG0-second blend dropped the native top";
+        else if (pixels[97 * 256 + 126] != expect) {
+            static char why[96];
+            snprintf(why, sizeof why, "DS composite blend wrong (%04x, expected %04x; left %04x right %04x bldcnt %04x)",
+                     pixels[97 * 256 + 126], expect, pixels[97 * 256 + 118], pixels[97 * 256 + 129], PBW2_VU16(0x04000050));
+            failure = why;
+        }
+        else if (top[121 * 400 + 197] != expect) failure = "covered native pixel not the DS blend";
+        else if (top[121 * 400 + 201] != refTop[121 * 400 + 201] || top[60 * 400 + 20] != refTop[60 * 400 + 20])
+            failure = "uncovered native pixel changed";
+        for (unsigned i = 0; !failure && i < 256 * 192; ++i)
+            if (pixels[i] != refPix[i] &&
+                !((i / 256) >= 96 && (i / 256) < 104 && (i % 256) >= 120 && (i % 256) < 128))
+                failure = "DS composite changed outside the blended tile";
+    }
+    /* BG0 as a first target still vetoes the native top. */
+    if (!failure && armed_frame(0x0141, 0x0808)) failure = "BG0-first alpha kept the native top";
+    PBW2_VU16(0x04000050) = 0;
+    PBW2_VU16(0x04000052) = 0;
+    PbW2_G3SetWide(false);
+    if (failure) return failure;
+
+    /* Sharp text under an armed effect. */
+    static u32 ink[256 * 192];
+    u8 glyphPixels[32] = { 0x01 };
+    u8 windowPixels[32] = { 0x22 };
+    GFLBitmap glyph = { glyphPixels, 8, 8, 32, GFL_BITMAP_WRAPPED };
+    GFLBitmap window = { windowPixels, 8, 8, 32, GFL_BITMAP_WRAPPED };
+    memset(pbw2_io, 0, sizeof pbw2_io);
+    reg_GX_VRAMCNT_A = GX_VRAMCNT(1, 0);
+    PBW2_VU16(0x04000304) = 0x8000;
+    reg_GX_DISPCNT = (1u << REG_GX_DISPCNT_MODE_SHIFT) | 0x100u;
+    PBW2_VU16(0x04000008) = 2u << REG_G2_BG0CNT_SCREENBASE_SHIFT;
+    memset(vram, 0, 64);
+    memset(map, 0, 0x800);
+    map[0] = 1;
+    palette[0] = 0;
+    palette[1] = GX_RGB(31, 0, 0);
+    palette[2] = GX_RGB(0, 31, 0);
+    PbW2_TextMarkGlyph(&window, &glyph, 0, 0, 8, 8);
+    windowPixels[0] = 0x21;
+    memcpy(vram + 32, windowPixels, sizeof windowPixels);
+    PbW2_TextUpload(&window, vram, 1, sizeof windowPixels);
+    u32 nativeInk = PBW2_TEXT_NATIVE | PBW2_TEXT_INK | 0x07c0u;
+    PbW2_ComposeScreensWithText(pixels, NULL, ink, NULL);
+    if (ink[0] != nativeInk) failure = "sharp text baseline";
+    PBW2_VU16(0x04000050) = 0x2044; /* BG2 first (nothing there), backdrop second */
+    PBW2_VU16(0x04000052) = 0x0808;
+    if (!failure) {
+        PbW2_ComposeScreensWithText(pixels, NULL, ink, NULL);
+        if (ink[0] != nativeInk || pixels[0] != 0xf800) failure = "armed no-op effect dropped sharp text";
+    }
+    PBW2_VU16(0x04000050) = 0x2041; /* the text layer itself blends onto the backdrop */
+    if (!failure) {
+        PbW2_ComposeScreensWithText(pixels, NULL, ink, NULL);
+        if (ink[0] & PBW2_TEXT_NATIVE) failure = "blended glyph kept the native stamp";
+        else if (pixels[0] != armed_mix(0xf800, 0, 8, 8)) failure = "blended glyph colour";
+    }
+    PbW2_TextForgetBitmap(&window);
+    PBW2_VU16(0x04000050) = 0;
+    PBW2_VU16(0x04000052) = 0;
+    return failure;
+}
+
 static bool check_wrapped_texture(void) {
     const unsigned center = 96 * 256 + 128;
     u16 texels[] = {0x801f, 0x801f};
@@ -2390,6 +2517,10 @@ int main(void) {
         fprintf(f, "Wide camera PICA200 %s\n", check_wide_frame(true, false) ? "PASS" : "FAIL");
         fprintf(f, "Wide camera capture %s\n", check_wide_frame(true, true) ? "PASS" : "FAIL");
         fprintf(f, "Sharp text tiles %s\n", check_sharp_text() ? "PASS" : "FAIL");
+        {
+            const char *armed = check_armed_alpha();
+            fprintf(f, "Armed alpha keeps native top and sharp text %s%s\n", armed ? "FAIL " : "PASS", armed ? armed : "");
+        }
         fprintf(f, "Wrapped texture and upload reuse %s\n", check_wrapped_texture() ? "PASS" : "FAIL");
         fprintf(f, "PICA texture eviction re-init %s\n", check_pica_storage_eviction() ? "PASS" : "FAIL");
         fprintf(f, "Pinned native frame %s\n", check_pinned_native_frame() ? "PASS" : "FAIL");

@@ -284,6 +284,14 @@ typedef struct {
     bool track;
     u32 *ink;
     bool nativeText;
+    /* Settings-persistence fix (mega-perf-8): with an alpha effect
+     * armed, the native handoff keeps planes[] intact (later layers
+     * must still blend against BG0) and records "a layer was drawn in
+     * front of the 3D layer" here instead; and the pixels the effect
+     * actually blended are marked so sharp text downgrades exactly
+     * those glyphs. NULL when not in use. */
+    u8 *cover;
+    u8 *blended;
     u16 first;
     u16 second;
     u16 eva;
@@ -295,12 +303,15 @@ static unsigned blend_channel(unsigned a, unsigned b, const BgBlend *blend) {
     return color > 31 ? 31 : color;
 }
 
-static inline void put_bg_pixel(u16 *out, BgBlend *blend, unsigned i, unsigned plane, u16 color) {
+static inline bool put_bg_pixel(u16 *out, BgBlend *blend, unsigned i, unsigned plane, u16 color) {
     u16 visible = color;
+    bool blended = false;
     if (blend != NULL) {
         u8 mask = blend->window ? blend->window[i] : 0x3f;
-        if (!(mask & plane)) return;
+        if (!(mask & plane)) return false;
         if ((mask & G2_WND_EFFECT) && (blend->first & plane) && (blend->second & blend->planes[i])) {
+            blended = true;
+            if (blend->blended) blend->blended[i] = 1;
             u16 below = blend->colors[i];
             unsigned r = blend_channel(color >> 11, below >> 11, blend);
             unsigned g = blend_channel((color >> 6) & 31, (below >> 6) & 31, blend);
@@ -312,9 +323,11 @@ static inline void put_bg_pixel(u16 *out, BgBlend *blend, unsigned i, unsigned p
             if (blend->first) blend->colors[i] = color;
             blend->planes[i] = (u8)plane;
         }
+        if (blend->cover) blend->cover[i] = 1;
     }
     out[i] = visible;
     if (blend && blend->ink) blend->ink[i] = 0;
+    return blended;
 }
 
 static void put_text_pixel(u16 *out, BgBlend *blend, unsigned i, unsigned plane, u16 color, u32 ink, const u16 *palette) {
@@ -323,10 +336,12 @@ static void put_text_pixel(u16 *out, BgBlend *blend, unsigned i, unsigned plane,
      * is the only honest background to restore when the native stamp
      * moves the glyph to its native-resolution coordinate. */
     u16 below = out[i];
-    put_bg_pixel(out, blend, i, plane, color);
+    bool blended = put_bg_pixel(out, blend, i, plane, color);
     if (!ink || !blend || !blend->ink || (blend->window && !(blend->window[i] & plane))) return;
     blend->ink[i] = PBW2_TEXT_INK;
-    if (blend->nativeText && (ink & PBW2_TEXT_NATIVE)) {
+    /* A glyph pixel the alpha effect blended keeps its DS rendering:
+     * the native stamp would draw the unblended palette colour. */
+    if (blend->nativeText && !blended && (ink & PBW2_TEXT_NATIVE)) {
         if (ink & PBW2_TEXT_CLEAR_UNDER)
             /* Keep CLEAR_UNDER in the finished word: it marks the restore
              * colour as composed-frame (not palette) and exempts the pixel
@@ -787,6 +802,7 @@ static inline void put_obj_pixel(const ObjScene *scene, u16 *out, BgBlend *blend
             if (blend->first) blend->colors[pixel] = color;
             blend->planes[pixel] = GX_WND_PLANEMASK_OBJ;
         }
+        if (blend && blend->cover) blend->cover[pixel] = 1;
     }
 }
 
@@ -1231,7 +1247,16 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
      * from these terms - see sidesExtend in the BG0 branch. */
     bool bg0Brightness = (effect == REG_G2_BLDCNT_EFFECT_INCREASE || effect == REG_G2_BLDCNT_EFFECT_DECREASE)
                          && (bldcnt & 0x0001) && factor;
-    bool bg0Alpha = effect == REG_G2_BLDCNT_EFFECT_ALPHA && ((bldcnt & 0x0001) || (bldcnt & 0x0100));
+    /* Only BG0 as a FIRST target vetoes the native handoff. BG0 as a
+     * second target alone (field BLDCNT 0x1b44 the game leaves armed
+     * after battles and other transitions until the field menu
+     * rewrites it to 0x0081) changes only pixels where a first-target
+     * layer sits in front of the 3D layer; the native top takes those
+     * pixels from the DS-resolution composite (cover mask below), so
+     * the result is exact. Vetoing it here dropped the native top and
+     * sharp text until the player opened the Bag - the long-standing
+     * "settings don't stick through transitions" report. */
+    bool bg0Alpha = effect == REG_G2_BLDCNT_EFFECT_ALPHA && (bldcnt & 0x0001);
     if (!is_sub) {
         /* Observation only, for present's variant-change logging:
          * the inputs this compose's extension gate is decided by,
@@ -1257,7 +1282,17 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
      * frame, so glyphs fade with everything else. The old veto made
      * sharp text downgrade to the DS-resolution rendering for the
      * whole length of every fade. */
-    bg_blend->nativeText = bg_blend->ink && !layerAlpha && !layerBrightness &&
+    /* An armed alpha effect no longer vetoes native text wholesale:
+     * the glyph pixels it actually blends (and stamp targets it
+     * blended) downgrade one by one through bg_blend->blended. */
+    static u8 s_blendedMask[2][256 * 192];
+    bg_blend->blended = NULL;
+    bg_blend->cover = NULL;
+    if (layerAlpha && bg_blend->ink) {
+        memset(s_blendedMask[is_sub], 0, sizeof s_blendedMask[is_sub]);
+        bg_blend->blended = s_blendedMask[is_sub];
+    }
+    bg_blend->nativeText = bg_blend->ink && !layerBrightness &&
                           (is_sub || !(reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK));
     bg_blend->track |= bg_blend->nativeText;
     if (window || bg_blend->track || bg_blend->ink) blend = bg_blend;
@@ -1324,7 +1359,15 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 if (nativeFrame) {
                     /* Subsequent layers sit in front of the 3D layer. */
                     bg_blend->track = true;
-                    memset(bg_blend->planes, 0, sizeof bg_blend->planes);
+                    if (layerAlpha) {
+                        /* Keep planes[] for the blend; mark the front
+                         * layers in the cover mask instead. */
+                        static u8 s_cover[256 * 192];
+                        memset(s_cover, 0, sizeof s_cover);
+                        bg_blend->cover = s_cover;
+                    } else {
+                        memset(bg_blend->planes, 0, sizeof bg_blend->planes);
+                    }
                     blend = bg_blend;
                 }
             } else {
@@ -1352,7 +1395,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
             for (unsigned x = 40; x < 360; ++x) {
                 unsigned i = dsRow + (8 * (x - 40) + 4) / 10;
                 u16 pixel = geometry[x];
-                if (bg_blend->planes[i]) row[x] = out[i];
+                if (bg_blend->cover ? bg_blend->cover[i] : bg_blend->planes[i]) row[x] = out[i];
                 else if ((pixel & 0x8000) && (!window || (window[i] & GX_WND_PLANEMASK_BG0)))
                     row[x] = PbW2_G3OverFine(pixel, nativeFine[y * PBW2_NATIVE_TOP_WIDTH + x], underGeometry[i],
                                              nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]);
@@ -1369,9 +1412,14 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
             if (!(info & PBW2_TEXT_NATIVE)) continue;
             int x = PbW2_TextNativeCoordinate(i % 256, (info >> 16) & 31);
             int y = PbW2_TextNativeCoordinate(i / 256, (info >> 21) & 31);
-            if (!bg_blend->nativeText || !bg_blend->planes[i] || (unsigned)x >= 320 || (unsigned)y >= 240 ||
+            unsigned target = (unsigned)x < 320 && (unsigned)y < 240
+                                  ? PbW2_TextSourceCoordinate(y) * 256 + PbW2_TextSourceCoordinate(x) : i;
+            bool front = bg_blend->cover ? bg_blend->cover[i] : bg_blend->planes[i];
+            bool targetFront = bg_blend->cover ? bg_blend->cover[target] : true;
+            if (!bg_blend->nativeText || !front || (unsigned)x >= 320 || (unsigned)y >= 240 ||
+                (bg_blend->blended && bg_blend->blended[target]) ||
                 (!(info & PBW2_TEXT_CLEAR_UNDER) &&
-                 bg_blend->planes[i] != bg_blend->planes[PbW2_TextSourceCoordinate(y) * 256 + PbW2_TextSourceCoordinate(x)]))
+                 (!targetFront || bg_blend->planes[i] != bg_blend->planes[target])))
                 ink[i] = PBW2_TEXT_INK;
         }
     }
