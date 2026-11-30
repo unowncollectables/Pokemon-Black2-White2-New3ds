@@ -54,6 +54,23 @@ over second targets with a stencil pass (battle 0x3d42, field
 3D so both agree within 1 level (test-g3 "GPU compose alpha blend vs
 CPU"). Exit: the unparked path now stops libctru's GSP event thread
 (gspExit) before the heap is released (Run 35 crash.dmp).
+#51: the blend pass's split now flushes the command list
+(`C3D_FrameSplit(GX_CMDLIST_FLUSH)`; flags 0 froze the first battle on
+hardware). Every GPU hand-off must flush; Azahar cannot show a miss.
+Mega-perf-10: setting `gpu_compose_windows` (SYSTEM, default off) lets
+DRAW compose WIN0/WIN1/OBJ-window frames: stencil bits 2-3 hold each
+pixel's window region (rectangles + mode-2 OBJ texels drawn stencil-only)
+and every layer, the 3D quad and the blend draw once per region that
+enables them (effect bit per region). A region reaching DS column 0/255
+with a BG0 bit unlike WINOUT's stays on the CPU (`window-edge`), as the
+wide margins follow the edge pixel. test-g3 "GPU compose windows vs
+CPU". Off = mega-perf-9 exactly (windows veto). Also: the gx_fast
+lighting memo is a 256-entry table (was one entry; battle hit 0/658),
+battle bottom (overlay 170) and overlay 149 bottom get the wide edge
+table, and `audio_low_notes` (SYSTEM, default off) lowers wave_out's
+rate floor from 4 kHz to 256 Hz so sub-4 kHz notes (Kyurem, evolution
+sweeps; `tests/se_rate_clamps.py`) stop playing sharp. The 48 kHz
+ceiling (bends after note-on decimation) is not changed.
 GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
 int64->float, lighting memo, clip cache on RESTORE, material memo,
 whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and

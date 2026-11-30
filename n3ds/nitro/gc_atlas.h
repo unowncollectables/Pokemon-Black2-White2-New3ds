@@ -59,6 +59,7 @@ enum {
     /* One frame's quads: four BG layers plus OBJs (mega-perf-5). A
      * frame that needs more stays on the CPU compositor. */
     GC_FRAME_QUADS = 4096,
+    GC_WINDOW_OBJ_QUADS = 512, /* OBJ-window quads per frame */
     GC_HASH = 2048,
 };
 
@@ -121,7 +122,24 @@ typedef struct GcFrame {
     struct {
         u16 start, count;
         u8 second, first;
+        u8 layer; /* window plane bit: 1 << bg, or 0x10 for OBJs */
     } runs[20];
+    /* Windows (grok/mega-perf-10, setting gpu_compose_windows). Region
+     * 0 = outside, 1 = OBJ window, 2 = window 1, 3 = window 0 (later
+     * wins, as build_window_mask applies them). The pass writes each
+     * pixel's region into stencil bits 2-3 from the OBJ-window quads
+     * and the window rectangles, then draws every layer (and the 3D
+     * layer) only in the regions whose WININ/WINOUT bits enable it.
+     * windows is false without windows (the pass is unchanged). */
+    bool windows;
+    u8 regionLayers[4];
+    u8 regionsUsed;
+    unsigned owCount, rectCount;
+    GcQuad owQuads[GC_WINDOW_OBJ_QUADS];
+    struct {
+        short x0, y0, x1, y1; /* DS pixels, end exclusive */
+        u8 region;
+    } rects[8];
 } GcFrame;
 
 /* g3_pica.c: whether the GPU pass can draw a blended frame (its
@@ -138,6 +156,12 @@ int PbW2_GcBuildTextBg(const GcTextBg *bg, GcAtlas *atlas, GcQuad *quads, unsign
  * One quad per visible 8x8 tile of each OBJ, flips carried by the
  * quad and by the tile order. */
 int PbW2_GcBuildObjs(const GcObjScene *scene, unsigned priority, GcAtlas *atlas, GcQuad *quads, unsigned max);
+/* The OBJ-window OBJs (mode 2, every priority) as quads of their
+ * opaque tiles; -1 on overflow or an affine OBJ window. */
+int PbW2_GcBuildObjWindow(const GcObjScene *scene, GcAtlas *atlas, GcQuad *quads, unsigned max);
+/* Set with gpu_compose_windows: PbW2_GcBuildObjs skips mode-2 OBJs
+ * instead of refusing the frame. */
+extern bool PbW2_GcObjWindowSkip;
 /* The reference raster of a quad list onto out (256x192 RGB565). */
 void PbW2_GcRasterQuads(const GcAtlas *atlas, const GcQuad *quads, unsigned count, u16 *out);
 

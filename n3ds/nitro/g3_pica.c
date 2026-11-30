@@ -1827,7 +1827,9 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
  * atlas 256 KiB + vertices ~384 KiB + three outputs 562.5 KiB linear,
  * 3D texture 512 KiB + its depth 512 KiB + target 375 KiB VRAM. */
 enum {
-    GC_PASS_QUADS = GC_FRAME_QUADS + 1, /* + the 3D layer's quad */
+    /* + the 3D layer's quad, the OBJ-window quads and up to 8 window
+     * rectangles (grok/mega-perf-10) */
+    GC_PASS_QUADS = GC_FRAME_QUADS + 1 + GC_WINDOW_OBJ_QUADS + 8,
     GC_ATLAS_DIM = 256,
     GCR_SETS = 3,
     GCR_FB_W = 240,
@@ -2170,37 +2172,42 @@ static inline void gc_clip(float x, float y, float *cx, float *cy) {
     *cy = 2.0f * x / GCR_FB_H - 1.0f;
 }
 
+/* One atlas quad's six vertices, scaled into the native centre. */
+static void gc_quad_vertices(const GcQuad *quad, float *v) {
+    const float scale = 1.25f, edge = 1.0f / 16.0f, bias = 0.1f / GC_ATLAS_DIM;
+    float u0, u1, t0, t1;
+    gc_quad_uv(quad, &u0, &u1, &t0, &t1);
+    /* The sampling point runs 0.1 DS pixel ahead along each axis
+     * in DS order; for a flipped quad that is backwards in s or t. */
+    float du = quad->hflip ? -bias : bias, dt = quad->vflip ? -bias : bias;
+    /* Corners at the scaled DS edges minus 1/16 pixel; the texture
+     * coordinate there is the DS position at that point (+0.1):
+     * -1/16 pixel is -0.05 DS pixel, so the corner samples the
+     * tile edge + 0.05 DS pixel along the quad's direction. */
+    float shift = (edge / scale) / GC_ATLAS_DIM;
+    float su = quad->hflip ? shift : -shift, st = quad->vflip ? shift : -shift;
+    float X0 = 40.0f + scale * quad->x - edge, X1 = X0 + 8.0f * scale;
+    float Y0 = scale * quad->y - edge, Y1 = Y0 + 8.0f * scale;
+    float a0 = u0 + su + du, a1 = u1 + su + du, b0 = t0 + st + dt, b1 = t1 + st + dt;
+    float c[4][2];
+    gc_clip(X0, Y0, &c[0][0], &c[0][1]);
+    gc_clip(X1, Y0, &c[1][0], &c[1][1]);
+    gc_clip(X0, Y1, &c[2][0], &c[2][1]);
+    gc_clip(X1, Y1, &c[3][0], &c[3][1]);
+    const float corner[6][4] = {
+        {c[0][0], c[0][1], a0, b0}, {c[1][0], c[1][1], a1, b0}, {c[2][0], c[2][1], a0, b1},
+        {c[2][0], c[2][1], a0, b1}, {c[1][0], c[1][1], a1, b0}, {c[3][0], c[3][1], a1, b1},
+    };
+    memcpy(v, corner, sizeof corner);
+}
+
 /* The frame's vertices: its quads scaled into the native centre, then
  * the 3D layer's quad. */
 static void gc_build_vertices(const GcFrame *frame) {
     float *v = s_gc.verts;
-    const float scale = 1.25f, edge = 1.0f / 16.0f, bias = 0.1f / GC_ATLAS_DIM;
+    const float scale = 1.25f, edge = 1.0f / 16.0f;
     for (unsigned q = 0; q < frame->count; ++q) {
-        const GcQuad *quad = &frame->quads[q];
-        float u0, u1, t0, t1;
-        gc_quad_uv(quad, &u0, &u1, &t0, &t1);
-        /* The sampling point runs 0.1 DS pixel ahead along each axis
-         * in DS order; for a flipped quad that is backwards in s or t. */
-        float du = quad->hflip ? -bias : bias, dt = quad->vflip ? -bias : bias;
-        /* Corners at the scaled DS edges minus 1/16 pixel; the texture
-         * coordinate there is the DS position at that point (+0.1):
-         * -1/16 pixel is -0.05 DS pixel, so the corner samples the
-         * tile edge + 0.05 DS pixel along the quad's direction. */
-        float shift = (edge / scale) / GC_ATLAS_DIM;
-        float su = quad->hflip ? shift : -shift, st = quad->vflip ? shift : -shift;
-        float X0 = 40.0f + scale * quad->x - edge, X1 = X0 + 8.0f * scale;
-        float Y0 = scale * quad->y - edge, Y1 = Y0 + 8.0f * scale;
-        float a0 = u0 + su + du, a1 = u1 + su + du, b0 = t0 + st + dt, b1 = t1 + st + dt;
-        float c[4][2];
-        gc_clip(X0, Y0, &c[0][0], &c[0][1]);
-        gc_clip(X1, Y0, &c[1][0], &c[1][1]);
-        gc_clip(X0, Y1, &c[2][0], &c[2][1]);
-        gc_clip(X1, Y1, &c[3][0], &c[3][1]);
-        const float corner[6][4] = {
-            {c[0][0], c[0][1], a0, b0}, {c[1][0], c[1][1], a1, b0}, {c[2][0], c[2][1], a0, b1},
-            {c[2][0], c[2][1], a0, b1}, {c[1][0], c[1][1], a1, b0}, {c[3][0], c[3][1], a1, b1},
-        };
-        memcpy(v, corner, sizeof corner);
+        gc_quad_vertices(&frame->quads[q], v);
         v += 24;
     }
     /* The 3D layer: rendered into the held texture with a 400x240
@@ -2221,7 +2228,33 @@ static void gc_build_vertices(const GcFrame *frame) {
         };
         memcpy(v, corner, sizeof corner);
     }
-    GSPGPU_FlushDataCache(s_gc.verts, (frame->count + 1) * 6 * 4 * sizeof(float));
+    v += 24;
+    /* Windows: the OBJ-window quads (texture as the layers'), then the
+     * rectangles (constant colour, so any texture coordinate). */
+    unsigned extra = 0;
+    if (frame->windows) {
+        for (unsigned q = 0; q < frame->owCount; ++q) {
+            gc_quad_vertices(&frame->owQuads[q], v);
+            v += 24;
+        }
+        for (unsigned r = 0; r < frame->rectCount; ++r) {
+            float X0 = 40.0f + scale * frame->rects[r].x0 - edge, X1 = 40.0f + scale * frame->rects[r].x1 - edge;
+            float Y0 = scale * frame->rects[r].y0 - edge, Y1 = scale * frame->rects[r].y1 - edge;
+            float c[4][2];
+            gc_clip(X0, Y0, &c[0][0], &c[0][1]);
+            gc_clip(X1, Y0, &c[1][0], &c[1][1]);
+            gc_clip(X0, Y1, &c[2][0], &c[2][1]);
+            gc_clip(X1, Y1, &c[3][0], &c[3][1]);
+            const float corner[6][4] = {
+                {c[0][0], c[0][1], 0, 0}, {c[1][0], c[1][1], 0, 0}, {c[2][0], c[2][1], 0, 0},
+                {c[2][0], c[2][1], 0, 0}, {c[1][0], c[1][1], 0, 0}, {c[3][0], c[3][1], 0, 0},
+            };
+            memcpy(v, corner, sizeof corner);
+            v += 24;
+        }
+        extra = frame->owCount + frame->rectCount;
+    }
+    GSPGPU_FlushDataCache(s_gc.verts, (frame->count + 1 + extra) * 6 * 4 * sizeof(float));
 }
 
 bool PbW2_PicaGcCanBlend(void) {
@@ -2244,40 +2277,90 @@ static void gc_queue_output(int set) {
  * bit 0 = "the pixel's top layer is a second target"; the first-target
  * layer's blended half also sets bit 1 (INCR 1 -> 2) so its unblended
  * half, which tests "low two bits are 0", cannot draw the same pixel
- * again. Every other layer replaces the value with its own bit 0. */
-static void gc_draw_run(unsigned start, unsigned count, unsigned second, bool first) {
-    if (!first) {
-        C3D_StencilTest(true, GPU_ALWAYS, (int)second, 0xff, 0xff);
+ * again. Every other layer replaces bit 0 with its own flag.
+ * With windows (mega-perf-10) bits 2-3 hold the pixel's window region:
+ * the run draws once per region that enables its layer, testing those
+ * bits, and writes only bit 0 so the region survives. Without windows
+ * the tests and writes are exactly mega-perf-9's. */
+static void gc_draw_region(const GcFrame *frame, unsigned start, unsigned count, unsigned second, bool first,
+                           unsigned region, bool effect) {
+    unsigned regionMask = frame->windows ? 0x0c : 0, ref = region << 2;
+    unsigned writeMask = frame->windows ? 0x01 : 0xff;
+    if (!first || !effect) {
+        C3D_StencilTest(true, frame->windows ? GPU_EQUAL : GPU_ALWAYS, (int)(ref | second), (int)regionMask,
+                        (int)writeMask);
         C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
         C3D_DrawArrays(GPU_TRIANGLES, (int)start * 6, (int)count * 6);
         return;
     }
     /* Over a second target: src * eva/16 + dst * evb/16, saturating. */
-    C3D_StencilTest(true, GPU_EQUAL, 1, 0x01, 0xff);
+    C3D_StencilTest(true, GPU_EQUAL, (int)(ref | 1), (int)(regionMask | 0x01), 0xff);
     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INCR);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_ALPHA, GPU_CONSTANT_COLOR, GPU_ONE, GPU_ZERO);
     C3D_DrawArrays(GPU_TRIANGLES, (int)start * 6, (int)count * 6);
     /* Over anything else: the layer's own colour (alpha_plan makes the
      * first-target layer never a second target, so 0 stays 0). */
-    C3D_StencilTest(true, GPU_EQUAL, 0, 0x03, 0xff);
+    C3D_StencilTest(true, GPU_EQUAL, (int)ref, (int)(regionMask | 0x03), 0xff);
     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_DrawArrays(GPU_TRIANGLES, (int)start * 6, (int)count * 6);
+}
+
+/* For each region the frame uses whose window bits enable layer
+ * (no windows: region 0, everything enabled, effect on). */
+static void gc_draw_layer(const GcFrame *frame, unsigned start, unsigned count, unsigned second, bool first,
+                          unsigned layer) {
+    if (!frame->windows) {
+        gc_draw_region(frame, start, count, second, first, 0, true);
+        return;
+    }
+    for (unsigned r = 0; r < 4; ++r) {
+        if (!(frame->regionsUsed & (1u << r)) || !(frame->regionLayers[r] & layer)) continue;
+        gc_draw_region(frame, start, count, second, first, r, (frame->regionLayers[r] & 0x20) != 0);
+    }
 }
 
 static void gc_draw_runs(const GcFrame *frame, unsigned from, unsigned to) {
     for (unsigned r = 0; r < frame->runCount; ++r) {
         unsigned start = frame->runs[r].start;
         if (start < from || start >= to) continue;
-        gc_draw_run(start, frame->runs[r].count, frame->runs[r].second, frame->runs[r].first);
+        gc_draw_layer(frame, start, frame->runs[r].count, frame->runs[r].second, frame->runs[r].first,
+                      frame->runs[r].layer);
     }
 }
 
-/* gc_emit for a frame with an alpha blend (grok/mega-perf-9). The
- * stencil is the held target's depth/stencil buffer, borrowed: the 3D
- * layer is finished with it by now (its commands are split off first,
- * so the clear below cannot overtake them) and the next 3D frame
- * clears it again. The borrowed buffer is bound only for this pass. */
+/* Stencil-only draws of the window regions into bits 2-3: OBJ-window
+ * quads (their opaque texels), then window 1 and window 0 rectangles
+ * (a constant opaque colour), each replacing the region. */
+static void gc_draw_window_regions(const GcFrame *frame) {
+    /* Colour unchanged (src * 0 + dst * 1); only the stencil is written. */
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ZERO, GPU_ONE, GPU_ZERO, GPU_ONE);
+    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+    unsigned first = frame->count + 1;
+    if (frame->owCount) {
+        C3D_StencilTest(true, GPU_ALWAYS, 1 << 2, 0, 0x0c);
+        C3D_DrawArrays(GPU_TRIANGLES, (int)first * 6, (int)frame->owCount * 6);
+    }
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+    C3D_TexEnvColor(env, 0xffffffffu);
+    for (unsigned r = 0; r < frame->rectCount; ++r) {
+        C3D_StencilTest(true, GPU_ALWAYS, frame->rects[r].region << 2, 0, 0x0c);
+        C3D_DrawArrays(GPU_TRIANGLES, (int)(first + frame->owCount + r) * 6, 6);
+    }
+    /* C3D_GetTexEnv again: it is what marks the stage dirty, and the
+     * draws above already uploaded (and cleaned) the constant one. */
+    env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+}
+
+/* gc_emit for a frame with an alpha blend (grok/mega-perf-9) or windows
+ * (mega-perf-10). The stencil is the held target's depth/stencil
+ * buffer, borrowed: the 3D layer is finished with it by now (its
+ * commands are split off first, so the clear below cannot overtake
+ * them) and the next 3D frame clears it again. The borrowed buffer is
+ * bound only for this pass. */
 static bool gc_emit_blend(const GcFrame *frame, int set) {
     /* GX_CMDLIST_FLUSH, as every other split here: the split hands the
      * command list to the GPU, which reads it from memory, so it must
@@ -2299,14 +2382,24 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
     C3D_BlendingColor((a << 24) | (b << 16) | (b << 8) | b);
     C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
     C3D_TexBind(0, &s_gc.atlas);
+    if (frame->windows) gc_draw_window_regions(frame);
     gc_draw_runs(frame, 0, frame->backCount);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     C3D_TexBind(0, &s_gcr.held);
     C3D_AlphaTest(true, GPU_GREATER, 3);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
-    C3D_StencilTest(true, GPU_ALWAYS, frame->bg0Second, 0xff, 0xff);
-    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
-    C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, 6);
+    if (!frame->windows) {
+        C3D_StencilTest(true, GPU_ALWAYS, frame->bg0Second, 0xff, 0xff);
+        C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+        C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, 6);
+    } else {
+        C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+        for (unsigned r = 0; r < 4; ++r) {
+            if (!(frame->regionsUsed & (1u << r)) || !(frame->regionLayers[r] & 1)) continue;
+            C3D_StencilTest(true, GPU_EQUAL, (int)((r << 2) | frame->bg0Second), 0x0c, 0x01);
+            C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, 6);
+        }
+    }
     C3D_AlphaTest(true, GPU_GREATER, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     if (frame->count > frame->backCount) {
@@ -2331,7 +2424,7 @@ static bool gc_emit(const GcFrame *frame) {
     s_gcr.set[set].bright = frame->bright;
     gc_fill_atlas(&frame->atlas);
     gc_build_vertices(frame);
-    if (frame->blend) return gc_emit_blend(frame, set);
+    if (frame->blend || frame->windows) return gc_emit_blend(frame, set);
     C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_COLOR, gc_rgba(frame->backdrop, true), 0);
     C3D_FrameDrawOn(s_gcr.target);
     C3D_SetViewport(0, 0, GCR_FB_W, GCR_FB_H);
