@@ -1621,6 +1621,12 @@ static void fuzz_vertex(void) {
     else fuzz_cmd1(0x28, (fuzz32() & 0x3fffffff));
 }
 
+static void fuzz_viewport(void) {
+    unsigned x0 = fuzz32() % 64, y0 = fuzz32() % 48;
+    unsigned x1 = fuzz32() % 4 ? 255 - fuzz32() % 64 : 255, y1 = fuzz32() % 4 ? 191 - fuzz32() % 48 : 191;
+    fuzz_cmd1(0x60, x0 | (y0 << 8) | (x1 << 16) | (y1 << 24));
+}
+
 static u32 fuzz_normal(void) {
     static const u32 normals[] = { 0x000001ff, 0x0007fc00, 0x1ff00000, 0x2ff7fdff, 0x15a56a5a };
     return fuzz32() % 3 ? normals[fuzz32() % 5] : fuzz32() & 0x3fffffff;
@@ -1666,6 +1672,9 @@ static void fuzz_frame(void) {
         }
         fuzz_cmd1(0x2a, tex);
         fuzz_cmd1(0x2b, fuzz32() % 2);
+        /* Viewport changes (the strip screen cache's key), now and then
+         * also between a primitive's vertices. */
+        if (fuzz32() % 5 == 0) fuzz_viewport();
         unsigned prim = fuzz32() % 4;
         fuzz_cmd1(0x40, prim);
         unsigned verts = (prim == 1 || prim == 3) ? 4 + 2 * (fuzz32() % 4) : 3 + fuzz32() % 6;
@@ -1679,6 +1688,7 @@ static void fuzz_frame(void) {
                 fuzz_cmd1(0x20, fuzz32() & 0x7fff);
             }
             if (tex) fuzz_cmd1(0x22, (fuzz32() & 0x00ff00ff));
+            if (fuzz32() % 24 == 0) fuzz_viewport();
             fuzz_vertex();
         }
         fuzz_cmd(0x41, NULL);
@@ -1741,12 +1751,16 @@ static const char *check_fast_paths(bool gpu, char *detail, size_t size) {
     }
     PbW2_G3SetFastPaths(true);
     const PbW2_G3ProfCounters *now = &PbW2_G3Prof;
-    snprintf(detail, size, "%lu drawn pixels equal; self-checks %u, disagreements %u; packets %lu clip %lu lit %lu material %lu",
+    snprintf(detail, size,
+             "%lu drawn pixels equal; self-checks %u, disagreements %u; packets %lu clip %lu lit %lu material %lu "
+             "screen %lu",
              s_fuzzDrawn, PbW2_G3SelfCheckRuns, PbW2_G3SelfCheckFails, (unsigned long)(now->fastPackets - before.fastPackets),
              (unsigned long)(now->fastClipHits - before.fastClipHits),
              (unsigned long)(now->fastLitHits - before.fastLitHits),
-             (unsigned long)(now->fastMatHits - before.fastMatHits));
+             (unsigned long)(now->fastMatHits - before.fastMatHits),
+             (unsigned long)(now->fastScreenHits - before.fastScreenHits));
     if (PbW2_G3SelfCheckFails || s_fuzzDrawn < 10000) return detail;
+    if (now->fastScreenHits == before.fastScreenHits) return detail;
     if (now->fastPackets == before.fastPackets || now->fastClipHits == before.fastClipHits ||
         now->fastLitHits == before.fastLitHits || (gpu && now->fastMatHits == before.fastMatHits))
         return detail;
@@ -1815,6 +1829,82 @@ static const char *check_gc_atlas(char *detail, size_t size) {
     return drawn < 100000 ? detail : NULL;
 }
 
+/* GPU compositor stage 1 pass (g3_pica.c, grok/mega-perf-4): random
+ * main-engine states with four prioritised text BGs. Reference: the
+ * backdrop, then compose_text_bg for each enabled layer from the back
+ * (priority 3, highest BG number first) to the front - the DS order for
+ * text BGs. GPU: the same layers' atlas quads in the same order, drawn
+ * by the PICA pass and read back. Every pixel must be equal. Map
+ * entries use 64 tile numbers and four palette rows so four layers fit
+ * one atlas. */
+static GcQuad s_passQuads[4 * GC_QUADS_MAX];
+static u16 s_passRef[256 * 192], s_passGpu[256 * 192];
+
+static const char *check_gc_pica(char *detail, size_t size) {
+    unsigned states = 0, quadsTotal = 0, differ = 0, skipped = 0;
+    unsigned long covered = 0;
+    s_fuzz = 0x2545f4914f6cdd1dull;
+    for (unsigned state = 0; state < 48; ++state) {
+        memset(pbw2_io, 0, sizeof pbw2_io);
+        PbW2_VramHostInit();
+        u8 *bgVram = PbW2_VramMap((void *)HW_BG_VRAM);
+        u16 *pltt = PbW2_VramMap((void *)HW_BG_PLTT);
+        for (unsigned i = 0; i < 0x30000; i += 2) {
+            u16 v = fuzz32() % 3 ? (u16)(fuzz32() & 0x3c3f) : 0;
+            memcpy(bgVram + i, &v, 2);
+        }
+        for (unsigned i = 0; i < 256; ++i) pltt[i] = fuzz32() & 0x7fff;
+        u8 *regs = pbw2_io;
+        u32 dc = (1u << 16) | ((fuzz32() & 0xfu) << 8);
+        memcpy(regs, &dc, 4);
+        for (int bg = 0; bg < 4; ++bg) {
+            u16 cnt = (u16)(((fuzz32() % 4) << 14) | ((fuzz32() & 1) << 7) | ((fuzz32() % 4) << 2) |
+                            ((8 + fuzz32() % 16) << 8) | (fuzz32() % 4));
+            u16 hofs = fuzz32() & 0x1ff, vofs = fuzz32() & 0x1ff;
+            memcpy(regs + 8 + bg * 2, &cnt, 2);
+            memcpy(regs + 0x10 + bg * 4, &hofs, 2);
+            memcpy(regs + 0x12 + bg * 4, &vofs, 2);
+        }
+        u16 backdrop = (u16)(fuzz32() & 0xffff);
+        for (unsigned i = 0; i < 256 * 192; ++i) s_passRef[i] = backdrop;
+        PbW2_GcAtlasReset(&s_atlas);
+        unsigned count = 0;
+        bool overflow = false;
+        for (int prio = 3; prio >= 0 && !overflow; --prio) {
+            for (int bg = 3; bg >= 0; --bg) {
+                u16 cnt;
+                memcpy(&cnt, regs + 8 + bg * 2, 2);
+                if ((cnt & 3) != (unsigned)prio) continue;
+                GcTextBg layer;
+                if (!PbW2_ComposeTextBgSource(regs, 0, bg, &layer)) return "text layer not recognised";
+                if (!layer.enabled) continue;
+                PbW2_ComposeTextBgReference(regs, 0, bg, s_passRef);
+                int n = PbW2_GcBuildTextBg(&layer, &s_atlas, s_passQuads + count, 4 * GC_QUADS_MAX - count);
+                if (n < 0) { overflow = true; break; }
+                count += (unsigned)n;
+            }
+        }
+        if (overflow) { ++skipped; continue; }
+        if (!PbW2_PicaGcCompose(&s_atlas, s_passQuads, count, backdrop, s_passGpu)) return "compose pass refused";
+        for (unsigned i = 0; i < 256 * 192; ++i) {
+            differ += s_passRef[i] != s_passGpu[i];
+            covered += s_passRef[i] != backdrop;
+        }
+        if (differ) {
+            unsigned first = 0;
+            while (s_passRef[first] == s_passGpu[first]) ++first;
+            snprintf(detail, size, "state %u: %u pixels differ, first (%u,%u) ref %04x gpu %04x", state, differ,
+                     first % 256, first / 256, s_passRef[first], s_passGpu[first]);
+            return detail;
+        }
+        ++states;
+        quadsTotal += count;
+    }
+    snprintf(detail, size, "%u frames, %u quads, %lu layer pixels equal (all 49152 per frame compared), %u atlas overflows",
+             states, quadsTotal, covered, skipped);
+    return states >= 32 && covered > 500000 ? NULL : detail;
+}
+
 int main(void) {
     gfxInitDefault();
     archiveMountSdmc();
@@ -1861,6 +1951,9 @@ int main(void) {
         fprintf(f, "GX fast paths PICA200 %s %s\n", failure ? "FAIL" : "PASS", detail);
         failure = check_gc_atlas(detail, sizeof detail);
         fprintf(f, "GPU compose atlas vs text BG %s %s\n", failure ? "FAIL" : "PASS", detail);
+        PbW2_PicaSetOptions(true, false);
+        failure = PbW2_PicaEnabled() ? check_gc_pica(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose pass vs CPU layers %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         fclose(f);
     }
     for (;;)

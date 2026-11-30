@@ -192,4 +192,14 @@ void PbW2_GpPresentCounters(unsigned *emitted, unsigned *fenced, unsigned *idleF
  * C3D frame for scenes without a 3D layer (see g3_pica.c). */
 void PbW2_PicaPresentIdle(void);
 
+/* GPU compositor stage 1 pass (grok/mega-perf-4; see g3_pica.c): draws
+ * count atlas quads in list order over the backdrop (RGB565) into a
+ * 256x192 RGB565 picture. Game thread, outside any frame; false when
+ * the pass cannot run (no GPU, a frame in flight, too many quads, or
+ * no memory). Not used by the live compose yet. */
+struct GcAtlas;
+struct GcQuad;
+bool PbW2_PicaGcCompose(const struct GcAtlas *atlas, const struct GcQuad *quads, unsigned count, uint16_t backdrop,
+                        uint16_t *out);
+
 #endif

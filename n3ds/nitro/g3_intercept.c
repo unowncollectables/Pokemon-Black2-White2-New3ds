@@ -234,8 +234,8 @@ static void store_matrix(unsigned index, int restore) {
     }
 }
 
-/* Sampled-timing counter for the [PERF2] gx split (btl_prof.h). */
-static u32 s_mtxSample;
+/* Sampled-timing counters for the [PERF2] gx split (btl_prof.h). */
+static u32 s_mtxSample, s_cmdSample;
 
 static void update_clip_matrix(void) {
     if (s_clipDirty) {
@@ -400,13 +400,18 @@ void PbW2_G3Command(u32 opcode, const u32 *p) {
     else ++PbW2_G3Prof.directCmds;
     if (s_recActive)
         PbW2_G3ReplayRecord(opcode, p, opcode < sizeof s_arguments ? s_arguments[opcode] : 0);
+    /* Command-level split (btl_prof.h), FIFO commands only. */
+    u64 cmdStart = s_inFifo ? PbW2_GxSampleStart(&s_cmdSample) : 0;
     if (opcode >= 0x10 && opcode <= 0x1c) {
         u64 start = PbW2_GxSampleStart(&s_mtxSample);
         g3_command_impl(opcode, p);
         PbW2_GxSampleEnd(start, &PbW2_G3Prof.estMtxTicks);
+        PbW2_GxSampleEnd(cmdStart, &PbW2_G3Prof.estCmdMtxTicks);
         return;
     }
     g3_command_impl(opcode, p);
+    PbW2_GxSampleEnd(cmdStart, opcode >= 0x23 && opcode <= 0x28 ? &PbW2_G3Prof.estCmdVtxTicks
+                                                                 : &PbW2_G3Prof.estCmdOtherTicks);
 }
 
 void PbW2_G3FifoWord(u32 word) {
@@ -446,6 +451,10 @@ void PbW2_G3RecordFifo(const void *src, u32 words) {
      * with gx_fast off, goes through the word decoder as before. */
     bool fast = PbW2_G3Fast;
     for (u32 i = 0; p && i < words;) {
+        /* gx_fast: ask for the display list's cache line 128 bytes
+         * ahead (PLD is a hint; no architectural effect). The lists are
+         * built in FCRAM by the game just before the send. */
+        if (fast && i + 32 < words) __builtin_prefetch(p + i + 32, 0, 0);
         if (fast && s_packet.remaining == 0) {
             unsigned used = g3_packet_whole(p + i, words - i, s_arguments, sizeof s_arguments, PbW2_G3Command);
             if (used) {

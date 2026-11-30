@@ -210,6 +210,92 @@ Azahar intro: overlay 264 bottom and overlay 162 bottom are 192/192; their tops 
 - `make test-g3`, "GPU compose atlas vs text BG": 160 random engine states x 2 engines x 4 BGs = 1,280 layers, 980,974 quads, 48.4M drawn pixels equal to compose_text_bg, 0 atlas overflows.
 - Next (stage 1 proper, its own toggle level, off): upload the atlas as a texture and draw the quads in the game thread's gpu_present frame for census-eligible frames (clean field). Then blending, which battle needs from the start.
 
+## Mega-perf-4: triangle setup, command split, GPU present findings, compositor pass (grok/mega-perf-4)
+
+Run 32 (hardware, main 39ac1e2fc1) ranked the GX stages:
+- Field: vtx 40%, tri 31%, lit 9%, mtx 3.5% of the timed 6.1 ms, plus 2.3 ms that no stage timer covers.
+- Battle stage: tri 37%, vtx 26%, mtx 22%, plus 2.2 ms uncovered.
+
+Mega-perf-3's paths cover vtx, lit, mtx and the texture part of tri. This round adds the triangle setup and measures the uncovered time.
+
+### 1. Triangle setup: strip screen-vertex cache (gx_fast)
+
+`submit_triangle` ran the viewport transform (one divide and ~12 multiply-adds) on all three vertices of every triangle. A strip or quad shares most vertices between triangles, so it recomputed the same vertex up to three times.
+
+The transform is now one function, `viewport_vertex`. Both the reference loop and a 4-entry cache beside the strip ring (`s_stripScreen`) call it:
+- An unclipped triangle takes each vertex's screen form from the cache when the entry was computed under the same VIEWPORT word and frame width. Otherwise it computes and stores it.
+- A "w too small" result is cached as a rejection, and the triangle is dropped before `start_frame`, as in the reference.
+- `emit_vertex` empties a slot when it rewrites it; snapshot restore and reset empty all four.
+- Clipped triangles take the reference path unchanged.
+- `draw_triangle` now takes its vertices by pointer instead of three 36-byte copies. This is a plain refactor with no arithmetic change.
+
+**Proof (`make test-g3`, Azahar):**
+- The fuzz streams now also change VIEWPORT before primitives and between their vertices.
+- CPU: 3.30M drawn pixels equal with gx_fast off and on; 78,238 self-checks, 0 disagreements; 8,024 screen-cache hits.
+- PICA200: 3.28M equal; 84,905 self-checks, 0 disagreements.
+- A cache that ignores the viewport key fails at seed 1, frame 3.
+
+The new `[PERF2] gx cmd est ... screen vertex reuse=N (tris in=M)` line counts the hits on hardware.
+
+### 2. The uncovered ~2.2 ms: measured, not cut
+
+Every FIFO command's whole execution is now sampled by class (1 in 64, verbose log only):
+- `[PERF2] gx cmd est us/frame: mtx= vtx= other=` in the field;
+- `battle draw <phase> gx cmd est` in battle.
+
+FIFO time minus the three classes is the decoder and dispatch. `gx_split_report.py` prints that line per window type.
+
+So Run 33 tells apart:
+- dispatch overhead per command;
+- the untimed parts of the commands (TEXCOORD's texture-matrix product, COLOR, BEGIN, the vertex-command switch);
+- cache misses on the display lists.
+
+The only cut this round is a PLD of the display list 128 bytes ahead in the whole-packet loop. It is a hint with no architectural effect, under gx_fast. Nothing else was cut without a measurement saying where the time goes.
+
+### 3. GPU present: why it does not pay, and what would
+
+Run 32 is the first run where the lane ran: 6,797 presents from the GPU, 982 on the CPU and 73 stale. Present-loop numbers:
+
+| | Run 31 (lane declined, CPU scaler) | Run 32, windows >= 90% GPU-presented |
+|---|---|---|
+| `[PRES2]` leftdraw median | 3.28 ms (47 field windows) | 3.90 ms (42 windows) |
+| of which the lane's stage + copy | - | 0.62 + 0.96 = 1.58 ms |
+| compose median | 13.9 ms | 11.1 ms (different scenes) |
+| game-thread readback resolve | 7.4 ms | 8.3 ms |
+
+- The tiled CPU scaler (present_tiled) has become cheaper than the lane's two CPU copies. Staging the 320x192 picture and copying the 192,000-byte output back out of uncached linear memory costs more than scaling did. The lane also adds three GPU jobs to the game thread's frame.
+- **The lane cannot skip the CPU compose or the readback.** It upscales the picture the CPU composed, and that picture needs the 3D layer's pixels (BG0 under the 2D layers, with priorities, blending and windows). Skipping both needs two things:
+  - (a) the GPU composes the 2D layers over the 3D render target used as a texture. That is the compositor pass below; the 3D layer and OBJs are not in it yet.
+  - (b) the composed picture reaches the framebuffer without a CPU copy. Today the game thread owns citro3d and the present thread owns the framebuffers and the swap, and every GPU result crosses back with a ~1 ms memcpy per eye. A display transfer straight into the framebuffer needs the top-screen swap handed to the game thread, or a handshake that tells it which buffer the next present shows. That is a present.c ownership change of its own, and it is the precondition for any GPU present or compositor win.
+- **Recommendation:** keep `gpu_present` off (the default). Run 33 should run with it off. No code change this round.
+
+### 4. Compositor stage 1 pass (not on screen; no setting)
+
+`PbW2_PicaGcCompose` (g3_pica.c) draws mega-perf-3's atlas quads on the PICA200, giving the CPU compositor's exact pixels:
+- One 256x256 RGBA8 atlas texture: RGB565 expanded by bit replication; texel 0 is alpha 0.
+- Six vertices per 8x8 cell.
+- Alpha test GREATER 0, no blending, nearest sampling.
+- The backdrop is the clear colour.
+- An RGBA8 readback truncated back to RGB565, which undoes the replication exactly.
+
+**Proof (`make test-g3`, Azahar), "GPU compose pass vs CPU layers":**
+- 48 random main-engine frames, each with 4 text BGs at random priorities, sizes, scroll, colour depth, flips and palettes over a random backdrop.
+- 93,231 quads; all 49,152 pixels of every frame equal to compose_text_bg applied back to front; 1.97M layer pixels.
+- A mutated tile row order fails.
+
+**Why it is not wired to gpu_compose this round:**
+- Run 32's census says the target frames are overlay 80's 46% eligible field frames, and every one of them has 3D on BG0 at wide width. So the pass needs the 3D layer as a texture and the wide side margins first.
+- Its output would hit the same ~1 ms copy-back as the present lane, so on its own it would cost time.
+
+**Memory:** 757 KiB linear (atlas 256 KiB, vertices 309 KiB, readback 192 KiB) plus a 192 KiB VRAM target, allocated only on first use. Only test-g3 uses it today, so the game allocates none of it.
+
+**Next:**
+- The 3D layer as a texture (the render target, no readback).
+- OBJ quads.
+- The wide margins.
+- Then the framebuffer handoff from item 3.
+- Blending (battle's veto) after those.
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.

@@ -16,6 +16,11 @@ time is mostly GX command execution (`[PERF2] gx per frame` fifo ~7 ms);
 `[PERF2] gx split est` (verbose log) splits it into vertex, lighting,
 matrix and triangle work for Run 32. `[3DS] memory:` at boot logs the
 heap split (GPU present declined in Run 31 on 3.5 MiB less linear).
+Mega-perf-4: gx_fast also caches strip vertices' screen transforms;
+`[PERF2] gx cmd est` splits the FIFO time by command class (the rest is
+decode/dispatch); `PbW2_PicaGcCompose` is the compositor's PICA pass for
+text BGs (test-g3 only). gpu_present costs more than the tiled CPU scaler
+and cannot skip compose/readback; keep it off (catalogue "Mega-perf-4").
 GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
 int64->float, lighting memo, clip cache on RESTORE, material memo,
 whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and

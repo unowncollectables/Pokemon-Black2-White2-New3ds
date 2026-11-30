@@ -149,6 +149,17 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                      (now->fastClipHits - gxSnap.fastClipHits) / n, (now->fastLitHits - gxSnap.fastLitHits) / n,
                      (now->litNormals - gxSnap.litNormals) / n, (now->fastMatHits - gxSnap.fastMatHits) / n,
                      (now->trisGpu - gxSnap.trisGpu) / n);
+            /* Command-level split of the FIFO time (grok/mega-perf-4):
+             * what is left after the three classes is the decoder and
+             * dispatch, and screen reuse counts triangle vertices served
+             * by the strip cache (gx_fast). */
+            Log_Line("PERF2",
+                     "gx cmd est us/frame: mtx=%u vtx=%u other=%u (fifo minus these = decode+dispatch) screen "
+                     "vertex reuse=%u (tris in=%u)",
+                     (unsigned)((now->estCmdMtxTicks - gxSnap.estCmdMtxTicks) / 268ull / n),
+                     (unsigned)((now->estCmdVtxTicks - gxSnap.estCmdVtxTicks) / 268ull / n),
+                     (unsigned)((now->estCmdOtherTicks - gxSnap.estCmdOtherTicks) / 268ull / n),
+                     (now->fastScreenHits - gxSnap.fastScreenHits) / n, (now->trisIn - gxSnap.trisIn) / n);
         }
         /* One autopsy line per window, only when the worst frame
          * materially blew the frame budget: the cadence is two

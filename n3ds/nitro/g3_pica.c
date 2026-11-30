@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "g3_pica.h"
 
+#include "gc_atlas.h"
+
 #include "host.h"
 #include "log.h"
 
@@ -97,6 +99,7 @@ static unsigned s_uploadHist[4];
 static unsigned s_alphaRef;
 static uint64_t s_frame;
 static bool s_ready;
+static void gc_pass_free(bool deleteTarget);
 static unsigned s_options;
 enum { PICA_ENABLED = 1u << 0, PICA_SKIP_EDGES = 1u << 1, PICA_ASYNC = 1u << 2 };
 
@@ -394,6 +397,7 @@ void PbW2_PicaExit(void) {
         pica_exit_step(skipGpuWaits ? "pica: gpu present buffers freed, target delete SKIPPED"
                                     : "pica: gpu present buffers freed, target deleted");
     }
+    gc_pass_free(!skipGpuWaits);
     if (s_shader) {
         if (s_program.vertexShader) shaderProgramFree(&s_program);
         DVLB_Free(s_shader);
@@ -1593,5 +1597,166 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
                   NULL, result, s_centreAlpha, NULL);
     s_pairStage.staged = false;
     finish_stats(svcGetSystemTick() - start, 0, 0);
+    return true;
+}
+
+/* ---- GPU compositor stage 1 pass (grok/mega-perf-4) ----
+ *
+ * Draws text BG layers the way SoulSilver's gpucomp.c does: decoded
+ * 8x8 tiles in one atlas texture and one textured quad per visible
+ * tile cell (gc_atlas.c builds both), over the backdrop, with texel 0
+ * discarded by the alpha test. Colours stay exact end to end: the
+ * atlas holds the compose path's RGB565 values expanded by bit
+ * replication into RGBA8, the texture environment replaces, blending
+ * is off, and the RGBA8 readback truncates back to RGB565, which
+ * undoes the replication. Quad corners sit on whole pixels and every
+ * pixel centre samples a texel centre (+-0.5 texel of margin), so
+ * nearest sampling picks the CPU raster's texel.
+ *
+ * Status: proven against compose_text_bg in the emulator (test-g3,
+ * "GPU compose pass vs CPU layers"); not wired to the screen. The
+ * live use needs the 3D layer as a texture (no readback) and the
+ * composed picture going to the framebuffer without a CPU copy - see
+ * grok-perf-catalogue.md "mega-perf-4". Game thread only, outside any
+ * open frame. Buffers (256 KiB atlas + 309 KiB vertices + 192 KiB
+ * readback linear, 192 KiB VRAM target) are allocated on first use and
+ * freed at exit. */
+enum { GC_PASS_QUADS = 4 * GC_QUADS_MAX, GC_ATLAS_DIM = 256 };
+static struct {
+    bool init, failed;
+    C3D_Tex atlas;
+    C3D_RenderTarget *target;
+    float *verts; /* x, y, s, t per vertex, six per quad */
+    u32 *pixels;
+} s_gc;
+
+static void gc_pass_free(bool deleteTarget) {
+    if (!s_gc.init) return;
+    C3D_TexDelete(&s_gc.atlas);
+    if (s_gc.target && deleteTarget) C3D_RenderTargetDelete(s_gc.target);
+    if (s_gc.verts) linearFree(s_gc.verts);
+    if (s_gc.pixels) linearFree(s_gc.pixels);
+    memset(&s_gc, 0, sizeof s_gc);
+}
+
+static bool gc_pass_init(void) {
+    if (s_gc.init) return true;
+    if (s_gc.failed || !s_ready) return false;
+    s_gc.verts = linearAlloc(GC_PASS_QUADS * 6 * 4 * sizeof(float));
+    s_gc.pixels = linearAlloc(WIDTH * HEIGHT * sizeof(u32));
+    bool tex = s_gc.verts && s_gc.pixels && C3D_TexInit(&s_gc.atlas, GC_ATLAS_DIM, GC_ATLAS_DIM, GPU_RGBA8);
+    if (tex) s_gc.target = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, -1);
+    s_gc.init = true;
+    if (!tex || !s_gc.target) {
+        if (!tex) {
+            /* C3D_TexDelete on a failed init is not safe: free by hand. */
+            if (s_gc.verts) linearFree(s_gc.verts);
+            if (s_gc.pixels) linearFree(s_gc.pixels);
+            memset(&s_gc, 0, sizeof s_gc);
+        } else {
+            gc_pass_free(true);
+        }
+        s_gc.failed = true;
+        Log_Line("GPUC", "compose pass: allocation failed (linear free %u KiB)", (unsigned)(linearSpaceFree() / 1024));
+        return false;
+    }
+    C3D_TexSetFilter(&s_gc.atlas, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&s_gc.atlas, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    return true;
+}
+
+static u32 gc_rgba(u16 c, bool opaque) {
+    unsigned r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+    return ((r << 3 | r >> 2) << 24) | ((g << 2 | g >> 4) << 16) | ((b << 3 | b >> 2) << 8) | (opaque ? 255u : 0u);
+}
+
+/* Atlas slot s is the 8x8 texel block (s % 32, s / 32) in DS texel
+ * order (t = row / 256, rows downward), stored in the tile layout
+ * PbW2_PicaUpload's walk writes: block rows from the bottom, Morton
+ * order inside a block, each block row flipped. */
+static void gc_fill_atlas(const GcAtlas *atlas) {
+    u32 *data = s_gc.atlas.data;
+    for (unsigned slot = 0; slot < atlas->used; ++slot) {
+        const GcTile *tile = &atlas->tiles[slot];
+        unsigned bx = slot % (GC_ATLAS_DIM / 8), by = slot / (GC_ATLAS_DIM / 8);
+        u32 *block = data + ((GC_ATLAS_DIM / 8 - 1 - by) * (GC_ATLAS_DIM / 8) + bx) * 64;
+        for (unsigned m = 0; m < 64; ++m) {
+            unsigned dx = (m & 1) | ((m >> 1) & 2) | ((m >> 2) & 4);
+            unsigned dy = ((m >> 1) & 1) | ((m >> 2) & 2) | ((m >> 3) & 4);
+            unsigned i = (7 - dy) * 8 + dx;
+            block[m] = gc_rgba(tile->texel[i], (tile->opaque >> i) & 1);
+        }
+    }
+    C3D_TexFlush(&s_gc.atlas);
+}
+
+bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned count, uint16_t backdrop,
+                        uint16_t *out) {
+    if (count > GC_PASS_QUADS || atlas->used > (GC_ATLAS_DIM / 8) * (GC_ATLAS_DIM / 8)) return false;
+    if (s_pending.active || s_pairStage.staged) return false;
+    if (!gc_pass_init()) return false;
+    gc_fill_atlas(atlas);
+    float *v = s_gc.verts;
+    const float inv = 1.0f / GC_ATLAS_DIM;
+    for (unsigned q = 0; q < count; ++q) {
+        const GcQuad *quad = &quads[q];
+        unsigned slot = quad->slot;
+        float u0 = (float)((slot % 32) * 8 + (quad->hflip ? 8 : 0)) * inv;
+        float u1 = (float)((slot % 32) * 8 + (quad->hflip ? 0 : 8)) * inv;
+        float t0 = (float)((slot / 32) * 8 + (quad->vflip ? 8 : 0)) * inv;
+        float t1 = (float)((slot / 32) * 8 + (quad->vflip ? 0 : 8)) * inv;
+        /* Clip space as the 3D layer's: x / 128 - 1, y / 96 - 1 (DS
+         * rows downward; the flipped readback restores the order). */
+        float x0 = quad->x / 128.0f - 1.0f, x1 = (quad->x + 8) / 128.0f - 1.0f;
+        float y0 = quad->y / 96.0f - 1.0f, y1 = (quad->y + 8) / 96.0f - 1.0f;
+        const float corner[6][4] = {
+            {x0, y0, u0, t0}, {x1, y0, u1, t0}, {x0, y1, u0, t1},
+            {x0, y1, u0, t1}, {x1, y0, u1, t0}, {x1, y1, u1, t1},
+        };
+        memcpy(v, corner, sizeof corner);
+        v += 24;
+    }
+    GSPGPU_FlushDataCache(s_gc.verts, count * 6 * 4 * sizeof(float));
+    if (!C3D_FrameBegin(0)) return false;
+    u32 clear = gc_rgba(backdrop, true);
+    C3D_RenderTargetClear(s_gc.target, C3D_CLEAR_COLOR, clear, 0);
+    C3D_FrameDrawOn(s_gc.target);
+    C3D_SetViewport(0, 0, WIDTH, HEIGHT);
+    C3D_BindProgram(&s_program);
+    C3D_AttrInfo *attrs = C3D_GetAttrInfo();
+    AttrInfo_Init(attrs);
+    AttrInfo_AddLoader(attrs, 0, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(attrs, 1, GPU_FLOAT, 2);
+    AttrInfo_AddFixed(attrs, 2);
+    C3D_FixedAttribSet(2, 1.0f, 1.0f, 1.0f, 1.0f);
+    C3D_BufInfo *buffers = C3D_GetBufInfo();
+    BufInfo_Init(buffers);
+    BufInfo_Add(buffers, s_gc.verts, 4 * sizeof(float), 2, 0x10);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    for (unsigned i = 1; i < 6; ++i) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    C3D_TexBind(0, &s_gc.atlas);
+    if (count) C3D_DrawArrays(GPU_TRIANGLES, 0, count * 6);
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    u32 dims = GX_BUFFER_DIM(WIDTH, HEIGHT);
+    GX_DisplayTransfer((u32 *)s_gc.target->frameBuf.colorBuf, dims, s_gc.pixels, dims,
+                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8));
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    /* The next frame's begin waits for this one, transfer included. */
+    if (!C3D_FrameBegin(0)) return false;
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    GSPGPU_InvalidateDataCache(s_gc.pixels, WIDTH * HEIGHT * sizeof(u32));
+    for (unsigned i = 0; i < WIDTH * HEIGHT; ++i) {
+        u32 p = s_gc.pixels[i];
+        out[i] = (u16)(((p >> 27) << 11) | (((p >> 18) & 63) << 5) | ((p >> 11) & 31));
+    }
     return true;
 }

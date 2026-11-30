@@ -65,7 +65,14 @@ typedef struct {
      * dispatched whole, clip matrices reused on RESTORE / POP, lit
      * normals served by the lighting memo, triangles whose material
      * came from the material memo. Counts only. */
-    uint32_t fastPackets, fastClipHits, fastLitHits, fastMatHits;
+    uint32_t fastPackets, fastClipHits, fastLitHits, fastMatHits, fastScreenHits;
+    /* Command-level split of FIFO commands (grok/mega-perf-4, verbose
+     * only, sampled like the est* stages): each FIFO command's whole
+     * execution, by class - matrix (0x10-0x1c), vertex (0x23-0x28,
+     * including its triangle submission and any clip rebuild) and every
+     * other command. fifoTicks minus their sum is the decoder and
+     * dispatch around the commands. */
+    uint64_t estCmdMtxTicks, estCmdVtxTicks, estCmdOtherTicks;
 } PbW2_G3ProfCounters;
 extern PbW2_G3ProfCounters PbW2_G3Prof;
 /* Sampled split helpers: start returns 0 (no tick read) for 63 calls

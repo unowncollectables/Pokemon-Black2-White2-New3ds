@@ -12,7 +12,10 @@ Estimates: one call in 64 is timed (btl_prof.h), so read medians, not one window
 mega-perf-3 builds also log "gx fast per frame" (setting gx_fast): the report adds
 the median use of each output-identical fast path (packets dispatched whole, clip
 matrices reused, lit normals and GPU triangles served by their memos). Comparing a
-gx_fast=1 log with a gx_fast=0 log of the same scene gives each stage's saving."""
+gx_fast=1 log with a gx_fast=0 log of the same scene gives each stage's saving.
+mega-perf-4 builds add "gx cmd est" (field) and "battle draw <phase> gx cmd est":
+each FIFO command's whole time by class (matrix, vertex including its triangles,
+other); fifo minus their sum is the decoder and dispatch, printed per window key."""
 import re, statistics, sys
 
 GX = re.compile(r'\[PERF2\] gx per frame: fifo us=(\d+) sends=\d+ words=\d+ vtx=(\d+) tris in=(\d+)')
@@ -20,6 +23,7 @@ SPLIT = re.compile(r'gx split est us/frame: vtx=(\d+) lit=(\d+) mtx=(\d+) tri=(\
 BDRAW = re.compile(r'battle draw (\w+) per frame: gx-fifo us=(\d+) .*?vtx=(\d+) lit=\d+; tris in=(\d+)')
 FAST = re.compile(r'gx fast per frame: packets=(\d+) of sends=(\d+) clip reuse=(\d+) lit memo=(\d+)/(\d+) '
                   r'material memo=(\d+)/(\d+)')
+CMD = re.compile(r'gx cmd est us/frame: mtx=(\d+) vtx=(\d+) other=(\d+)')
 STAGES = ('vtx', 'lit', 'mtx', 'tri', 'tex')
 
 def windows(lines):
@@ -45,9 +49,27 @@ def windows(lines):
 def main(paths):
     rows = {}
     fast = []
+    cmds = {}
     for path in paths:
         with open(path, errors='replace') as f:
             lines = f.readlines()
+        last = {}
+        for line in lines:
+            m = GX.search(line)
+            if m and '[PERF2]' in line:
+                last['field'] = int(m.group(1))
+                continue
+            m = BDRAW.search(line)
+            if m:
+                last['battle ' + m.group(1)] = int(m.group(2))
+                continue
+            m = CMD.search(line)
+            if m:
+                b = re.search(r'battle draw (\w+) gx cmd', line)
+                key = 'battle ' + b.group(1) if b else 'field'
+                fifo = last.get(key, 0)
+                if fifo > 0:
+                    cmds.setdefault(key, []).append((fifo,) + tuple(map(int, m.groups())))
         for key, (fifo, vtx, tris), est in windows(lines):
             rows.setdefault(key, []).append((fifo, vtx, tris, est))
         for line in lines:
@@ -59,6 +81,11 @@ def main(paths):
         print(f'== gx fast paths (field main loop, {len(fast)} windows, medians per frame)')
         print(f'   packets dispatched whole {med(0):.0f} (sends {med(1):.0f}); clip matrices reused {med(2):.0f}')
         print(f'   lit memo {med(3):.0f} of {med(4):.0f} lit normals; material memo {med(5):.0f} of {med(6):.0f} GPU triangles')
+    for key, ws in cmds.items():
+        med = lambda i: statistics.median(w[i] for w in ws)
+        dispatch = statistics.median(w[0] - w[1] - w[2] - w[3] for w in ws)
+        print(f'== {key} command split ({len(ws)} windows, medians us/frame): fifo {med(0):.0f} = matrix cmds {med(1):.0f}'
+              f' + vertex cmds {med(2):.0f} + other cmds {med(3):.0f} + decode/dispatch {dispatch:.0f}')
     if not rows:
         print('no gx split windows (needs a mega-perf-2+ build with the verbose log)')
         return 1
