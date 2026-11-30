@@ -46,6 +46,7 @@ Budget notes (not changed):
 - **Update (12–18 ms):** the spikes are pure CPU (animation build and decompression) with no fills, so they are a game-code floor.
 - **SoulSilver:** SS has no equivalent of the B2W2 battle animation path, and no SS item found here would cheapen it.
 - **Verdict:** no safe, blind-measurable win was identified. Next step: per-phase `[PERF2]` timing inside the battle update (anim build vs logic) on hardware before choosing a target.
+- **Library optimisation (PR #36, default on since `grok/opt-libs-default`):** all game and library C used to compile at -O0. `scripts/n3ds_game_objects.py` now compiles `lib/nnsys/src/g3d`, `lib/nitro/src/fx` and `lib/nitro/src/gx` at `-O2 -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks` by default (about 94 KB less code). Opt out with `PBW2_GAME_OPT_LIBS=none` (or an empty value); the boot log line `[3DS] optimised library trees:` says which build you have. **Awaiting a hardware battle A/B** against the previous normal build: compare `[PERF] battle drawstage split` and `[PERF] battle draw stage` lines, and watch for any drawing or behaviour difference.
 
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
