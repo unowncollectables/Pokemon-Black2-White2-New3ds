@@ -71,12 +71,13 @@ DEFAULT_OPT_LIBS = ("lib/nnsys/src/g3d,lib/nitro/src/fx,lib/nitro/src/gx,"
                     "lib/nnsys/src/g2d,lib/nnsys/src/gfd,lib/spl/src")
 
 
-# Game code (src/) is a separate, opt-in list so it can be A/B tested on
-# hardware without touching the library default above (grok/field-perf-2).
-# SoulSilver builds its decompiled game code at -O2; here the default
-# stays -O0 until a hardware run says otherwise.
+# Game code (src/) is a separate list from the library default above
+# (grok/field-perf-2). SoulSilver builds its decompiled game code at -O2;
+# here src/gfl, src/field and src/system are -O2 by default (owner's call,
+# PR #40), awaiting a hardware playtest. Opt out with PBW2_GAME_OPT_SRC=none.
 #
-# PBW2_GAME_OPT_SRC unset, "", none -> DEFAULT_OPT_SRC (empty: src/ at -O0)
+# PBW2_GAME_OPT_SRC unset           -> DEFAULT_OPT_SRC ("field")
+# PBW2_GAME_OPT_SRC=none or ""      -> opt-out: src/ at -O0
 # PBW2_GAME_OPT_SRC=field           -> src/gfl,src/field,src/system
 # PBW2_GAME_OPT_SRC=a,b             -> exactly those prefixes (e.g. src/gfl)
 #
@@ -87,9 +88,9 @@ DEFAULT_OPT_LIBS = ("lib/nnsys/src/g3d,lib/nitro/src/fx,lib/nitro/src/gx,"
 # switch/flag-guarded locals or original-game bugs the decomp already marks
 # (e.g. SpawnZoneNPCByUID, BUGFIX-guarded): there the stale value read
 # differs between -O0 and -O2, as it did between builds on the DS. That is
-# why this is opt-in. Busy-wait loops in these trees all call a function
+# why a hardware playtest matters. Busy-wait loops in these trees all call a function
 # each pass, so none can be hoisted.
-DEFAULT_OPT_SRC = ""
+DEFAULT_OPT_SRC = "field"
 OPT_SRC_ALIASES = {"field": "src/gfl,src/field,src/system", "all": "src"}
 
 
