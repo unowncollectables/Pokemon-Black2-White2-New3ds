@@ -296,6 +296,33 @@ Run 32 is the first run where the lane ran: 6,797 presents from the GPU, 982 on 
 - Then the framebuffer handoff from item 3.
 - Blending (battle's veto) after those.
 
+## Mega-perf-5: the GPU compositor on screen (grok/mega-perf-5)
+
+**What it does.** Setting `gpu_compose` is now three levels (SYSTEM tab): OFF (default), CENSUS (mega-perf-1..4's measurement, unchanged) and DRAW. With DRAW, a native wide field frame (overlay 80's eligible frames: flat, wide field on, main engine on the top LCD, 3D on BG0, text BGs, ordinary OBJs, no effects/windows/brightness/mosaic/capture/extended palettes) is composed and presented on the GPU:
+
+1. **Decision on the game thread** (`render_eye_with_pica`): the 2D state is read live when the frame's 3D is submitted (`PbW2_GpuComposeBuildFrame` -> `GcFrame`: atlas + quads in compose order, BG0's place recorded). No 2D/3D pairing problem: both come from the same game-thread instant.
+2. **3D layer as a texture**: the frame's 3D renders into a 512x256 RGBA8 VRAM texture (a citro3d render target made from it, own depth/stencil) through the 400x240 viewport, instead of the wide target. *A `GX_TextureCopy` of the wide target was tried first; Azahar scrambles it, so it could not be verified off hardware.*
+3. **Compose pass** (`gc_emit`, same C3D frame): into a 240x400 rotated target: backdrop clear; quads behind BG0, scaled 5:4 into the centre (scissored to the 320 centre columns); the 3D texture 1:1 over all 400 columns (alpha test > 3, premultiplied over); the front quads. Then one display transfer to a linear RGB5A1 output in framebuffer layout. **No 3D readback, no CPU convert** for that frame.
+4. **Present**: if the published frame is GPU-composed and a finished output exists, `PbW2_ComposeMainScreen` skips the main-engine compose and `draw_gc_top` copies the output into the framebuffer with a per-word 5551->565 conversion (96,000 words). Otherwise the CPU path runs (3D at most one publish stale).
+5. **Reused 3D frames** (identical triangles) re-compose the current 2D over the held texture (`PbW2_PicaGcRecompose`); if the frame is not eligible any more, the reuse is declined and the frame renders normally.
+6. **Partial 3D alpha** (translucent polygons, fractional texels, translucent clear) keeps the frame on the CPU (`cpu because: 3d-translucent`): the GPU's 8-bit "over" differs from the CPU's RGB565 one by up to 2 levels (measured below).
+
+**Not done, on purpose:**
+- *The screen-swap move* (rendering straight into the LCD framebuffer): the present thread owns the framebuffers and their swap; the game thread cannot write them without racing it. The present-side copy is the sound version.
+- Blending/fades, affine OBJs, stereo, the bottom LCD and the 256-wide non-native path: all stay on the CPU.
+- Dispatch cuts that need Run 33's numbers.
+
+**Proof (test-g3, Azahar), all exact unless stated:**
+- `GPU compose OBJs vs CPU`: 48 random OBJ-only states (1D/2D mapping, 32/64-byte boundaries, 4/8 bpp, all shapes/sizes, flips, palettes, wrapped positions, random priorities); 7,719 OBJ quads; 272,330 OBJ pixels; all 49,152 pixels per frame equal to `PbW2_ComposeScreens`.
+- `GPU compose native frame vs CPU`: 12 random native frames (random text BG1 + OBJs at random priorities against the 3D layer's priority, three opaque 3D triangles reaching both margins). The GPU picture is taken the way present takes it (`PbW2_ComposeGcTop`) and converted like `draw_gc_top`; the reference is the shipping CPU native top (readback + `compose_engine`). **12 frames + 12 recomposed (reused-3D, BG scrolled) frames: all 400x240 pixels equal.**
+- Mutation: a one-pixel BG scroll between the GPU frame and the reference is caught in 12/12.
+- Blending stage (measured): forcing translucent 3D (polygon alpha 15) through the GPU path: 124,588 pixels differ over 12 frames, max 2 levels per 565 channel. Hence the CPU gate.
+- Pre-existing: `PICA texture eviction re-init` fails on main 060b689d14 as well (same emulator run), not touched here.
+
+**Budgets:** allocated only on the first DRAW frame, behind a gate like gpu_present's (the texture cache's unused budget, the wide buffers and 1 MiB must still fit): linear ~1.2 MiB (atlas 256 KiB, vertices ~384 KiB, three outputs 562.5 KiB), VRAM ~1.4 MiB (3D texture 512 KiB + its depth/stencil 512 KiB + the 375 KiB target). OFF and CENSUS allocate nothing. The game thread adds the frame build (logged as `build avg` us) and the compose draw calls; it drops the readback's invalidate+convert (Run 32: ~4,960 us) and the present drops the main-engine compose (Run 32: compose ~6.2-7 ms) on those frames. Hardware numbers are Run 34's job.
+
+**Logs:** `[GPUC] draw (overlay N): B/A native frames GPU-composed (build avg U us); presents shown=S fresh=F cpu-fallback=C; cpu because: ...` every 240 asks; reasons `present` (stereo / wide field off / level), `blank`, `bottom-lcd`, `no-3d`, `subset`, `non-text-bg`, `atlas-full`, `sharp-text` (a text tile while sharp text is on), `3d-translucent`. `[GPUC] draw: buffers allocated` / `declined` once.
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.

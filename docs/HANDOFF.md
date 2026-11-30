@@ -21,6 +21,12 @@ Mega-perf-4: gx_fast also caches strip vertices' screen transforms;
 decode/dispatch); `PbW2_PicaGcCompose` is the compositor's PICA pass for
 text BGs (test-g3 only). gpu_present costs more than the tiled CPU scaler
 and cannot skip compose/readback; keep it off (catalogue "Mega-perf-4").
+Mega-perf-5: `gpu_compose` is now OFF / CENSUS / DRAW (SYSTEM tab, default
+OFF). DRAW composes eligible flat wide-field native frames on the GPU
+(3D rendered into a texture, BG/OBJ atlas quads, margins) and skips that
+frame's 3D readback and the present's main-engine compose; anything else
+stays on the CPU. `[GPUC] draw (overlay N): built/asked ... cpu because:`
+every 240 asks says why. Proof: test-g3 "GPU compose native frame vs CPU".
 GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
 int64->float, lighting memo, clip cache on RESTORE, material memo,
 whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and

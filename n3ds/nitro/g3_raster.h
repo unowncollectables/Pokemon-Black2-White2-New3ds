@@ -31,6 +31,11 @@ bool PbW2_G3WideEnabled(void);
 /* The published frame's shape, for compose-time decisions. */
 bool PbW2_G3PublishedWide(void);
 bool PbW2_G3PublishedNative(void);
+/* Whether the published frame was composed on the GPU (gpu_compose =
+ * draw, grok/mega-perf-5): its picture is the GPU compositor's output
+ * (PbW2_GcNewestDone), and the published 3D image is the last one
+ * read back. */
+bool PbW2_G3PublishedGc(void);
 
 void PbW2_G3RasterReset(void);
 /* A new G3D system (zone/scene transition): drop the PICA texture cache

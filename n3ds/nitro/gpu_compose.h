@@ -1,18 +1,44 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* GPU 2D compositor, stage 0: eligibility census only (grok/mega-perf).
- * Port target: SoulSilver/Platinum 3DS platform/gpucomp.c (GPL-3.0,
- * unowncollectables/soulsilver3ds and 3ds-platinum). Setting gpu_compose
- * (SYSTEM tab, default off). Nothing here draws or changes a pixel. */
+/* GPU 2D compositor. Stage 0 (grok/mega-perf): eligibility census.
+ * Stage 2 (grok/mega-perf-5): eligible native field frames composed
+ * and presented on the GPU (gc_atlas.h, g3_pica.c). Port target:
+ * SoulSilver/Platinum 3DS platform/gpucomp.c (GPL-3.0,
+ * unowncollectables/soulsilver3ds and 3ds-platinum). Setting
+ * gpu_compose (SYSTEM tab): 0 off (default), 1 census, 2 draw. */
 #pragma once
 
 #include "types.h"
 #include <stdbool.h>
 
 #if defined(PBW2_LINK_GAME)
-void PbW2_GpuComposeSetEnabled(bool enabled);
+struct GcFrame;
+
+enum { GPUC_OFF = 0, GPUC_CENSUS = 1, GPUC_DRAW = 2 };
+void PbW2_GpuComposeSetLevel(int level);
+int PbW2_GpuComposeLevel(void);
+/* The census runs at level 1 and 2. */
 bool PbW2_GpuComposeEnabled(void);
 /* Classifies one engine compose against the subset the GPU compositor
  * will handle first. regs = the engine's 0x70-byte register block,
  * oam = its 128-entry OAM copy (NULL when OBJs are off). Counts only. */
 void PbW2_GpuComposeCensus(const u8 *regs, int is_sub, const u16 *oam);
+
+/* Present thread, every present: whether the present can show a GPU
+ * composed top picture right now (draw level, flat, main engine on
+ * the top LCD, wide field on) and whether sharp text is in use (the
+ * GPU pass does not stamp native text, so a frame with glyphs stays
+ * on the CPU). Read by the game thread. */
+void PbW2_GpuComposeSetPresentState(bool allowed, bool sharpText);
+bool PbW2_GpuComposePresentAllowed(void);
+/* Game thread, for a native (400x240) GPU frame about to finish:
+ * builds *frame from the live main-engine state if the draw level is
+ * on and the frame is in the stage-2 subset. False = CPU path. */
+bool PbW2_GpuComposeBuildFrame(struct GcFrame *frame);
+/* Game thread: a native frame with partial 3D alpha, kept on the CPU
+ * compositor (counted as "3d-translucent" in the draw window line). */
+void PbW2_GpuComposeNoteTranslucent(void);
+/* Present thread: a GPU-composed picture was shown (fresh = a picture
+ * not shown before) or the present had to fall back. Counters only. */
+void PbW2_GpuComposeNoteShown(bool fresh);
+void PbW2_GpuComposeNoteFallback(void);
 #endif

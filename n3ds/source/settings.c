@@ -164,6 +164,7 @@ typedef struct {
 } RowDef;
 
 static const char *const kBoolLabels[] = { "OFF", "ON" };
+static const char *const kGpuComposeLabels[] = { "OFF", "CENSUS", "DRAW" };
 static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
 static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
 static const char *const kExportLabels[] = { "A: EXPORT", "EXPORT ON CLOSE" };
@@ -213,7 +214,7 @@ static const RowDef s_systemRows[] = {
     { "DS pitch clock (exp.)", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play sampled music notes at the DS's true sample clock (about 2 cents lower than now). Takes effect at next launch." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
-    { "GPU compositor census (exp.)", "gpu_compose", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Log which frames a future GPU 2D compositor could draw. Measurement only; the picture is unchanged." },
+    { "GPU compositor (exp.)", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
 #ifdef PBW2_GPU_GEOMETRY
@@ -380,7 +381,7 @@ static void apply_display(void) {
     PbW2_G3RasterSetParallaxEnabled((s_display & DISPLAY_STEREO_PARALLAX) != 0);
     PbW2_G3RasterSetTexStateCache(PbW2_ConfigGetBool("g3_tex_cache", false));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
-    PbW2_GpuComposeSetEnabled(PbW2_ConfigGetBool("gpu_compose", false));
+    PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 0));
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);
     PbW2_ComposeSetStereo2dMode(stereo2d);

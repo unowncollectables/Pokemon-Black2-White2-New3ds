@@ -100,6 +100,14 @@ static unsigned s_alphaRef;
 static uint64_t s_frame;
 static bool s_ready;
 static void gc_pass_free(bool deleteTarget);
+static void gc_fenced(void);
+static void gc_abandon(void);
+struct GcFrame;
+static const struct GcFrame *gc_take_armed(bool native);
+static bool gc_emit(const struct GcFrame *frame);
+static C3D_RenderTarget *gc_held_target(void);
+static int gc_queued(void);
+static void gc_note_finish(void);
 static unsigned s_options;
 enum { PICA_ENABLED = 1u << 0, PICA_SKIP_EDGES = 1u << 1, PICA_ASYNC = 1u << 2 };
 
@@ -1202,6 +1210,7 @@ static void gp_emit(void) {
 
 /* Game thread: the frame the queued set rode in has been fenced. */
 static void gp_fenced(void) {
+    gc_fenced(); /* the GPU compositor's set rode in the same frame */
     if (s_gp.queued < 0) return;
     __atomic_store_n(&s_gp.set[s_gp.queued].state, GP_DONE, __ATOMIC_RELEASE);
     s_gp.queued = -1;
@@ -1211,6 +1220,7 @@ static void gp_fenced(void) {
 /* Game thread: the frame was dropped without a fence (unparked exit
  * only) - the set's output is not trustworthy. Never reused after. */
 static void gp_abandon(void) {
+    gc_abandon();
     if (s_gp.queued < 0) return;
     s_gp.queued = -1;
     ++s_gp.dropped;
@@ -1228,15 +1238,17 @@ static void gp_abandon(void) {
 void PbW2_PicaPresentIdle(void) {
     if (!s_ready) return;
     gp_ensure();
-    if (__atomic_load_n(&s_gp.ready, __ATOMIC_ACQUIRE) != 1) return;
+    bool lane = __atomic_load_n(&s_gp.ready, __ATOMIC_ACQUIRE) == 1;
     if (s_pending.active || s_pairStage.staged) return;
     bool staged = false;
-    for (int i = 0; i < GP_SETS; ++i)
+    for (int i = 0; lane && i < GP_SETS; ++i)
         staged |= __atomic_load_n(&s_gp.set[i].state, __ATOMIC_ACQUIRE) == GP_STAGED;
-    if (!staged && s_gp.queued < 0) return;
+    /* A GPU-composed frame's set (mega-perf-5) is fenced here too, so
+     * the present can show it before the next 3D frame begins. */
+    if (!staged && s_gp.queued < 0 && gc_queued() < 0) return;
     if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return;
     gp_fenced();
-    gp_emit();
+    if (lane) gp_emit();
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     ++s_gp.idleFrames;
 }
@@ -1333,6 +1345,12 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
      * stopped before entering one. One atomic load during play. */
     Pbw2_HostParkPoint();
     u64 start = svcGetSystemTick();
+    /* GPU compositor stage 2 (setting gpu_compose = draw): a native
+     * frame the raster armed with a composed 2D frame is composed and
+     * presented on the GPU instead of being read back (see the stage-2
+     * notes at the end of this file). Taken first, so an early return
+     * below never leaves it armed; the first use allocates. */
+    const struct GcFrame *gcFrame = gc_take_armed(s_renderWidth > WIDTH && s_native != NULL);
     if (!s_batchCount) {
         s_refusal = PBW2_GPU_REFUSE_NO_BATCHES;
         return false;
@@ -1357,13 +1375,23 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
         return false;
     }
     gp_fenced();
-    C3D_RenderTarget *target = wide ? s_wideTarget : s_target;
+    C3D_RenderTarget *target = gcFrame ? gc_held_target() : wide ? s_wideTarget : s_target;
     u32 *pixels = wide ? s_widePixels : s_pixels;
     unsigned stride = wide ? LCD_WIDTH : WIDTH;
     unsigned height = s_native ? LCD_HEIGHT : HEIGHT;
     unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
     GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
     emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, 0, s_batchCount);
+    if (gcFrame && gc_emit(gcFrame)) {
+        /* No readback: the frame's picture is the composed set, DONE
+         * at the next fence; the raster publishes it as a GPU-composed
+         * frame (PbW2_PicaTakeGcFinish). */
+        gp_emit();
+        C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        gc_note_finish();
+        finish_stats(svcGetSystemTick() - start, 0, 0);
+        return true;
+    }
     /* Wide non-native frames draw only HEIGHT of the wide target's
      * LCD_HEIGHT rows; with the vertical flip the image occupies the
      * last height rows of the full transfer block, and convert_frame
@@ -1600,68 +1628,191 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
     return true;
 }
 
-/* ---- GPU compositor stage 1 pass (grok/mega-perf-4) ----
+/* ---- GPU compositor (grok/mega-perf-4 stage 1, grok/mega-perf-5 stage 2) ----
  *
- * Draws text BG layers the way SoulSilver's gpucomp.c does: decoded
+ * Draws the DS 2D layers the way SoulSilver's gpucomp.c does: decoded
  * 8x8 tiles in one atlas texture and one textured quad per visible
  * tile cell (gc_atlas.c builds both), over the backdrop, with texel 0
- * discarded by the alpha test. Colours stay exact end to end: the
- * atlas holds the compose path's RGB565 values expanded by bit
- * replication into RGBA8, the texture environment replaces, blending
- * is off, and the RGBA8 readback truncates back to RGB565, which
- * undoes the replication. Quad corners sit on whole pixels and every
- * pixel centre samples a texel centre (+-0.5 texel of margin), so
- * nearest sampling picks the CPU raster's texel.
+ * discarded by the alpha test. The atlas holds the compose path's
+ * RGB565 values expanded by bit replication into RGBA8, the texture
+ * environment replaces and blending is off, so a truncating RGBA8 ->
+ * RGB565 conversion undoes the replication exactly.
  *
- * Status: proven against compose_text_bg in the emulator (test-g3,
- * "GPU compose pass vs CPU layers"); not wired to the screen. The
- * live use needs the 3D layer as a texture (no readback) and the
- * composed picture going to the framebuffer without a CPU copy - see
- * grok-perf-catalogue.md "mega-perf-4". Game thread only, outside any
- * open frame. Buffers (256 KiB atlas + 309 KiB vertices + 192 KiB
- * readback linear, 192 KiB VRAM target) are allocated on first use and
- * freed at exit. */
-enum { GC_PASS_QUADS = 4 * GC_QUADS_MAX, GC_ATLAS_DIM = 256 };
+ * Stage 1 (PbW2_PicaGcCompose): a 256x192 test pass, read back and
+ * compared against compose_text_bg (test-g3).
+ *
+ * Stage 2 (PbW2_PicaArmGc + PbW2_PicaFinish): a native wide field
+ * frame (400x240 3D layer) composed and presented without the CPU.
+ * Inside the game thread's own C3D frame:
+ *   1. The 3D layer renders into a 512x256 RGBA8 VRAM texture (a render
+ *      target made from it, with its own depth/stencil) through a
+ *      400x240 viewport instead of into the wide target - the 3D layer
+ *      as a texture, no readback. (A GX_TextureCopy of the wide target
+ *      was tried first: Azahar scrambles it, so it cannot be verified
+ *      off hardware; render-to-texture is the standard citro3d path.)
+ *   2. Into a 240x400 RGBA8 target (the LCD's rotated layout, as the
+ *      gpu_present lane): clear to the backdrop; the quads behind BG0,
+ *      scaled 5/4 into the 320x240 centre; the 3D texture 1:1 over the
+ *      whole 400x240 (alpha test > 3, premultiplied "over" blend); the
+ *      quads in front. The 40-pixel margins get only the backdrop and
+ *      the 3D layer, like compose_engine's native loop.
+ *   3. A display transfer of that target into a linear RGB5A1 output
+ *      laid out like a top framebuffer. RGB5A1 keeps the five bits per
+ *      channel the CPU path keeps (it converts the 3D layer RGBA8 ->
+ *      RGB555 -> RGB565 with green's low bit clear); the present
+ *      thread widens it to RGB565 while copying it to the framebuffer
+ *      (PbW2_GcAcquire / Present), which is the whole present cost.
+ * The frame skips the 3D readback transfer and its CPU conversion
+ * (Run 32: ~5 ms of "invalidate+convert" per native frame on the game
+ * thread), and the present skips the CPU compose of the main engine
+ * and its native-frame loop.
+ *
+ * Exactness: quad edges sit 1/16 pixel before the 5/4-scaled DS edges,
+ * so no pixel centre lies on an edge (scaled edges fall on quarter
+ * pixels) and each output pixel is covered by the quad of the DS pixel
+ * (8x+4)/10 maps it to - the CPU loop's nearest map. Texture
+ * coordinates sample 0.1 DS pixel past that point, so a pixel centre
+ * that maps exactly onto a texel edge (every fifth one) picks the CPU
+ * map's texel with 0.1 texel of margin. The 3D texture is sampled 1:1
+ * at texel centres. Partial 3D alpha (4..254: translucent polygons)
+ * is blended by the GPU in 8 bits per channel where the CPU path
+ * blends in RGB565 (PbW2_G3Over): those pixels can differ by a level;
+ * test-g3 measures it separately ("blending stage").
+ *
+ * Ownership: the game thread does all of the above; the present thread
+ * only reads finished outputs. Three output sets: the game thread
+ * writes a set that is neither queued, nor the newest finished one,
+ * nor the one the present is reading (a Dekker handshake on
+ * reading/state). A set is DONE when the frame it rode in is fenced
+ * (gp_fenced at the next C3D_FrameBegin, or the idle frame).
+ *
+ * State: the pass overwrites only render state emit_eye re-writes per
+ * eye (as gp_emit), plus the scissor, which it disables again. Memory,
+ * allocated on first use behind a budget gate like gpu_present's:
+ * atlas 256 KiB + vertices ~384 KiB + three outputs 562.5 KiB linear,
+ * 3D texture 512 KiB + its depth 512 KiB + target 375 KiB VRAM. */
+enum {
+    GC_PASS_QUADS = GC_FRAME_QUADS + 1, /* + the 3D layer's quad */
+    GC_ATLAS_DIM = 256,
+    GCR_SETS = 3,
+    GCR_FB_W = 240,
+    GCR_FB_H = 400,
+    GC_HELD_W = 512,
+    GC_HELD_H = 256,
+};
+enum { GCR_FREE = 0, GCR_QUEUED, GCR_DONE };
 static struct {
     bool init, failed;
     C3D_Tex atlas;
-    C3D_RenderTarget *target;
     float *verts; /* x, y, s, t per vertex, six per quad */
+    /* stage 1 test pass only */
+    C3D_RenderTarget *target;
     u32 *pixels;
 } s_gc;
 
-static void gc_pass_free(bool deleteTarget) {
-    if (!s_gc.init) return;
-    C3D_TexDelete(&s_gc.atlas);
-    if (s_gc.target && deleteTarget) C3D_RenderTargetDelete(s_gc.target);
-    if (s_gc.verts) linearFree(s_gc.verts);
-    if (s_gc.pixels) linearFree(s_gc.pixels);
-    memset(&s_gc, 0, sizeof s_gc);
+static struct {
+    int ready; /* 0 not tried, 1 allocated, -1 declined or failed (game thread) */
+    C3D_Tex held;               /* the 3D layer: a native gc frame renders into it */
+    bool heldInit;
+    C3D_RenderTarget *heldTarget; /* held as a render target (+ its depth/stencil) */
+    C3D_RenderTarget *target;
+    int claimed;                /* set chosen when the frame was taken, -1 none */
+    struct {
+        u16 *out;
+        int state;
+        uint32_t seq;
+    } set[GCR_SETS];
+    int queued;  /* set riding in the open or last unfenced frame */
+    int reading; /* set the present thread is reading */
+    uint32_t seq;
+    const GcFrame *armed;
+    bool lastFinishGc;
+    unsigned emitted, fenced, recomposed, refused;
+} s_gcr = { .queued = -1, .reading = -1, .claimed = -1 };
+
+static C3D_RenderTarget *gc_held_target(void) {
+    return s_gcr.heldTarget;
 }
 
-static bool gc_pass_init(void) {
+static int gc_queued(void) {
+    return s_gcr.queued;
+}
+
+static void gc_note_finish(void) {
+    s_gcr.lastFinishGc = true;
+}
+
+static void gc_fenced(void) {
+    if (s_gcr.queued < 0) return;
+    __atomic_store_n(&s_gcr.set[s_gcr.queued].state, GCR_DONE, __ATOMIC_RELEASE);
+    s_gcr.queued = -1;
+    ++s_gcr.fenced;
+}
+
+static void gc_abandon(void) {
+    if (s_gcr.queued < 0) return;
+    __atomic_store_n(&s_gcr.set[s_gcr.queued].state, GCR_FREE, __ATOMIC_RELEASE);
+    s_gcr.queued = -1;
+}
+
+static void gc_core_free(void) {
+    if (!s_gc.init) return;
+    C3D_TexDelete(&s_gc.atlas);
+    if (s_gc.verts) linearFree(s_gc.verts);
+    s_gc.verts = NULL;
+    s_gc.init = false;
+}
+
+static void gc_pass_free(bool deleteTarget) {
+    if (s_gc.target && deleteTarget) C3D_RenderTargetDelete(s_gc.target);
+    s_gc.target = NULL;
+    if (s_gc.pixels) linearFree(s_gc.pixels);
+    s_gc.pixels = NULL;
+    for (unsigned i = 0; i < GCR_SETS; ++i) {
+        if (s_gcr.set[i].out) linearFree(s_gcr.set[i].out);
+        s_gcr.set[i].out = NULL;
+    }
+    if (s_gcr.heldTarget && deleteTarget) C3D_RenderTargetDelete(s_gcr.heldTarget);
+    s_gcr.heldTarget = NULL;
+    if (s_gcr.heldInit) C3D_TexDelete(&s_gcr.held);
+    s_gcr.heldInit = false;
+    if (s_gcr.target && deleteTarget) C3D_RenderTargetDelete(s_gcr.target);
+    s_gcr.target = NULL;
+    s_gcr.queued = -1;
+    if (s_gcr.ready == 1) s_gcr.ready = 0;
+    gc_core_free();
+}
+
+/* The atlas and vertex buffer, shared by both stages. */
+static bool gc_core_init(void) {
     if (s_gc.init) return true;
     if (s_gc.failed || !s_ready) return false;
     s_gc.verts = linearAlloc(GC_PASS_QUADS * 6 * 4 * sizeof(float));
+    if (s_gc.verts && C3D_TexInit(&s_gc.atlas, GC_ATLAS_DIM, GC_ATLAS_DIM, GPU_RGBA8)) {
+        C3D_TexSetFilter(&s_gc.atlas, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&s_gc.atlas, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        s_gc.init = true;
+        return true;
+    }
+    /* C3D_TexDelete on a failed init is not safe: free by hand. */
+    if (s_gc.verts) linearFree(s_gc.verts);
+    s_gc.verts = NULL;
+    s_gc.failed = true;
+    Log_Line("GPUC", "compose pass: allocation failed (linear free %u KiB)", (unsigned)(linearSpaceFree() / 1024));
+    return false;
+}
+
+static bool gc_pass_init(void) {
+    if (!gc_core_init()) return false;
+    if (s_gc.target) return true;
     s_gc.pixels = linearAlloc(WIDTH * HEIGHT * sizeof(u32));
-    bool tex = s_gc.verts && s_gc.pixels && C3D_TexInit(&s_gc.atlas, GC_ATLAS_DIM, GC_ATLAS_DIM, GPU_RGBA8);
-    if (tex) s_gc.target = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, -1);
-    s_gc.init = true;
-    if (!tex || !s_gc.target) {
-        if (!tex) {
-            /* C3D_TexDelete on a failed init is not safe: free by hand. */
-            if (s_gc.verts) linearFree(s_gc.verts);
-            if (s_gc.pixels) linearFree(s_gc.pixels);
-            memset(&s_gc, 0, sizeof s_gc);
-        } else {
-            gc_pass_free(true);
-        }
-        s_gc.failed = true;
-        Log_Line("GPUC", "compose pass: allocation failed (linear free %u KiB)", (unsigned)(linearSpaceFree() / 1024));
+    if (s_gc.pixels) s_gc.target = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, -1);
+    if (!s_gc.target) {
+        if (s_gc.pixels) linearFree(s_gc.pixels);
+        s_gc.pixels = NULL;
+        Log_Line("GPUC", "compose test pass: allocation failed");
         return false;
     }
-    C3D_TexSetFilter(&s_gc.atlas, GPU_NEAREST, GPU_NEAREST);
-    C3D_TexSetWrap(&s_gc.atlas, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     return true;
 }
 
@@ -1675,53 +1826,42 @@ static u32 gc_rgba(u16 c, bool opaque) {
  * PbW2_PicaUpload's walk writes: block rows from the bottom, Morton
  * order inside a block, each block row flipped. */
 static void gc_fill_atlas(const GcAtlas *atlas) {
+    static u8 s_morton[64];
+    if (!s_morton[1]) {
+        for (unsigned m = 0; m < 64; ++m) {
+            unsigned dx = (m & 1) | ((m >> 1) & 2) | ((m >> 2) & 4);
+            unsigned dy = ((m >> 1) & 1) | ((m >> 2) & 2) | ((m >> 3) & 4);
+            s_morton[m] = (u8)((7 - dy) * 8 + dx);
+        }
+    }
     u32 *data = s_gc.atlas.data;
     for (unsigned slot = 0; slot < atlas->used; ++slot) {
         const GcTile *tile = &atlas->tiles[slot];
         unsigned bx = slot % (GC_ATLAS_DIM / 8), by = slot / (GC_ATLAS_DIM / 8);
         u32 *block = data + ((GC_ATLAS_DIM / 8 - 1 - by) * (GC_ATLAS_DIM / 8) + bx) * 64;
         for (unsigned m = 0; m < 64; ++m) {
-            unsigned dx = (m & 1) | ((m >> 1) & 2) | ((m >> 2) & 4);
-            unsigned dy = ((m >> 1) & 1) | ((m >> 2) & 2) | ((m >> 3) & 4);
-            unsigned i = (7 - dy) * 8 + dx;
+            unsigned i = s_morton[m];
             block[m] = gc_rgba(tile->texel[i], (tile->opaque >> i) & 1);
         }
     }
-    C3D_TexFlush(&s_gc.atlas);
+    /* Slot rows fill the texture from its end (block row 31 first). */
+    if (atlas->used) {
+        unsigned rows = (atlas->used + 31) / 32;
+        size_t first = (size_t)(GC_ATLAS_DIM / 8 - rows) * (GC_ATLAS_DIM / 8) * 64;
+        GSPGPU_FlushDataCache(data + first, (size_t)rows * (GC_ATLAS_DIM / 8) * 64 * sizeof(u32));
+    }
 }
 
-bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned count, uint16_t backdrop,
-                        uint16_t *out) {
-    if (count > GC_PASS_QUADS || atlas->used > (GC_ATLAS_DIM / 8) * (GC_ATLAS_DIM / 8)) return false;
-    if (s_pending.active || s_pairStage.staged) return false;
-    if (!gc_pass_init()) return false;
-    gc_fill_atlas(atlas);
-    float *v = s_gc.verts;
+static void gc_quad_uv(const GcQuad *quad, float *u0, float *u1, float *t0, float *t1) {
     const float inv = 1.0f / GC_ATLAS_DIM;
-    for (unsigned q = 0; q < count; ++q) {
-        const GcQuad *quad = &quads[q];
-        unsigned slot = quad->slot;
-        float u0 = (float)((slot % 32) * 8 + (quad->hflip ? 8 : 0)) * inv;
-        float u1 = (float)((slot % 32) * 8 + (quad->hflip ? 0 : 8)) * inv;
-        float t0 = (float)((slot / 32) * 8 + (quad->vflip ? 8 : 0)) * inv;
-        float t1 = (float)((slot / 32) * 8 + (quad->vflip ? 0 : 8)) * inv;
-        /* Clip space as the 3D layer's: x / 128 - 1, y / 96 - 1 (DS
-         * rows downward; the flipped readback restores the order). */
-        float x0 = quad->x / 128.0f - 1.0f, x1 = (quad->x + 8) / 128.0f - 1.0f;
-        float y0 = quad->y / 96.0f - 1.0f, y1 = (quad->y + 8) / 96.0f - 1.0f;
-        const float corner[6][4] = {
-            {x0, y0, u0, t0}, {x1, y0, u1, t0}, {x0, y1, u0, t1},
-            {x0, y1, u0, t1}, {x1, y0, u1, t0}, {x1, y1, u1, t1},
-        };
-        memcpy(v, corner, sizeof corner);
-        v += 24;
-    }
-    GSPGPU_FlushDataCache(s_gc.verts, count * 6 * 4 * sizeof(float));
-    if (!C3D_FrameBegin(0)) return false;
-    u32 clear = gc_rgba(backdrop, true);
-    C3D_RenderTargetClear(s_gc.target, C3D_CLEAR_COLOR, clear, 0);
-    C3D_FrameDrawOn(s_gc.target);
-    C3D_SetViewport(0, 0, WIDTH, HEIGHT);
+    unsigned slot = quad->slot;
+    *u0 = (float)((slot % 32) * 8 + (quad->hflip ? 8 : 0)) * inv;
+    *u1 = (float)((slot % 32) * 8 + (quad->hflip ? 0 : 8)) * inv;
+    *t0 = (float)((slot / 32) * 8 + (quad->vflip ? 8 : 0)) * inv;
+    *t1 = (float)((slot / 32) * 8 + (quad->vflip ? 0 : 8)) * inv;
+}
+
+static void gc_bind_pass_state(void) {
     C3D_BindProgram(&s_program);
     C3D_AttrInfo *attrs = C3D_GetAttrInfo();
     AttrInfo_Init(attrs);
@@ -1742,6 +1882,38 @@ bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned coun
     C3D_TexEnvInit(env);
     C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
     C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+}
+
+bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned count, uint16_t backdrop,
+                        uint16_t *out) {
+    if (count > GC_PASS_QUADS || atlas->used > (GC_ATLAS_DIM / 8) * (GC_ATLAS_DIM / 8)) return false;
+    if (s_pending.active || s_pairStage.staged) return false;
+    if (!gc_pass_init()) return false;
+    gc_fill_atlas(atlas);
+    float *v = s_gc.verts;
+    for (unsigned q = 0; q < count; ++q) {
+        const GcQuad *quad = &quads[q];
+        float u0, u1, t0, t1;
+        gc_quad_uv(quad, &u0, &u1, &t0, &t1);
+        /* Clip space as the 3D layer's: x / 128 - 1, y / 96 - 1 (DS
+         * rows downward; the flipped readback restores the order). */
+        float x0 = quad->x / 128.0f - 1.0f, x1 = (quad->x + 8) / 128.0f - 1.0f;
+        float y0 = quad->y / 96.0f - 1.0f, y1 = (quad->y + 8) / 96.0f - 1.0f;
+        const float corner[6][4] = {
+            {x0, y0, u0, t0}, {x1, y0, u1, t0}, {x0, y1, u0, t1},
+            {x0, y1, u0, t1}, {x1, y0, u1, t0}, {x1, y1, u1, t1},
+        };
+        memcpy(v, corner, sizeof corner);
+        v += 24;
+    }
+    GSPGPU_FlushDataCache(s_gc.verts, count * 6 * 4 * sizeof(float));
+    if (!C3D_FrameBegin(0)) return false;
+    gp_fenced();
+    u32 clear = gc_rgba(backdrop, true);
+    C3D_RenderTargetClear(s_gc.target, C3D_CLEAR_COLOR, clear, 0);
+    C3D_FrameDrawOn(s_gc.target);
+    C3D_SetViewport(0, 0, WIDTH, HEIGHT);
+    gc_bind_pass_state();
     C3D_TexBind(0, &s_gc.atlas);
     if (count) C3D_DrawArrays(GPU_TRIANGLES, 0, count * 6);
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
@@ -1752,6 +1924,7 @@ bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned coun
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     /* The next frame's begin waits for this one, transfer included. */
     if (!C3D_FrameBegin(0)) return false;
+    gp_fenced();
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     GSPGPU_InvalidateDataCache(s_gc.pixels, WIDTH * HEIGHT * sizeof(u32));
     for (unsigned i = 0; i < WIDTH * HEIGHT; ++i) {
@@ -1760,3 +1933,282 @@ bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned coun
     }
     return true;
 }
+
+/* ---- Stage 2 ---- */
+
+/* Game thread, outside any frame. Budget gate as gp_ensure's: the
+ * texture cache's unused budget, the wide buffers not yet allocated
+ * and a 1 MiB margin must still fit in linear memory after the lane,
+ * and the wide targets not yet created plus 512 KiB in VRAM. */
+static bool gcr_ensure(void) {
+    if (s_gcr.ready) return s_gcr.ready == 1;
+    enum { WIDE_READBACK = LCD_WIDTH * LCD_HEIGHT * 4, WIDE_TARGET_VRAM = LCD_WIDTH * LCD_HEIGHT * 8 };
+    size_t laneLinear = (size_t)GCR_SETS * GCR_FB_W * GCR_FB_H * sizeof(u16) +
+                        (s_gc.init ? 0 : (size_t)GC_ATLAS_DIM * GC_ATLAS_DIM * 4 + (size_t)GC_PASS_QUADS * 96) +
+                        64 * 1024;
+    size_t laneVram = (size_t)GC_HELD_W * GC_HELD_H * 8 + (size_t)GCR_FB_W * GCR_FB_H * 4;
+    size_t texReserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
+    size_t wideLinear = (s_widePixels ? 0 : WIDE_READBACK) +
+                        (s_widePixelsRight || s_widePairUnavailable ? 0 : WIDE_READBACK);
+    size_t wideVram = (s_wideTarget ? 0 : WIDE_TARGET_VRAM) +
+                      (s_wideTargetRight || s_widePairUnavailable ? 0 : WIDE_TARGET_VRAM);
+    size_t linFree = linearSpaceFree(), vramFree = vramSpaceFree();
+    size_t linNeed = laneLinear + texReserve + wideLinear + 1024 * 1024;
+    size_t vramNeed = laneVram + wideVram + 512 * 1024;
+    if (linFree < linNeed || vramFree < vramNeed) {
+        s_gcr.ready = -1;
+        Log_Line("GPUC", "draw: declined, not enough memory beside the 3D path (linear free %u KiB, needs %u; "
+                         "vram free %u KiB, needs %u); the CPU compositor carries on",
+                 (unsigned)(linFree / 1024), (unsigned)(linNeed / 1024), (unsigned)(vramFree / 1024),
+                 (unsigned)(vramNeed / 1024));
+        return false;
+    }
+    unsigned before = (unsigned)(linFree / 1024);
+    bool ok = gc_core_init();
+    for (unsigned i = 0; i < GCR_SETS && ok; ++i) {
+        s_gcr.set[i].out = linearAlloc(GCR_FB_W * GCR_FB_H * sizeof(u16));
+        s_gcr.set[i].state = GCR_FREE;
+        ok = s_gcr.set[i].out != NULL;
+    }
+    if (ok) ok = s_gcr.heldInit = C3D_TexInitVRAM(&s_gcr.held, GC_HELD_W, GC_HELD_H, GPU_RGBA8);
+    if (ok) {
+        s_gcr.heldTarget = C3D_RenderTargetCreateFromTex(&s_gcr.held, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+        ok = s_gcr.heldTarget != NULL;
+    }
+    if (ok) {
+        s_gcr.target = C3D_RenderTargetCreate(GCR_FB_W, GCR_FB_H, GPU_RB_RGBA8, -1);
+        ok = s_gcr.target != NULL;
+    }
+    if (!ok) {
+        for (unsigned i = 0; i < GCR_SETS; ++i) {
+            if (s_gcr.set[i].out) linearFree(s_gcr.set[i].out);
+            s_gcr.set[i].out = NULL;
+        }
+        if (s_gcr.target) C3D_RenderTargetDelete(s_gcr.target);
+        s_gcr.target = NULL;
+        if (s_gcr.heldTarget) C3D_RenderTargetDelete(s_gcr.heldTarget);
+        s_gcr.heldTarget = NULL;
+        if (s_gcr.heldInit) C3D_TexDelete(&s_gcr.held);
+        s_gcr.heldInit = false;
+        s_gcr.ready = -1;
+        Log_Line("GPUC", "draw: allocation failed (linear free %u KiB); the CPU compositor carries on", before);
+        return false;
+    }
+    C3D_TexSetFilter(&s_gcr.held, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&s_gcr.held, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    s_gcr.queued = -1;
+    __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
+    s_gcr.ready = 1;
+    Log_Line("GPUC", "draw: buffers allocated (linear free %u KiB -> %u KiB, vram free %u KiB)", before,
+             (unsigned)(linearSpaceFree() / 1024), (unsigned)(vramSpaceFree() / 1024));
+    return true;
+}
+
+static int gcr_newest_done(void) {
+    int best = -1;
+    for (int i = 0; i < GCR_SETS; ++i) {
+        if (__atomic_load_n(&s_gcr.set[i].state, __ATOMIC_ACQUIRE) != GCR_DONE) continue;
+        if (best < 0 || (int32_t)(s_gcr.set[i].seq - s_gcr.set[best].seq) > 0) best = i;
+    }
+    return best;
+}
+
+/* Game thread: a set to write - not queued, not the newest finished
+ * one (it stays showable), not the one the present is reading. */
+static int gcr_claim(void) {
+    int newest = gcr_newest_done();
+    for (int i = 0; i < GCR_SETS; ++i) {
+        if (i == newest || i == s_gcr.queued) continue;
+        __atomic_store_n(&s_gcr.set[i].state, GCR_FREE, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&s_gcr.reading, __ATOMIC_SEQ_CST) == i) continue;
+        return i;
+    }
+    return -1;
+}
+
+/* Landscape (X, Y) on the 400x240 LCD -> the rotated target's clip
+ * space: clip (1 - 2Y/240, 2X/400 - 1), so the output transfer lands
+ * landscape column X at framebuffer column X (test-g3 checks it). */
+static inline void gc_clip(float x, float y, float *cx, float *cy) {
+    *cx = 1.0f - 2.0f * y / GCR_FB_W;
+    *cy = 2.0f * x / GCR_FB_H - 1.0f;
+}
+
+/* The frame's vertices: its quads scaled into the native centre, then
+ * the 3D layer's quad. */
+static void gc_build_vertices(const GcFrame *frame) {
+    float *v = s_gc.verts;
+    const float scale = 1.25f, edge = 1.0f / 16.0f, bias = 0.1f / GC_ATLAS_DIM;
+    for (unsigned q = 0; q < frame->count; ++q) {
+        const GcQuad *quad = &frame->quads[q];
+        float u0, u1, t0, t1;
+        gc_quad_uv(quad, &u0, &u1, &t0, &t1);
+        /* The sampling point runs 0.1 DS pixel ahead along each axis
+         * in DS order; for a flipped quad that is backwards in s or t. */
+        float du = quad->hflip ? -bias : bias, dt = quad->vflip ? -bias : bias;
+        /* Corners at the scaled DS edges minus 1/16 pixel; the texture
+         * coordinate there is the DS position at that point (+0.1):
+         * -1/16 pixel is -0.05 DS pixel, so the corner samples the
+         * tile edge + 0.05 DS pixel along the quad's direction. */
+        float shift = (edge / scale) / GC_ATLAS_DIM;
+        float su = quad->hflip ? shift : -shift, st = quad->vflip ? shift : -shift;
+        float X0 = 40.0f + scale * quad->x - edge, X1 = X0 + 8.0f * scale;
+        float Y0 = scale * quad->y - edge, Y1 = Y0 + 8.0f * scale;
+        float a0 = u0 + su + du, a1 = u1 + su + du, b0 = t0 + st + dt, b1 = t1 + st + dt;
+        float c[4][2];
+        gc_clip(X0, Y0, &c[0][0], &c[0][1]);
+        gc_clip(X1, Y0, &c[1][0], &c[1][1]);
+        gc_clip(X0, Y1, &c[2][0], &c[2][1]);
+        gc_clip(X1, Y1, &c[3][0], &c[3][1]);
+        const float corner[6][4] = {
+            {c[0][0], c[0][1], a0, b0}, {c[1][0], c[1][1], a1, b0}, {c[2][0], c[2][1], a0, b1},
+            {c[2][0], c[2][1], a0, b1}, {c[1][0], c[1][1], a1, b0}, {c[3][0], c[3][1], a1, b1},
+        };
+        memcpy(v, corner, sizeof corner);
+        v += 24;
+    }
+    /* The 3D layer: rendered into the held texture with a 400x240
+     * viewport at the window origin, so it fills t in [0, 240/256]
+     * (memory starts at high t; window row y is texture row y);
+     * native row Y is window row Y (test-g3 checks it). */
+    {
+        float c[4][2];
+        gc_clip(0.0f, 0.0f, &c[0][0], &c[0][1]);
+        gc_clip(400.0f, 0.0f, &c[1][0], &c[1][1]);
+        gc_clip(0.0f, 240.0f, &c[2][0], &c[2][1]);
+        gc_clip(400.0f, 240.0f, &c[3][0], &c[3][1]);
+        const float s1 = 400.0f / GC_HELD_W;
+        const float tTop = 0.0f, tBot = (float)LCD_HEIGHT / GC_HELD_H;
+        const float corner[6][4] = {
+            {c[0][0], c[0][1], 0.0f, tTop}, {c[1][0], c[1][1], s1, tTop}, {c[2][0], c[2][1], 0.0f, tBot},
+            {c[2][0], c[2][1], 0.0f, tBot}, {c[1][0], c[1][1], s1, tTop}, {c[3][0], c[3][1], s1, tBot},
+        };
+        memcpy(v, corner, sizeof corner);
+    }
+    GSPGPU_FlushDataCache(s_gc.verts, (frame->count + 1) * 6 * 4 * sizeof(float));
+}
+
+/* Inside an open frame, after the 3D layer is in the held texture
+ * (emit_eye drew this frame's layer there, or a reused 3D frame
+ * re-composes over the last one). Queues the set claimed when the
+ * frame was taken (or claims one). */
+static bool gc_emit(const GcFrame *frame) {
+    int set = s_gcr.claimed >= 0 ? s_gcr.claimed : gcr_claim();
+    s_gcr.claimed = -1;
+    if (set < 0) return false;
+    gc_fill_atlas(&frame->atlas);
+    gc_build_vertices(frame);
+    C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_COLOR, gc_rgba(frame->backdrop, true), 0);
+    C3D_FrameDrawOn(s_gcr.target);
+    C3D_SetViewport(0, 0, GCR_FB_W, GCR_FB_H);
+    gc_bind_pass_state();
+    /* The DS picture occupies the 320 centre columns: landscape X in
+     * [40, 360) is target row 399 - X, rows [40, 360). */
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+    C3D_TexBind(0, &s_gc.atlas);
+    if (frame->backCount) C3D_DrawArrays(GPU_TRIANGLES, 0, frame->backCount * 6);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_TexBind(0, &s_gcr.held);
+    /* compose_engine: a 3D pixel shows when its alpha is above 3 (the
+     * readback's validity bit), "over" the layers behind it with its
+     * premultiplied colour. */
+    C3D_AlphaTest(true, GPU_GREATER, 3);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, 6);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    if (frame->count > frame->backCount) {
+        C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+        C3D_TexBind(0, &s_gc.atlas);
+        C3D_DrawArrays(GPU_TRIANGLES, frame->backCount * 6, (frame->count - frame->backCount) * 6);
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    }
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer((u32 *)s_gcr.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
+                       (u32 *)s_gcr.set[set].out, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
+                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
+    s_gcr.set[set].seq = ++s_gcr.seq;
+    __atomic_store_n(&s_gcr.set[set].state, GCR_QUEUED, __ATOMIC_RELEASE);
+    s_gcr.queued = set;
+    ++s_gcr.emitted;
+    return true;
+}
+
+void PbW2_PicaArmGc(const GcFrame *frame) {
+    s_gcr.armed = frame;
+}
+
+bool PbW2_PicaTakeGcFinish(void) {
+    bool gc = s_gcr.lastFinishGc;
+    s_gcr.lastFinishGc = false;
+    return gc;
+}
+
+/* PbW2_PicaFinish's stage-2 decision, before its FrameBegin: the armed
+ * frame is taken only for a native frame with the lane allocated and
+ * no set already riding an unfenced frame. */
+static const GcFrame *gc_take_armed(bool native) {
+    const GcFrame *frame = s_gcr.armed;
+    s_gcr.armed = NULL;
+    if (!frame || !native) return NULL;
+    if (!gcr_ensure()) {
+        ++s_gcr.refused;
+        return NULL;
+    }
+    /* The set is chosen now: once the 3D layer is drawn into the held
+     * texture, the frame has no readback to fall back on. */
+    s_gcr.claimed = gcr_claim();
+    if (s_gcr.claimed < 0) {
+        ++s_gcr.refused;
+        return NULL;
+    }
+    return frame;
+}
+
+bool PbW2_PicaGcRecompose(const GcFrame *frame) {
+    if (s_gcr.ready != 1 || s_pending.active || s_pairStage.staged) return false;
+    if (!C3D_FrameBegin(0)) return false;
+    gp_fenced();
+    bool ok = gc_emit(frame);
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    if (ok) ++s_gcr.recomposed;
+    return ok;
+}
+
+int PbW2_GcNewestDone(uint32_t *seq) {
+    if (__atomic_load_n(&s_gcr.ready, __ATOMIC_ACQUIRE) != 1) return -1;
+    int set = gcr_newest_done();
+    if (set >= 0) *seq = s_gcr.set[set].seq;
+    return set;
+}
+
+const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
+    if (set < 0 || set >= GCR_SETS) return NULL;
+    __atomic_store_n(&s_gcr.reading, set, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_gcr.set[set].state, __ATOMIC_SEQ_CST) != GCR_DONE || s_gcr.set[set].seq != seq) {
+        __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    GSPGPU_InvalidateDataCache(s_gcr.set[set].out, GCR_FB_W * GCR_FB_H * sizeof(u16));
+    return s_gcr.set[set].out;
+}
+
+void PbW2_GcRelease(void) {
+    __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
+}
+
+void PbW2_GcCounters(unsigned *emitted, unsigned *fenced, unsigned *recomposed, unsigned *refused) {
+    *emitted = s_gcr.emitted;
+    *fenced = s_gcr.fenced;
+    *recomposed = s_gcr.recomposed;
+    *refused = s_gcr.refused;
+}
+
+#ifdef PBW2_G3_SELFCHECK
+/* test-g3 failure evidence: the held 3D texture and the 3D target. */
+void PbW2_GcDebugBuffers(const void **held, const void **target3d) {
+    *held = s_gcr.heldInit ? s_gcr.held.data : NULL;
+    *target3d = s_wideTarget ? s_wideTarget->frameBuf.colorBuf : NULL;
+}
+#endif

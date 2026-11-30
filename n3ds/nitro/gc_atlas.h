@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* GPU 2D compositor, stage 1 groundwork (grok/mega-perf-3): the tile
- * atlas and quad builder for text BG layers, CPU side only. Nothing
- * here draws to the screen and no setting turns it on; the gpu_compose
- * setting is still the stage-0 census. The design follows SoulSilver's
+ * atlas and quad builder for text BG layers (OBJs since mega-perf-5),
+ * CPU side only; g3_pica.c draws the quads. The design follows SoulSilver's
  * gpucomp.c (GPL-3.0-or-later,
  * unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds), which draws
  * BG layers as one textured quad per 8x8 tile cell from a decoded-tile
@@ -14,9 +13,11 @@
  * data), turns every text BG into quads with PbW2_GcBuildTextBg, draws
  * them with PbW2_GcRasterQuads (what the GPU pass will do: nearest
  * sampling, texel 0 transparent) and requires the exact pixels
- * compose_text_bg produces for the same layer. Stage 1 proper (the
- * game-thread draw into the gpu_present target, its own toggle level)
- * builds on this. */
+ * compose_text_bg produces for the same layer.
+ *
+ * Status (grok/mega-perf-5): OBJ quads (PbW2_GcBuildObjs) and whole
+ * frames (GcFrame, built by gpu_compose.c in compose order) feed the
+ * stage-2 GPU pass in g3_pica.c, on screen with gpu_compose = DRAW. */
 #pragma once
 
 #include "types.h"
@@ -32,9 +33,34 @@ typedef struct {
     unsigned pw, ph;  /* map size in tiles (32 or 64) */
     unsigned hofs, vofs;
     bool indexed256;
+    /* Sharp-text check (mega-perf-5): when set, every tile the build
+     * decodes is looked up in game_text's glyph records (the live
+     * address of the same tile, as compose_text_bg passes it) and a
+     * hit sets the atlas's text flag - the CPU path would stamp that
+     * tile at native resolution, which the GPU pass does not do. */
+    const u8 *liveChars;
 } GcTextBg;
 
-enum { GC_ATLAS_SLOTS = 1024, GC_QUADS_MAX = 33 * 25 };
+/* The OBJ inputs draw_obj_layer reads (ds2d_compose.c fills it through
+ * PbW2_ComposeObjSource): an OAM copy, the engine's OBJ VRAM window
+ * (addresses wrap at 256 KiB like the CPU path's & 0x3ffff), the OBJ
+ * palette in RGB565 and the character mapping. */
+typedef struct {
+    u16 oam[128 * 4];
+    const u8 *vram;
+    u16 colors[256];
+    bool oneDimensional;
+    unsigned tileShift;
+} GcObjScene;
+
+enum {
+    GC_ATLAS_SLOTS = 1024,
+    GC_QUADS_MAX = 33 * 25,
+    /* One frame's quads: four BG layers plus OBJs (mega-perf-5). A
+     * frame that needs more stays on the CPU compositor. */
+    GC_FRAME_QUADS = 4096,
+    GC_HASH = 2048,
+};
 
 /* A decoded 8x8 tile: RGB565 texels and an opacity bit per texel
  * (texel index 0 is transparent). Unflipped; quads carry the flips. */
@@ -57,12 +83,38 @@ typedef struct GcAtlas {
     u8 keyPalette[GC_ATLAS_SLOTS];
     unsigned used;
     unsigned lookups, hits;
+    /* Key -> slot + 1 (0 empty), open addressing (mega-perf-5: the
+     * linear scan was fine for the test harness, not for a frame of
+     * ~3000 lookups on the game thread). */
+    u16 hash[GC_HASH];
+    /* Set when a decoded BG tile carries sharp-text glyphs (see
+     * GcTextBg.liveChars). */
+    bool text;
 } GcAtlas;
+
+/* One GPU-composed frame (mega-perf-5): the main engine's layers as
+ * atlas quads in the CPU compositor's drawing order. Quads
+ * [0, backCount) lie behind the 3D layer (BG0), [backCount, count) in
+ * front of it. Positions are DS pixels; the GPU pass scales them by
+ * 5/4 into the centre of the 400x240 native frame. */
+typedef struct GcFrame {
+    GcAtlas atlas;
+    GcQuad quads[GC_FRAME_QUADS];
+    unsigned count, backCount;
+    u16 backdrop;
+} GcFrame;
 
 void PbW2_GcAtlasReset(GcAtlas *atlas);
 /* Builds the quads for one layer into quads[]; returns their count,
  * or -1 if the atlas filled (the caller falls back to the CPU layer). */
 int PbW2_GcBuildTextBg(const GcTextBg *bg, GcAtlas *atlas, GcQuad *quads, unsigned max);
+/* Builds the quads for one OBJ priority list, in draw_obj_layer's
+ * order (descending OAM index, so the lower index lands on top), for
+ * plain OBJs only: an affine, semi-transparent, window or bitmap OBJ
+ * in the list makes it return -1, as does a full atlas or quad list.
+ * One quad per visible 8x8 tile of each OBJ, flips carried by the
+ * quad and by the tile order. */
+int PbW2_GcBuildObjs(const GcObjScene *scene, unsigned priority, GcAtlas *atlas, GcQuad *quads, unsigned max);
 /* The reference raster of a quad list onto out (256x192 RGB565). */
 void PbW2_GcRasterQuads(const GcAtlas *atlas, const GcQuad *quads, unsigned count, u16 *out);
 
@@ -72,4 +124,7 @@ void PbW2_GcRasterQuads(const GcAtlas *atlas, const GcQuad *quads, unsigned coun
  * alone for that layer onto out (no blending, no stereo split). */
 bool PbW2_ComposeTextBgSource(const u8 *regs, int is_sub, int bgIndex, GcTextBg *bg);
 void PbW2_ComposeTextBgReference(const u8 *regs, int is_sub, int bgIndex, u16 *out);
+/* Fill *scene for an engine's OBJs; false if OBJs are off or use the
+ * extended OBJ palette. */
+bool PbW2_ComposeObjSource(const u8 *regs, int is_sub, GcObjScene *scene);
 #endif
