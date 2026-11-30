@@ -5,7 +5,7 @@
 ## What SoulSilver had, what B2W2 had
 
 - **SoulSilver (`gpuscale.c`):** presents on the GPU from the same thread that renders. B2W2 can't do that directly: the game thread (core 3) owns citro3d end to end, and the present loop runs on core 0.
-- **B2W2 (Build 47), at Nate's settings (wide_field + sharp_pixels):**
+- **B2W2 (Build 47), at the usual settings (wide_field + sharp_pixels):**
   - The CPU composes the 320×192 wide picture, then a CPU loop upscales it into the rotated 400×240 framebuffer.
   - That loop is `[PRES2] leftdraw/rightdraw`: 5.3–6.1 ms per eye on hardware in Run 27, so about 11–12 ms per stereo present.
 - **Why the mutex design was rejected:** the core-0 GPU present it proposed would wait on the game thread's GPU duty, about 40% of a frame, with a worst case of about 15 ms (`grok-perf-catalogue.md`).
