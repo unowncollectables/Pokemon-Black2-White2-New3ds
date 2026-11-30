@@ -949,6 +949,44 @@ static void gp_ensure(void) {
     if (!__atomic_load_n(&s_gp.wanted, __ATOMIC_ACQUIRE)) return;
     if (__atomic_load_n(&s_gp.ready, __ATOMIC_RELAXED) != 0) return;
     unsigned before = (unsigned)(linearSpaceFree() / 1024);
+    /* Budget gate (grok/fix-gpu-present, Run 28). The lane must never
+     * take memory the 3D path is already counting on: the texture
+     * cache may grow to TEXTURE_CACHE_BYTES of linear memory, and the
+     * wide target/readback pair (left, and the right eye for stereo)
+     * is allocated lazily on first use. Run 28 allocated the lane
+     * with 16293 KiB of linear left against a 16384 KiB texture
+     * budget: once the cache filled, the wide readback and texture
+     * allocations failed and battles fell to the software rasterizer
+     * (GX swaps 0 GPU, ~5 fps) for the rest of the session. So the
+     * lane only allocates when, after it, the cache's unused budget,
+     * the not-yet-allocated wide buffers and a 1 MiB margin still fit
+     * in linear memory, and the not-yet-created wide targets plus a
+     * 512 KiB margin still fit in VRAM. Otherwise it is declined for
+     * the boot and the CPU path draws every top picture. */
+    {
+        enum { WIDE_READBACK = LCD_WIDTH * LCD_HEIGHT * 4, WIDE_TARGET_VRAM = LCD_WIDTH * LCD_HEIGHT * 8 };
+        size_t laneLinear = (size_t)GP_SETS * 2 * (GP_STAGE_W * GP_SRC_H + GP_FB_W * GP_FB_H) * sizeof(u16) +
+                            (size_t)GP_SETS * 6 * sizeof(PicaVertex) + 64 * 1024;
+        size_t laneVram = (size_t)GP_STAGE_W * 256 * sizeof(u16) + (size_t)GP_FB_W * GP_FB_H * sizeof(u16);
+        size_t texReserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
+        size_t wideLinear = (s_widePixels ? 0 : WIDE_READBACK) +
+                            (s_widePixelsRight || s_widePairUnavailable ? 0 : WIDE_READBACK);
+        size_t wideVram = (s_wideTarget ? 0 : WIDE_TARGET_VRAM) +
+                          (s_wideTargetRight || s_widePairUnavailable ? 0 : WIDE_TARGET_VRAM);
+        size_t linFree = linearSpaceFree(), vramFree = vramSpaceFree();
+        size_t linNeed = laneLinear + texReserve + wideLinear + 1024 * 1024;
+        size_t vramNeed = laneVram + wideVram + 512 * 1024;
+        if (linFree < linNeed || vramFree < vramNeed) {
+            __atomic_store_n(&s_gp.ready, -1, __ATOMIC_RELEASE);
+            Log_Line("PRES", "gpu present: declined, not enough memory beside the 3D path (linear free %u KiB, needs %u: "
+                             "lane %u + texture cache reserve %u + wide buffers %u + margin 1024; vram free %u KiB, needs %u); "
+                             "CPU present continues",
+                     (unsigned)(linFree / 1024), (unsigned)(linNeed / 1024), (unsigned)(laneLinear / 1024),
+                     (unsigned)(texReserve / 1024), (unsigned)(wideLinear / 1024), (unsigned)(vramFree / 1024),
+                     (unsigned)(vramNeed / 1024));
+            return;
+        }
+    }
     bool ok = true;
     for (unsigned i = 0; i < GP_SETS && ok; ++i) {
         for (unsigned e = 0; e < 2 && ok; ++e) {
@@ -961,7 +999,8 @@ static void gp_ensure(void) {
         s_gp.set[i].quad = linearAlloc(6 * sizeof(PicaVertex));
         ok = s_gp.set[i].quad != NULL;
     }
-    if (ok) ok = s_gp.textureInit = C3D_TexInit(&s_gp.texture, GP_STAGE_W, 256, GPU_RGB565);
+    /* VRAM, not linear: only the GPU writes (tiling transfer) and reads it. */
+    if (ok) ok = s_gp.textureInit = C3D_TexInitVRAM(&s_gp.texture, GP_STAGE_W, 256, GPU_RGB565);
     if (ok) {
         s_gp.target = C3D_RenderTargetCreate(GP_FB_W, GP_FB_H, GPU_RB_RGB565, -1);
         ok = s_gp.target != NULL;
@@ -977,8 +1016,9 @@ static void gp_ensure(void) {
     for (unsigned i = 0; i < GP_SETS; ++i) s_gp.set[i].state = GP_FREE;
     s_gp.queued = -1;
     __atomic_store_n(&s_gp.ready, 1, __ATOMIC_RELEASE);
-    Log_Line("PRES", "gpu present: lane allocated (%u KiB linear; linear free %u KiB -> %u KiB)",
-             before - (unsigned)(linearSpaceFree() / 1024), before, (unsigned)(linearSpaceFree() / 1024));
+    Log_Line("PRES", "gpu present: lane allocated (%u KiB linear; linear free %u KiB -> %u KiB; texture cache %u of %u KiB in use)",
+             before - (unsigned)(linearSpaceFree() / 1024), before, (unsigned)(linearSpaceFree() / 1024),
+             s_cacheBytes / 1024, TEXTURE_CACHE_BYTES / 1024);
 }
 
 /* One set's quad, in the pass shader's clip space. The target is the
@@ -996,15 +1036,23 @@ static void gp_ensure(void) {
 static void gp_build_quad(int set) {
     const float ds = (1.0f / 64.0f) / GP_STAGE_W, dt = (1.0f / 64.0f) / 256.0f;
     const float s0 = ds, s1 = (float)s_gp.set[set].srcW / GP_STAGE_W + ds;
-    const float tTop = (float)GP_SRC_H / 256.0f - dt, tBot = -dt;
+    /* The FLIP_VERT tiling transfer lands the 192 picture rows at the
+     * high-t end of the 256-row texture with the picture's top row at
+     * the low end: the top samples t = 64/256, the bottom t = 1. */
+    const float tTop = (float)(256 - GP_SRC_H) / 256.0f + dt, tBot = 1.0f + dt;
     float x0 = (float)s_gp.set[set].rx, x1 = (float)(s_gp.set[set].rx + s_gp.set[set].rw);
     float y0 = (float)s_gp.set[set].ry, y1 = (float)(s_gp.set[set].ry + s_gp.set[set].rh);
     float cxTop = 1.0f - 2.0f * y0 / GP_FB_W, cxBot = 1.0f - 2.0f * y1 / GP_FB_W;
     float cyL = 1.0f - 2.0f * x0 / GP_FB_H, cyR = 1.0f - 2.0f * x1 / GP_FB_H;
-    PicaVertex tl = {cxTop, cyL, 0.5f, 1.0f, s0, tTop, 1, 1, 1, 1};
-    PicaVertex tr = {cxTop, cyR, 0.5f, 1.0f, s1, tTop, 1, 1, 1, 1};
-    PicaVertex bl = {cxBot, cyL, 0.5f, 1.0f, s0, tBot, 1, 1, 1, 1};
-    PicaVertex br = {cxBot, cyR, 0.5f, 1.0f, s1, tBot, 1, 1, 1, 1};
+    /* z sits inside the PICA clip volume, -w <= z <= 0: a positive z
+     * clipped the whole quad and the output was the clear colour (the
+     * black top screen whenever the lane was the one showing). The
+     * clip-y axis runs right-to-left on the LCD, so s runs s1 -> s0
+     * from cyL to cyR (checked against the CPU path in the emulator). */
+    PicaVertex tl = {cxTop, cyL, -0.5f, 1.0f, s1, tTop, 1, 1, 1, 1};
+    PicaVertex tr = {cxTop, cyR, -0.5f, 1.0f, s0, tTop, 1, 1, 1, 1};
+    PicaVertex bl = {cxBot, cyL, -0.5f, 1.0f, s1, tBot, 1, 1, 1, 1};
+    PicaVertex br = {cxBot, cyR, -0.5f, 1.0f, s0, tBot, 1, 1, 1, 1};
     PicaVertex *q = s_gp.set[set].quad;
     q[0] = tl; q[1] = tr; q[2] = bl;
     q[3] = bl; q[4] = tr; q[5] = br;

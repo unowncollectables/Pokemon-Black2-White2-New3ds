@@ -294,20 +294,25 @@ static void ComposeJob_Join(void) {
  * The lane is one frame deep by construction (the game thread draws
  * the picture inside its next C3D frame; the fence that finishes it
  * runs at the publish after that), so the picture the GPU path shows
- * is a few presents older than the one this present composed. Modes
- * keep what the screen shows monotonic:
- *  CPU  - the lane is not (yet) producing: draw the current picture
- *         on the CPU, still staging each present so the game thread
- *         can start. Entered on any present that cannot take the
- *         lane (ink, another variant, setting off, stereo change).
- *  WARM - the lane is alive: freeze on the picture staged at the
- *         first WARM present (CPU-drawn from a copy) until that
- *         picture, or a newer one, comes back DONE. A hold of a few
- *         presents instead of a step backwards in time.
- *  GPU  - show the newest DONE set with one memcpy per eye. A DONE
- *         set more than GPP_MAX_LAG presents old drops to CPU.
+ * is a few presents older than the one this present composed.
+ *
+ * Run 28 (fix): the old WARM mode froze the screen on a copy of a
+ * staged picture until the lane caught up. Whenever the game thread
+ * ran slower than the present loop (loads, fades, slow scenes) the
+ * lane never caught up, and the screen cycled through frozen copies
+ * (held= in [PRES2]) - after a fade to black, a black copy. There
+ * is no hold any more: every present shows either a FRESH lane
+ * picture or the current picture drawn on the CPU, never anything
+ * older. Modes:
+ *  CPU  - draw the current picture on the CPU (still staging each
+ *         present so the lane can start). Switch to GPU only when
+ *         the newest DONE set is at most GPP_ENTER_LAG presents old.
+ *  GPU  - show the newest DONE set with one memcpy per eye while it
+ *         is at most GPP_MAX_LAG presents old; anything older (the
+ *         lane stalled or is behind) drops straight to CPU for this
+ *         very present.
  * Stereo eyes always come from the same set (the left eye decides). */
-enum { GPP_MAX_LAG = 8, GPP_CPU = 0, GPP_WARM = 1, GPP_GPU = 2 };
+enum { GPP_MAX_LAG = 8, GPP_ENTER_LAG = 4, GPP_CPU = 0, GPP_GPU = 2 };
 static struct {
     uint32_t seq;
     int fill, show;
@@ -315,16 +320,11 @@ static struct {
     int mode;
     bool modeStereo;
     unsigned srcW;
-    uint32_t warmSeq, aliveSeq;
-    unsigned lastFenced;
     /* window counters, drained with [PRES2] */
-    unsigned shown, held, cpu, nofill, lagSum;
+    unsigned shown, stale, cpu, nofill, lagSum;
     uint64_t stageTicks, copyTicks;
     unsigned stageCount, copyCount;
 } s_gpp = {.fill = -1, .show = -1};
-/* The WARM hold's pictures, kept out of s_gpp so they stay in .bss
- * (an initialised struct would carry 240 KiB of zeros in the .3dsx). */
-static u16 s_gppWarm[2][320 * GAME_HEIGHT];
 static int s_gppSetting = -1;
 
 static void gpp_begin_present(void) {
@@ -356,8 +356,8 @@ static bool gpp_blit(int set, int eye) {
     return true;
 }
 
-/* Returns true when this eye's top picture was handled (GPU output
- * or WARM hold); false sends the caller to the plain CPU draw. */
+/* Returns true when this eye's top picture was shown from the lane
+ * (a fresh GPU output); false sends the caller to the plain CPU draw. */
 static bool gpp_try(const u16 *src, unsigned srcW, uint32_t options, const u32 *ink, bool stereo) {
     bool on = PbW2_ConfigGetBool("gpu_present", false);
     if ((int)on != s_gppSetting) {
@@ -388,47 +388,25 @@ static bool gpp_try(const u16 *src, unsigned srcW, uint32_t options, const u32 *
         ++s_gpp.stageCount;
     }
     if (eye == 0) {
-        unsigned emitted, fenced, idle;
-        PbW2_GpPresentCounters(&emitted, &fenced, &idle);
-        (void)idle;
-        if (fenced != s_gpp.lastFenced) {
-            s_gpp.lastFenced = fenced;
-            s_gpp.aliveSeq = s_gpp.seq;
-        }
-        bool alive = (int32_t)(s_gpp.seq - s_gpp.aliveSeq) <= GPP_MAX_LAG;
         uint32_t doneSeq = 0;
         unsigned doneEyes = 0;
         bool doneSharp = false;
         unsigned doneW = 0;
         int done = PbW2_GpPresentNewestDone(&doneSeq, &doneEyes, &doneSharp, &doneW);
         unsigned need = stereo ? 3u : 1u;
-        bool fresh = done >= 0 && (doneEyes & need) == need && doneSharp == sharp && doneW == srcW &&
-                     (int32_t)(s_gpp.seq - doneSeq) <= GPP_MAX_LAG;
-        if (s_gpp.mode != GPP_CPU && stereo != s_gpp.modeStereo) s_gpp.mode = GPP_CPU;
-        if (s_gpp.mode == GPP_GPU && !(fresh && (int32_t)(doneSeq - s_gpp.warmSeq) >= 0))
+        int32_t lag = (int32_t)(s_gpp.seq - doneSeq);
+        bool usable = done >= 0 && (doneEyes & need) == need && doneSharp == sharp && doneW == srcW && lag >= 0;
+        if (s_gpp.mode == GPP_GPU && stereo != s_gpp.modeStereo) s_gpp.mode = GPP_CPU;
+        if (s_gpp.mode == GPP_GPU && !(usable && lag <= GPP_MAX_LAG)) {
             s_gpp.mode = GPP_CPU;
-        if (s_gpp.mode == GPP_WARM) {
-            if (fresh && (int32_t)(doneSeq - s_gpp.warmSeq) >= 0) s_gpp.mode = GPP_GPU;
-            else if ((int32_t)(s_gpp.seq - s_gpp.warmSeq) > GPP_MAX_LAG) s_gpp.mode = GPP_CPU;
+            if (done >= 0) ++s_gpp.stale;
         }
-        s_gpp.show = -1;
-        if (s_gpp.mode == GPP_GPU) {
-            s_gpp.show = done;
-            s_gpp.lagSum += s_gpp.seq - doneSeq;
-        } else if (s_gpp.mode == GPP_CPU && alive && s_gpp.fill >= 0) {
-            /* Start a WARM hold on this present's own picture: draw it
-             * on the CPU now and keep a copy to hold until the lane
-             * hands it back. */
-            s_gpp.mode = GPP_WARM;
+        if (s_gpp.mode == GPP_CPU && usable && lag <= GPP_ENTER_LAG) {
+            s_gpp.mode = GPP_GPU;
             s_gpp.modeStereo = stereo;
-            s_gpp.warmSeq = s_gpp.seq;
-            memcpy(s_gppWarm[0], src, (size_t)srcW * GAME_HEIGHT * sizeof(u16));
-            ++s_gpp.cpu;
-            return false;
         }
-    } else if (s_gpp.mode == GPP_WARM && s_gpp.warmSeq == s_gpp.seq) {
-        memcpy(s_gppWarm[1], src, (size_t)srcW * GAME_HEIGHT * sizeof(u16));
-        return false;
+        s_gpp.show = s_gpp.mode == GPP_GPU ? done : -1;
+        if (s_gpp.show >= 0) s_gpp.lagSum += (unsigned)lag;
     }
     if (s_gpp.mode == GPP_GPU && s_gpp.show >= 0) {
         if (gpp_blit(s_gpp.show, eye)) {
@@ -437,11 +415,6 @@ static bool gpp_try(const u16 *src, unsigned srcW, uint32_t options, const u32 *
         }
         s_gpp.mode = GPP_CPU;
         return false;
-    }
-    if (s_gpp.mode == GPP_WARM) {
-        if (eye == 0) ++s_gpp.held;
-        draw_scaled(GFX_TOP, s_gppWarm[eye], s_gpp.srcW, options, NULL);
-        return true;
     }
     if (eye == 0) ++s_gpp.cpu;
     return false;
@@ -1094,7 +1067,7 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
         }
 #ifdef PBW2_GPU_GEOMETRY
         /* GPU present lane (setting gpu_present): how many presents
-         * the lane showed, held (WARM) or left to the CPU, how long
+         * the lane showed, dropped as stale, or left to the CPU, how long
          * staging and the framebuffer copy took (they replace the
          * scaler inside leftdraw/rightdraw above), how many presents
          * old the shown picture was, and the game thread's emitted/
@@ -1102,13 +1075,13 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
         if (s_gppSetting == 1) {
             unsigned emitted, fenced, idle;
             PbW2_GpPresentCounters(&emitted, &fenced, &idle);
-            Log_Line("PRES2", "gpu present: shown=%u held=%u cpu=%u nofill=%u stage avg us=%u copy avg us=%u "
+            Log_Line("PRES2", "gpu present: shown=%u stale=%u cpu=%u nofill=%u stage avg us=%u copy avg us=%u "
                               "lag avg presents x10=%u sets emitted=%u fenced=%u idle-frames=%u (setting gpu_present, SYSTEM tab)",
-                     s_gpp.shown, s_gpp.held, s_gpp.cpu, s_gpp.nofill,
+                     s_gpp.shown, s_gpp.stale, s_gpp.cpu, s_gpp.nofill,
                      s_gpp.stageCount ? (unsigned)(s_gpp.stageTicks * 1000000ull / ((uint64_t)s_gpp.stageCount * SYSCLOCK_ARM11)) : 0,
                      s_gpp.copyCount ? (unsigned)(s_gpp.copyTicks * 1000000ull / ((uint64_t)s_gpp.copyCount * SYSCLOCK_ARM11)) : 0,
                      s_gpp.shown ? s_gpp.lagSum * 10 / s_gpp.shown : 0, emitted, fenced, idle);
-            s_gpp.shown = s_gpp.held = s_gpp.cpu = s_gpp.nofill = s_gpp.lagSum = 0;
+            s_gpp.shown = s_gpp.stale = s_gpp.cpu = s_gpp.nofill = s_gpp.lagSum = 0;
             s_gpp.stageTicks = s_gpp.copyTicks = 0;
             s_gpp.stageCount = s_gpp.copyCount = 0;
         }
