@@ -78,6 +78,10 @@ u32 PbW2_VramBankRevision(unsigned bank) {
     return __atomic_load_n(&s_lcdcRevision[bank], __ATOMIC_ACQUIRE);
 }
 
+u32 PbW2_VramRevision(void) {
+    return __atomic_load_n(&s_revision, __ATOMIC_ACQUIRE);
+}
+
 u32 PbW2_VramRangeRevision(const void *mapped, u32 bytes) {
     uintptr_t address = (uintptr_t)mapped;
     uintptr_t start = (uintptr_t)s_lcdc;

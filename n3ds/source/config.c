@@ -22,6 +22,7 @@ static const struct {
     { "sharp_text", 0 },
     { "present_tiled", 1 },
     { "gpu_present", 0 },
+    { "g3_tex_cache", 0 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };

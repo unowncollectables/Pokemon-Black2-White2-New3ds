@@ -742,7 +742,7 @@ static void bind_texture(Texture *t) {
 #endif
 }
 
-static Texture texture_state(void) {
+static Texture texture_state_uncached(void) {
     Texture t = {0};
     t.param = s_texture;
     t.format = (s_texture >> 26) & 7;
@@ -757,6 +757,79 @@ static Texture texture_state(void) {
     }
 #endif
     if (t.format) bind_texture(&t);
+    return t;
+}
+
+/* Texture-state cache (grok/battle-texstate-cache, setting
+ * g3_tex_cache, SYSTEM tab, default off). texture_state() runs once
+ * per submitted triangle; its result is a pure function of the
+ * TEXIMAGE_PARAM and PLTT_BASE words, whether the frame is a GPU frame
+ * (which adds the PICA key), the VRAMCNT A-G bank mappings (which
+ * banks bind_texture maps, and where) and, for GPU frames, the bank
+ * revisions it stamps into the key. Every LCDC write that can move a
+ * bank revision first bumps the global VRAM revision, so an unchanged
+ * global revision means unchanged bank revisions. While all of those
+ * inputs match the previous call, the previous result is returned:
+ * the same Texture, byte for byte, without rebuilding the bank tables
+ * and re-reading seven bank revisions per triangle. Game thread only
+ * (the rasterizer's submission path). */
+static struct {
+    bool valid, gpu;
+    u32 texture, palette, revision;
+    u8 vramcnt[7];
+    Texture result;
+} s_texStateCache;
+static bool s_texStateCacheOn;
+static unsigned s_texStateHits, s_texStateMisses;
+
+/* Settings side (any thread): only the flag is shared; the game
+ * thread drops the cached entry itself whenever it sees the flag off. */
+void PbW2_G3RasterSetTexStateCache(bool enabled) {
+    bool was = __atomic_exchange_n(&s_texStateCacheOn, enabled, __ATOMIC_RELAXED);
+    if (was != enabled)
+        Log_Line("GPU", "texture-state cache: %s (setting g3_tex_cache, SYSTEM tab)", enabled ? "on" : "off");
+}
+
+/* One line per 100000 cached lookups: how often the cache served. */
+static void texture_state_report(void) {
+    if (s_texStateHits + s_texStateMisses < 100000) return;
+    Log_Line("GPU", "texture-state cache: %u hits, %u misses (last %u triangles; setting g3_tex_cache, SYSTEM tab)",
+             s_texStateHits, s_texStateMisses, s_texStateHits + s_texStateMisses);
+    s_texStateHits = s_texStateMisses = 0;
+}
+
+static Texture texture_state(void) {
+    if (!__atomic_load_n(&s_texStateCacheOn, __ATOMIC_RELAXED)) {
+        s_texStateCache.valid = false;
+        return texture_state_uncached();
+    }
+    const u8 vramcnt[7] = {reg_GX_VRAMCNT_A, reg_GX_VRAMCNT_B, reg_GX_VRAMCNT_C, reg_GX_VRAMCNT_D,
+                           reg_GX_VRAMCNT_E, reg_GX_VRAMCNT_F, reg_GX_VRAMCNT_G};
+#ifdef PBW2_GPU_GEOMETRY
+    bool gpu = s_gpuFrame;
+#else
+    bool gpu = false;
+#endif
+    /* Read before the result is built: a write racing the build moves
+     * the revision past this value, so the next call misses. */
+    u32 revision = PbW2_VramRevision();
+    if (s_texStateCache.valid && s_texStateCache.texture == s_texture && s_texStateCache.palette == s_palette &&
+        s_texStateCache.gpu == gpu && s_texStateCache.revision == revision &&
+        !memcmp(s_texStateCache.vramcnt, vramcnt, sizeof vramcnt)) {
+        ++s_texStateHits;
+        texture_state_report();
+        return s_texStateCache.result;
+    }
+    ++s_texStateMisses;
+    texture_state_report();
+    Texture t = texture_state_uncached();
+    s_texStateCache.valid = true;
+    s_texStateCache.gpu = gpu;
+    s_texStateCache.texture = s_texture;
+    s_texStateCache.palette = s_palette;
+    s_texStateCache.revision = revision;
+    memcpy(s_texStateCache.vramcnt, vramcnt, sizeof vramcnt);
+    s_texStateCache.result = t;
     return t;
 }
 
