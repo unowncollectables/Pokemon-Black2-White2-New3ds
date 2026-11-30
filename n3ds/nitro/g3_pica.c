@@ -887,7 +887,7 @@ static bool wide_pair_ready(void) {
 /* ---- In-frame GPU present (grok/gpu-present, setting gpu_present) ----
  *
  * The present loop (core 0) composes the top screen on the CPU and, at
- * Nate's settings (wide_field + sharp_pixels), upscales the 320x192
+ * the usual settings (wide_field + sharp_pixels), upscales the 320x192
  * wide picture to the 400x240 LCD with a CPU loop - the [PRES2]
  * leftdraw/rightdraw segments, ~5-6 ms per eye on hardware (Run 27).
  * SoulSilver's GPU present (gpuscale.c) was rejected for B2W2 because
