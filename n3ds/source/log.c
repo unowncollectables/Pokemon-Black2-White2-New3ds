@@ -87,6 +87,33 @@ static u64 s_last_flush_tick;
  * one 32 KiB read of contention, never correctness. */
 static volatile bool s_flushing;
 
+/* Off-thread drip (grok/log-flush-offthread). Two costs of the old
+ * flush, both hardware-only:
+ *  - Log_Flush held s_lock (the line-intake lock) across its whole
+ *    fopen/fwrite/fclose, so every thread that logged while a flush
+ *    was on the card — the game thread, the audio worker, the
+ *    present loop — blocked on Log_Line for the full SD write
+ *    (hundreds of KiB of verbose ring every ~10 s);
+ *  - the time drip ran on the present loop (main thread), so that
+ *    same SD write sat inside a present, between two vblank edges.
+ * Now: s_lock is held only to copy at most LOG_FLUSH_CHUNK bytes of
+ * whole records out of the ring (a memcpy, microseconds); the SD
+ * write happens outside it, chunk by chunk, so a game-thread block
+ * fill queues behind at most one 32 KiB write instead of the whole
+ * flush. s_flushLock serializes flushers so file order is kept.
+ * Once the io worker (io_thread.c, core 2) calls Log_WorkerDrip,
+ * it owns every time/threshold flush: the present loop's drip and
+ * the game thread's safe point / near-full path only raise
+ * s_flushWanted. Cold paths (Log_Error, Log_Close, exit ladders,
+ * worker joins) still flush synchronously, unchanged. */
+#define LOG_FLUSH_CHUNK (32u * 1024u)
+static LightLock s_flushLock;
+static char s_flushBuf[LOG_FLUSH_CHUNK];
+static volatile bool s_workerDrip;
+static volatile bool s_flushWanted;
+static unsigned s_flushCount, s_flushKiB;
+static u64 s_flushTicks, s_flushMaxTicks, s_flushStatTick;
+
 static void path_of(char *buf, size_t size, const char *name) {
     snprintf(buf, size, "%s/%s", PBW2_SD_DIR, name);
 }
@@ -152,48 +179,72 @@ void Log_Flush(void) {
     if (!s_ready) {
         return;
     }
+    LightLock_Lock(&s_flushLock);
     LightLock_Lock(&s_lock);
-    if (!s_used) {
-        LightLock_Unlock(&s_lock);
+    bool any = s_used || s_dropped;
+    LightLock_Unlock(&s_lock);
+    if (!any) {
+        LightLock_Unlock(&s_flushLock);
         return;
     }
     char path[128];
     path_of(path, sizeof path, "log.txt");
+    u64 start = svcGetSystemTick();
     FILE *fp = fopen(path, "a");
     if (!fp) {
-        LightLock_Unlock(&s_lock);
+        LightLock_Unlock(&s_flushLock);
         return; /* keep the ring; a later flush can retry */
     }
     s_flushing = true;
-    if (s_dropped) {
-        fprintf(fp, "[LOG] %u earlier line(s) dropped (ring overflow)\n", s_dropped);
-    }
-    size_t tail = s_tail;
-    size_t left = s_used;
-    while (left) {
-        if (s_wrap_dead && tail == LOG_RING_BYTES - s_wrap_dead) {
-            left -= s_wrap_dead;
-            tail = 0;
-            if (!left) {
-                break;
+    size_t total = 0;
+    for (;;) {
+        size_t n = 0;
+        LightLock_Lock(&s_lock);
+        if (s_dropped) {
+            int w = snprintf(s_flushBuf, sizeof s_flushBuf, "[LOG] %u earlier line(s) dropped (ring overflow)\n",
+                             s_dropped);
+            n = w > 0 ? (size_t)w : 0;
+            s_dropped = 0;
+        }
+        while (s_used) {
+            if (s_wrap_dead && s_tail == LOG_RING_BYTES - s_wrap_dead) {
+                s_used -= s_wrap_dead;
+                s_tail = 0;
+                s_wrap_dead = 0;
+                continue;
             }
+            u16 len;
+            memcpy(&len, s_ring + s_tail, sizeof len);
+            if (n + len + 1 > sizeof s_flushBuf) break;
+            memcpy(s_flushBuf + n, s_ring + s_tail + sizeof len, len);
+            s_flushBuf[n + len] = '\n';
+            n += len + 1u;
+            s_tail += sizeof len + len;
+            if (s_tail >= LOG_RING_BYTES) {
+                s_tail = 0;
+            }
+            s_used -= sizeof len + len;
         }
-        u16 len;
-        memcpy(&len, s_ring + tail, sizeof len);
-        fwrite(s_ring + tail + sizeof len, 1, len, fp);
-        fputc('\n', fp);
-        tail += sizeof len + len;
-        if (tail >= LOG_RING_BYTES) {
-            tail = 0;
+        if (!s_used) {
+            s_head = s_tail = s_wrap_dead = 0;
         }
-        left -= sizeof len + len;
+        LightLock_Unlock(&s_lock);
+        if (!n) {
+            break;
+        }
+        fwrite(s_flushBuf, 1, n, fp);
+        total += n;
     }
     fclose(fp);
     s_flushing = false;
-    s_head = s_tail = s_used = s_wrap_dead = 0;
-    s_dropped = 0;
-    s_last_flush_tick = svcGetSystemTick();
-    LightLock_Unlock(&s_lock);
+    u64 now = svcGetSystemTick();
+    s_last_flush_tick = now;
+    u64 took = now - start;
+    ++s_flushCount;
+    s_flushKiB += (unsigned)((total + 1023) / 1024);
+    s_flushTicks += took;
+    if (took > s_flushMaxTicks) s_flushMaxTicks = took;
+    LightLock_Unlock(&s_flushLock);
 }
 
 bool Log_IsFlushing(void) {
@@ -205,13 +256,17 @@ void Log_SafePoint(void) {
         return;
     }
     if (s_used * 2 >= LOG_RING_BYTES) {
-        Log_Flush();
+        if (s_workerDrip) {
+            s_flushWanted = true; /* the io worker writes it */
+        } else {
+            Log_Flush();
+        }
     }
 }
 
 void Log_DripFlush(void) {
-    if (!s_ready) {
-        return;
+    if (!s_ready || s_workerDrip) {
+        return; /* the io worker owns the drip once it has started */
     }
     if (s_used * 2 >= LOG_RING_BYTES) {
         Log_Flush();
@@ -227,6 +282,39 @@ void Log_DripFlush(void) {
     if (s_used && svcGetSystemTick() - s_last_flush_tick >= LOG_FLUSH_INTERVAL_TICKS) {
         Log_Flush();
     }
+}
+
+void Log_WorkerDrip(void) {
+    if (!s_ready) {
+        return;
+    }
+    s_workerDrip = true;
+    u64 now = svcGetSystemTick();
+    bool due = s_flushWanted || s_used * 2 >= LOG_RING_BYTES ||
+               (s_used && now - s_last_flush_tick >= LOG_FLUSH_INTERVAL_TICKS);
+    if (due) {
+        s_flushWanted = false;
+        Log_Flush();
+    }
+    /* One cost line a minute: how long the card writes took and that
+     * they ran on the worker. The verdict for this branch is the
+     * present/frame stats around the 10 s drips, this line only says
+     * the drips happened off the present loop. */
+    if (!s_flushStatTick) s_flushStatTick = now;
+    if (now - s_flushStatTick >= 60ull * SYSCLOCK_ARM11 && s_flushCount) {
+        unsigned count = s_flushCount, kib = s_flushKiB;
+        unsigned avg = (unsigned)(s_flushTicks * 1000ull / ((u64)count * SYSCLOCK_ARM11));
+        unsigned max = (unsigned)(s_flushMaxTicks * 1000ull / SYSCLOCK_ARM11);
+        s_flushCount = s_flushKiB = 0;
+        s_flushTicks = s_flushMaxTicks = 0;
+        s_flushStatTick = now;
+        Log_Line("PERF", "logflush: %u flushes, %u KiB, avg %u ms, max %u ms (io worker, intake lock held per 32 KiB chunk only)",
+                 count, kib, avg, max);
+    }
+}
+
+void Log_WorkerDripEnd(void) {
+    s_workerDrip = false;
 }
 
 bool Log_Verbose(void) {
@@ -260,7 +348,11 @@ static void log_store_line(enum LogLevel level, const char *tag, const char *fmt
     bool near_full = s_used * 8 >= LOG_RING_BYTES * 7;
     LightLock_Unlock(&s_lock);
     if (near_full) {
-        Log_Flush();
+        if (s_workerDrip) {
+            s_flushWanted = true; /* never an SD write on a logging thread */
+        } else {
+            Log_Flush();
+        }
     }
 }
 
@@ -401,6 +493,7 @@ static void health_append(const char *fmt, ...) {
 
 bool Log_Init(void) {
     LightLock_Init(&s_lock);
+    LightLock_Init(&s_flushLock);
     mkdir("sdmc:/3ds", 0777);
     mkdir(PBW2_SD_DIR, 0777);
     read_mode_config();
