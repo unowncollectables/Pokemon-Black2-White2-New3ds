@@ -152,6 +152,29 @@ static char s_slowPath[160];
 static uint32_t s_slowBlock;
 static uint64_t s_slowTicks;
 
+/* Per-frame fill accounting (perf round 3): the window counters
+ * above cannot attribute fills to the one frame the [SPIKE] autopsy
+ * names — a window's fillms may belong to any of its ~120 frames.
+ * These accumulate over a single game frame and are drained by
+ * LogFramePhases once per frame (game thread, same lock discipline
+ * as the window pair). */
+static uint32_t s_fillCountFrame;
+static uint64_t s_fillTicksFrame;
+
+/* Deferred readahead (perf round 3): block_get used to fill block+1
+ * synchronously before returning, so every cache miss cost TWO card
+ * reads serialized into the caller's frame — in battle, where reads
+ * jump between NARC members, the second read was speculative and
+ * the caller (mid-animation load) paid for it anyway. The want is
+ * recorded here instead and serviced at the head of the next cached
+ * read on the same file, microseconds before a sequential reader
+ * actually needs the block; a random reader never pays for a block
+ * it does not touch. One deep, most-recent-wins; game thread under
+ * s_cacheLock, like every fill. */
+static char s_raPath[160];
+static uint32_t s_raBlock;
+static bool s_raPending;
+
 /* Zone prefetch hooks, defined in the prefetch section below (after
  * the cache it stages into): every successful fill is offered to
  * the learner, and a hit on an adopted-but-unused block counts the
@@ -164,6 +187,13 @@ void PbW2_FsTakeFillStats(uint32_t *fills, uint32_t *usec) {
     if (usec) *usec = (uint32_t)(s_fillTicks * 1000000ull / SYSCLOCK_ARM11);
     s_fillCount = 0;
     s_fillTicks = 0;
+}
+
+void PbW2_FsTakeFrameFillStats(uint32_t *fills, uint32_t *usec) {
+    if (fills) *fills = s_fillCountFrame;
+    if (usec) *usec = (uint32_t)(s_fillTicksFrame * 1000000ull / SYSCLOCK_ARM11);
+    s_fillCountFrame = 0;
+    s_fillTicksFrame = 0;
 }
 
 uint32_t PbW2_FsTakeSlowestFill(char *path, unsigned cap, uint32_t *block) {
@@ -212,6 +242,8 @@ static ContentBlock *block_fill(CachedFile *entry, const char *path, uint32_t bl
     uint64_t fillTicks = svcGetSystemTick() - fillStart;
     s_fillTicks += fillTicks;
     ++s_fillCount;
+    s_fillTicksFrame += fillTicks;
+    ++s_fillCountFrame;
     if (fillTicks > s_slowTicks) {
         s_slowTicks = fillTicks;
         s_slowBlock = block;
@@ -229,11 +261,28 @@ static ContentBlock *block_fill(CachedFile *entry, const char *path, uint32_t bl
     return slot;
 }
 
+/* Presence test without block_find's LRU/hit side effects, for the
+ * deferred-readahead service below. */
+static bool block_present(const char *path, uint32_t block) {
+    for (unsigned i = 0; i < BLOCK_COUNT; ++i) {
+        if (s_blocks[i].bytes && s_blocks[i].block == block && strcmp(s_blocks[i].path, path) == 0)
+            return true;
+    }
+    return false;
+}
+
 static ContentBlock *block_get(CachedFile *entry, const char *path, uint32_t block) {
     ContentBlock *found = block_find(path, block);
     if (found) return found;
     found = block_fill(entry, path, block);
-    if (found) block_fill(entry, path, block + 1); /* sequential readahead */
+    if (found) {
+        /* Record the sequential readahead as a want instead of
+         * filling it inline (see s_raPending's comment): the next
+         * cached read on this file services it at its head. */
+        snprintf(s_raPath, sizeof s_raPath, "%s", path);
+        s_raBlock = block + 1;
+        s_raPending = true;
+    }
     return found;
 }
 
@@ -889,6 +938,18 @@ s32 FS_ReadFile(FSFile *file, void *dest, s32 size) {
             __lock_release(s_cacheLock);
             file->error = FS_RESULT_FAILURE;
             return -1;
+        }
+        /* Service the deferred readahead want (perf round 3): a
+         * miss on this file during the previous read asked for the
+         * next block; fill it now, at this read's head, if it is
+         * still uncached. A want left by a different file is simply
+         * dropped — the readahead was speculative. */
+        if (s_raPending) {
+            bool sameFile = strcmp(s_raPath, file->argument) == 0;
+            uint32_t want = s_raBlock;
+            s_raPending = false;
+            if (sameFile && entry->length >= 0 && !block_present(file->argument, want))
+                block_fill(entry, file->argument, want);
         }
         /* Serve from the content cache when the length is known;
          * any block that cannot be filled falls back to fread for

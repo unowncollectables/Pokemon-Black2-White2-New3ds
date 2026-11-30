@@ -1725,6 +1725,18 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
     return PbW2_PicaFinish(color, clearDepth, target);
 }
 
+/* Log names for the pair-async refusal codes (g3_pica.h), indexed
+ * by PBW2_PAIR_FAIL_*: stable vocabulary for the degrade line. */
+static const char *pair_fail_name(int reason) {
+    static const char *const names[PBW2_PAIR_FAIL_COUNT] = {
+        "walk", "already-staged", "no-batches", "native-frame", "wide-alloc",
+        "no-pair-buffers", "async-off", "pending-fence", "not-staged",
+        "frame-begin", "arena-capacity",
+    };
+    if (reason < 0 || reason >= PBW2_PAIR_FAIL_COUNT) reason = 0;
+    return names[reason];
+}
+
 static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
     if (!s_gpuCount) return false;
     PicaTextureKey textures[GPU_TEXTURES_MAX] = {0};
@@ -1810,15 +1822,29 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
                      PbW2_PicaAsyncEnabled() &&
                      (s_width != WIDTH || PbW2_PicaPairReady());
     if (pairAsync) {
+        (void)PbW2_PicaPairFail(); /* drain any stale refusal record */
         if (render_eye_with_pica(0, s_frameBuffers[0].color, textures, wBuffer, depthScale, clearDepth, trace, 1) &&
             render_eye_with_pica(1, s_frameBuffers[1].color, textures, wBuffer, depthScale, clearDepth, trace, 2)) {
             /* Queued as one pending pair; publish_swap records it via
              * PbW2_PicaAsyncPending like any async frame. */
         } else {
-            static bool pairDegraded;
-            if (!pairDegraded) {
-                pairDegraded = true;
-                Log_Line("GPU", "stereo pair async could not stage a pair; stereo stays force-sync");
+            /* Perf round 3: name the refusal. The old line fired
+             * once per boot and claimed stereo "stays force-sync";
+             * in fact the degrade is per-frame and the next frame
+             * retries (Run 26: one refusal amid a texture-cache
+             * eviction storm, pairs flowing again the next window).
+             * Log the first occurrence of each reason with its
+             * running count; the counts themselves ride the next
+             * occurrence of another reason, so a log reader can
+             * always tell a one-off from a pattern. */
+            int reason = PbW2_PicaPairFail();
+            static unsigned s_pairFailSeen, s_pairFailCount[PBW2_PAIR_FAIL_COUNT];
+            if (reason < 0 || reason >= PBW2_PAIR_FAIL_COUNT) reason = PBW2_PAIR_FAIL_NONE;
+            ++s_pairFailCount[reason];
+            if (!(s_pairFailSeen & (1u << reason))) {
+                s_pairFailSeen |= 1u << reason;
+                Log_Line("GPU", "stereo pair async could not stage a pair (reason %s, occurrence %u); this frame degrades to force-sync, pair-async retries next frame",
+                         pair_fail_name(reason), s_pairFailCount[reason]);
             }
             pairAsync = false;
         }

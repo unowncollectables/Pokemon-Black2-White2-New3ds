@@ -66,7 +66,18 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
          * PERF2 averages below hide exactly this frame. */
         u64 worstTotal;
         u64 worst[5];
+        /* Perf round 3: the worst frame's own fill count/time,
+         * snapshotted with its phase split. The window totals in
+         * the SPIKE line could not attribute card stall to the
+         * spike frame itself; these can. */
+        u32 worstFillCount;
+        u32 worstFillUsec;
     } profile;
+    /* This frame's fills (block fills run only on this thread, in
+     * update): drained every frame so the pair below always names
+     * the frame that just ended. */
+    u32 frameFillCount = 0, frameFillUsec = 0;
+    PbW2_FsTakeFrameFillStats(&frameFillCount, &frameFillUsec);
     if (!profile.samples) {
         profile.start = start;
     }
@@ -83,6 +94,8 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
         if (total > profile.worstTotal) {
             profile.worstTotal = total;
             for (unsigned i = 0; i < 5; ++i) profile.worst[i] = phases[i];
+            profile.worstFillCount = frameFillCount;
+            profile.worstFillUsec = frameFillUsec;
         }
     }
     if (finish - profile.start >= OS_MilliSecondsToTicks(4000)) {
@@ -116,17 +129,20 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                     if (profile.worst[i] > profile.worst[dom]) dom = i;
                 }
                 if (fillCount) {
-                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); fills=%u fillms=%u, slowest %s block %u (%u ms)",
+                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); frame fills=%u fillms=%u; window fills=%u fillms=%u, slowest %s block %u (%u ms)",
                              (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
                              (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000),
+                             profile.worstFillCount, profile.worstFillUsec / 1000,
                              fillCount, fillUsec / 1000, slowPath, slowBlock, slowUsec / 1000);
                 } else {
-                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); no FS fills this window",
+                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); no FS fills this window (worst frame included)",
                              (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
                              (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000));
                 }
             }
             profile.worstTotal = 0;
+            profile.worstFillCount = 0;
+            profile.worstFillUsec = 0;
         }
         profile.update = profile.submit = profile.wait = profile.transfers = profile.render = 0;
         profile.samples = 0;

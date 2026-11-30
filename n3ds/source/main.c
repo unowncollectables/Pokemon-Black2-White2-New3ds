@@ -145,6 +145,12 @@ static void ExitMilestone(const char *what) {
 
 static void Shutdown(void) {
     ExitMilestone("shutdown begin (apt loop ended)");
+    /* Round 3: the park outcome, kept for the tail of the ladder.
+     * Steps after the GPU teardown still contain one wait on the
+     * same starved GSP delivery (gfxExit — see the tail), which is
+     * only safe when the game side actually parked. True when there
+     * is no game side to park (shell builds). */
+    bool gameParked = true;
 #if defined(PBW2_LINK_GAME)
     /* Quiesce the game side before touching anything it uses. The
      * game thread is never joined — it cannot be, its main loop has
@@ -198,6 +204,7 @@ static void Shutdown(void) {
                      Pbw2_HostGamePhaseName(Pbw2_HostGamePhase()));
             ExitMilestone(note);
         }
+        gameParked = parked;
     }
 #endif
     /* Stop and join every worker before releasing ndsp or the GPU. */
@@ -208,6 +215,13 @@ static void Shutdown(void) {
     PbW2_PicaExit();
     ExitMilestone("gpu down");
 #endif
+    /* Bracketed (round 3): ndspExit's threadJoin is formally
+     * unbounded (U64_MAX), though the ndsp thread's own waits are
+     * timeout-bounded (~9.8 ms irq waits, run flag re-checked every
+     * loop) and its IRQs are not display-tied — cleared in the
+     * round-3 audit, but if it ever does hang, the ladder should
+     * say so instead of ending at "gpu down". */
+    ExitMilestone("audio teardown begin");
     Audio_NdspExit();
     ExitMilestone("audio down");
     Input_Exit();
@@ -215,8 +229,23 @@ static void Shutdown(void) {
      * the RAM ring for Log_Close to carry, so a hang inside Log_Close
      * itself would have erased the evidence that it was reached. */
     ExitMilestone("exit");
+    if (!gameParked) {
+        /* gfxExit's first act, under gspHasGpuRight(), is
+         * gspWaitForVBlank() (libctru gfx.c) — the same unbounded
+         * wait on the same GSP event delivery whose starvation is
+         * why the game side never parked. Calling it on the
+         * unparked path would hang the ladder one step after the
+         * log closes, invisibly. Skip it: the line below is
+         * flushed before Log_Close, and process exit reclaims the
+         * GSP session and framebuffers; the HOME menu already owns
+         * the display and performs the LCD courtesy itself. On the
+         * parked path gfxExit runs exactly as before, after
+         * Log_Close. */
+        ExitMilestone("gfxExit SKIPPED (game side never parked; it waits on the "
+                      "same starved vblank — OS reclaims GSP at process exit)");
+    }
     Log_Close();
-    gfxExit();
+    if (gameParked) gfxExit();
 }
 
 int main(int argc, char **argv) {

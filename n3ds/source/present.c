@@ -48,6 +48,8 @@ static GameRect game_rect(gfxScreen_t screen, unsigned lcdWidth, unsigned lcdHei
     return (GameRect){(lcdWidth - width) / 2, (lcdHeight - height) / 2, width, height};
 }
 
+static u16 *landscape_fb(gfxScreen_t screen, u16 *stride, u16 *land_w);
+
 void Present_Commit(bool top, bool bottom) {
     s_flags = (top ? PBW2_SCREEN_TOP : 0u) | (bottom ? PBW2_SCREEN_BOTTOM : 0u);
 }
@@ -82,6 +84,46 @@ static bool has_text_ink(const u32 *ink) {
 static uint64_t s_topHash;
 static bool s_topHashValid;
 static bool s_topFresh;
+
+/* Perf round 3: present-phase timing, accumulated over the presents
+ * since the last [PRES2] drain in Present_NoteFrame. The [PERF] line
+ * prices a whole present (update and compose) but cannot say where
+ * inside GxShim_Present the time went; these segments can — compose
+ * (Begin..FinishWide, including the sub-engine join), the left/flat
+ * eye draw, the bottom draw, the right-eye compose join wait, and
+ * the right-eye draw. Present thread only, like everything here. */
+static uint64_t s_phCompose, s_phLeftDraw, s_phBottomDraw, s_phRightJoin, s_phRightDraw;
+static unsigned s_phSamples, s_phStereo;
+
+/* Perf round 3: the left eye's draw inputs, snapshotted before the
+ * right-eye compose is kicked. The compose module's side/wide
+ * outputs (PbW2_TopSides / PbW2_WideTop) are shared statics the
+ * right pass regenerates, which is why the right compose used to
+ * start only after the left draw had consumed them — serializing
+ * the two eyes' presents. The snapshot (24 KiB of sides, 120 KiB of
+ * wide layout) costs a fraction of a millisecond and lets the right
+ * compose run on the worker while this thread draws the left eye
+ * and the bottom screen. draw_top_eye consults the overrides while
+ * s_eyeOverrideActive; the centre and ink buffers were always
+ * present-owned and need no snapshot. */
+static u16 s_leftSides[64 * GAME_HEIGHT];
+static u16 s_leftWide[320 * GAME_HEIGHT];
+static const u16 *s_eyeSidesOverride, *s_eyeWideOverride;
+static bool s_eyeOverrideActive;
+
+/* Perf round 3: wide-bottom reuse. The wide bottom picture changes
+ * only when the bottom screen's layout content does (in battle it
+ * sits static through whole animations), but the wide path used to
+ * re-blit all 320x192 pixels every present. Mirror of the retained
+ * bottom cache's discipline for the wide buffer: keep the last
+ * drawn picture and the framebuffers it was drawn into; a present
+ * whose picture is unchanged and whose draw buffer already holds
+ * it skips the blit. Any present that does not take the wide path
+ * (settings, clears, flat bottom) breaks the streak, because other
+ * writers may have touched those framebuffers meanwhile. */
+static u16 s_wideBotPrev[320 * GAME_HEIGHT];
+static u16 *s_wideBotFbs[2];
+static bool s_wideBotValid;
 
 static uint64_t top_frame_hash(const u16 *pic, const u32 *ink) {
     uint64_t hash = 1469598103934665603ull;
@@ -255,9 +297,9 @@ static void ComposeJob_Join(void) {
  * still GPU-rendered, with its texture cache and edge settings; only
  * the native-resolution upscale is flat-only. */
 static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bool stereo) {
-    const u16 *sides = PbW2_TopSides();
+    const u16 *sides = s_eyeOverrideActive ? s_eyeSidesOverride : PbW2_TopSides();
     const u16 *native = stereo ? NULL : PbW2_NativeTop();
-    const u16 *wideTop = PbW2_WideTop();
+    const u16 *wideTop = s_eyeOverrideActive ? s_eyeWideOverride : PbW2_WideTop();
     /* The chosen variant, logged once per change per eye
      * (presentation uniformity F4): which variant an eye got
      * decides whether the wide/native treatments are visible at
@@ -397,6 +439,7 @@ void GxShim_Present(uint32_t flags) {
              * composes overlapped. If no worker is available the sub
              * engine composes inline after the main engine, as
              * before. */
+            uint64_t phStart = svcGetSystemTick();
             PbW2_ComposeBegin(topInk, bottomInk);
             bool subKicked = false;
             if (PbW2_ComposeMainUpper() ? bottom : top)
@@ -405,6 +448,7 @@ void GxShim_Present(uint32_t flags) {
             if (subKicked) ComposeJob_Join();
             else PbW2_ComposeSubScreen(top, bottom, topInk, bottomInk);
             PbW2_ComposeFinishWide(top, bottom);
+            uint64_t phCompose = svcGetSystemTick();
             if (!has_text_ink(topInk)) topInk = NULL;
             if (!has_text_ink(bottomInk)) bottomInk = NULL;
             if (top) {
@@ -416,42 +460,95 @@ void GxShim_Present(uint32_t flags) {
                 s_topHash = hash;
                 s_topHashValid = true;
             }
-            if (top) {
-                /* Through the configured presentation chain (wide
-                 * layout / native / wide sides / centre), for the
-                 * flat draw and the stereo left eye alike: this eye
-                 * pass's variants are the ones the accessors describe
-                 * until the right compose below replaces them. */
-                draw_top_eye(top, options, topInk, s_stereoOn);
-            }
-            /* Stereo right eye: kicked to the compose worker BEFORE
-             * the bottom draw so the compose overlaps it, and joined
-             * after. The wide-bottom pointer is fetched first: the
-             * worker's compose begins a new frame (resetting the
-             * have-flags), and the bottom draw must use this frame's
-             * result. The right compose writes only the right-eye
-             * buffers and its own wide-top output, neither of which
-             * the bottom draw reads; the top draw above has already
-             * consumed this frame's sides/native/wide-top outputs. */
+            /* Stereo right eye (perf round 3): the compose is kicked
+             * BEFORE the left draw, not after it. The kick used to be
+             * ordered last because the right pass regenerates the
+             * compose module's shared side/wide outputs the left draw
+             * reads; those outputs are snapshotted into present-owned
+             * buffers below, and draw_top_eye reads the snapshots
+             * while the override is active. The wide-bottom pointer
+             * is likewise fetched before the kick: the worker's
+             * compose begins a new frame (resetting the have-flags),
+             * and the bottom draw must use this frame's result - its
+             * pixels are compared/copied for the reuse cache at the
+             * same point, while the left pass's outputs are still
+             * the live ones. The right compose writes only the
+             * right-eye buffers and its own wide-top output, neither
+             * of which the left or bottom draws read once the
+             * snapshots are taken. */
             const u16 *wideBottom = PbW2_WideBottom();
+            bool wideBotSame = false;
+            if (bottom && wideBottom && (options & DISPLAY_WIDE_FIELD)) {
+                wideBotSame = s_wideBotValid &&
+                              !memcmp(wideBottom, s_wideBotPrev, sizeof s_wideBotPrev);
+                if (!wideBotSame) {
+                    memcpy(s_wideBotPrev, wideBottom, sizeof s_wideBotPrev);
+                    s_wideBotValid = true;
+                    s_wideBotFbs[0] = s_wideBotFbs[1] = NULL;
+                }
+            } else {
+                /* Any present that does not draw the wide bottom
+                 * breaks the reuse streak (see the cache's comment). */
+                s_wideBotValid = false;
+            }
+            if (s_stereoOn && top) {
+                const u16 *snapSides = PbW2_TopSides();
+                if (snapSides) {
+                    memcpy(s_leftSides, snapSides, sizeof s_leftSides);
+                    s_eyeSidesOverride = s_leftSides;
+                } else {
+                    s_eyeSidesOverride = NULL;
+                }
+                const u16 *snapWide = PbW2_WideTop();
+                if (snapWide) {
+                    memcpy(s_leftWide, snapWide, sizeof s_leftWide);
+                    s_eyeWideOverride = s_leftWide;
+                } else {
+                    s_eyeWideOverride = NULL;
+                }
+                s_eyeOverrideActive = true;
+            }
             u32 *rightInk = NULL;
             bool rightKicked = false;
             if (s_stereoOn && top) {
-                rightInk = sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
+                rightInk = sharpText && ((options & DISPLAY_TOP_FIT) | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD)
                                ? s_topInkRight : NULL;
                 PbW2_ComposeSetEyeShift(eyeShift);
                 rightKicked = ComposeJob_Kick(CJ_FULL, s_topRight, NULL, rightInk, NULL);
                 if (!rightKicked)
                     PbW2_ComposeScreensWithText(s_topRight, NULL, rightInk, NULL);
             }
+            if (top) {
+                /* Through the configured presentation chain (wide
+                 * layout / native / wide sides / centre), for the
+                 * flat draw and the stereo left eye alike: in stereo
+                 * this eye pass's variants come from the snapshots
+                 * above, so the draw is unaffected by the right
+                 * compose now running on the worker. */
+                draw_top_eye(top, options, topInk, s_stereoOn);
+            }
+            s_eyeOverrideActive = false;
+            uint64_t phLeftDraw = svcGetSystemTick();
             {
                 if (bottom && wideBottom && (options & DISPLAY_WIDE_FIELD)) {
                     Present_DrawBottomCached(NULL, 0, NULL);
-                    Present_BlitRGB565(GFX_BOTTOM, wideBottom, 320, GAME_HEIGHT);
+                    u16 bStride, bWidth;
+                    u16 *bfb = landscape_fb(GFX_BOTTOM, &bStride, &bWidth);
+                    bool held = wideBotSame && bfb &&
+                                (bfb == s_wideBotFbs[0] || bfb == s_wideBotFbs[1]);
+                    if (!held) {
+                        Present_BlitRGB565(GFX_BOTTOM, wideBottom, 320, GAME_HEIGHT);
+                        if (bfb && bfb != s_wideBotFbs[0]) {
+                            s_wideBotFbs[1] = s_wideBotFbs[0];
+                            s_wideBotFbs[0] = bfb;
+                        }
+                    }
                 } else {
                     Present_DrawBottomCached(bottom, options, bottomInk);
                 }
             }
+            uint64_t phBottomDraw = svcGetSystemTick();
+            uint64_t phRightJoin = phBottomDraw, phEnd = phBottomDraw;
             if (s_stereoOn && top) {
                 /* The bottom screen has no second eye and was already
                  * drawn from the left pass; draw the right eye the
@@ -459,12 +556,21 @@ void GxShim_Present(uint32_t flags) {
                  * through the same presentation chain — the accessors
                  * now describe the right pass's variants. */
                 if (rightKicked) ComposeJob_Join();
+                phRightJoin = svcGetSystemTick();
                 if (!has_text_ink(rightInk)) rightInk = NULL;
                 s_drawSide = GFX_RIGHT;
                 draw_top_eye(s_topRight, options, rightInk, true);
                 s_drawSide = GFX_LEFT;
+                phEnd = svcGetSystemTick();
             }
             if (s_stereoOn) PbW2_ComposeSetEyeShift(0);
+            s_phCompose += phCompose - phStart;
+            s_phLeftDraw += phLeftDraw - phCompose;
+            s_phBottomDraw += phBottomDraw - phLeftDraw;
+            s_phRightJoin += phRightJoin - phBottomDraw;
+            s_phRightDraw += phEnd - phRightJoin;
+            ++s_phSamples;
+            if (s_stereoOn) ++s_phStereo;
             pbw2_game_notify_present();
         }
     }
@@ -751,6 +857,23 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
         unsigned drawUs = drawTicks * 1000000ull / ((uint64_t)presents * SYSCLOCK_ARM11);
         unsigned flushUs = flushTicks * 1000000ull / ((uint64_t)presents * SYSCLOCK_ARM11);
         Log_Line("PERF", "LCD %u fps, update and compose avg %u us, flush and swap avg %u us", next.fps, drawUs, flushUs);
+#if defined(PBW2_LINK_GAME)
+        /* Perf round 3: the present's own phase split, drained on
+         * the PERF cadence. Averages are per present over every
+         * present since the last drain (the segments accumulate in
+         * GxShim_Present, which runs once per main-loop present). */
+        if (s_phSamples) {
+            Log_Line("PRES2", "present avg us: compose=%u leftdraw=%u bottom=%u rightjoin=%u rightdraw=%u (n=%u, stereo %u)",
+                     (unsigned)(s_phCompose * 1000000ull / ((uint64_t)s_phSamples * SYSCLOCK_ARM11)),
+                     (unsigned)(s_phLeftDraw * 1000000ull / ((uint64_t)s_phSamples * SYSCLOCK_ARM11)),
+                     (unsigned)(s_phBottomDraw * 1000000ull / ((uint64_t)s_phSamples * SYSCLOCK_ARM11)),
+                     (unsigned)(s_phRightJoin * 1000000ull / ((uint64_t)s_phSamples * SYSCLOCK_ARM11)),
+                     (unsigned)(s_phRightDraw * 1000000ull / ((uint64_t)s_phSamples * SYSCLOCK_ARM11)),
+                     s_phSamples, s_phStereo);
+            s_phCompose = s_phLeftDraw = s_phBottomDraw = s_phRightJoin = s_phRightDraw = 0;
+            s_phSamples = s_phStereo = 0;
+        }
+#endif
     }
     presents = freshFrames = 0;
     drawTicks = flushTicks = workTicks = worstTicks = 0;
@@ -803,6 +926,11 @@ static void clear_screen(gfxScreen_t screen) {
 }
 
 void Present_Clear(uint32_t flags) {
+    if (flags & PBW2_SCREEN_BOTTOM) {
+        /* The clear rewrites the bottom framebuffer directly: any
+         * wide-bottom reuse record for it is void. */
+        s_wideBotValid = false;
+    }
     if (flags & PBW2_SCREEN_TOP) {
         clear_screen(GFX_TOP);
     }

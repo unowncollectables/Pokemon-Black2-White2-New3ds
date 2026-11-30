@@ -16,6 +16,12 @@
  * Game thread only (fills happen on the game thread). */
 void PbW2_FsTakeFillStats(uint32_t *fills, uint32_t *usec);
 
+/* Per-frame fill accounting (perf round 3): like the window pair
+ * above, but drained once per game frame by LogFramePhases so the
+ * [SPIKE] autopsy can split the worst frame's own update time into
+ * card stall vs game CPU. Game thread only. */
+void PbW2_FsTakeFrameFillStats(uint32_t *fills, uint32_t *usec);
+
 /* Autopsy support (Build 30): drains the slowest-single-fill record
  * kept beside the counters above. Copies the fill's path into the
  * caller's buffer (truncated to cap) and its block number out, and

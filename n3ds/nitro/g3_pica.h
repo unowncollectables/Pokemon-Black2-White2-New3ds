@@ -105,6 +105,29 @@ bool PbW2_PicaPairReady(void);
 bool PbW2_PicaStagePairLeft(uint32_t clearColor, float clearDepth, uint16_t *result);
 bool PbW2_PicaBeginPairRight(unsigned alphaRef);
 bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *result);
+/* Pair-async failure reasons (perf round 3): every refusal in the
+ * stage/finish path and every capacity refusal in PbW2_PicaTriangle
+ * records its reason here, so the raster's degrade line can name
+ * why a frame fell back to force-sync instead of the old once-per-
+ * boot silence. The raster drains the record before each pair
+ * attempt and reads it after a failed one; the value is the LAST
+ * refusal of the attempt, which is the step that actually failed.
+ * Codes are stable log vocabulary (g3_raster.c maps them to names). */
+enum {
+    PBW2_PAIR_FAIL_NONE = 0,   /* no refusal recorded / walk failed elsewhere */
+    PBW2_PAIR_FAIL_STAGED,     /* a pair was already staged */
+    PBW2_PAIR_FAIL_NO_BATCHES, /* left eye produced no batches */
+    PBW2_PAIR_FAIL_NATIVE,     /* native frame: flat-only, never pairs */
+    PBW2_PAIR_FAIL_WIDE_ALLOC, /* wide (right-eye) buffers unavailable */
+    PBW2_PAIR_FAIL_NO_PAIRBUF, /* WIDTH pair buffers missing / bad width */
+    PBW2_PAIR_FAIL_ASYNC_OFF,  /* gpu_async off or a force-sync frame */
+    PBW2_PAIR_FAIL_PENDING,    /* previous frame's fence did not complete */
+    PBW2_PAIR_FAIL_NOT_STAGED, /* finish/begin without a staged pair */
+    PBW2_PAIR_FAIL_FRAME_BEGIN,/* C3D_FrameBegin refused the submission */
+    PBW2_PAIR_FAIL_ARENA,      /* vertex/batch arena capacity across two eyes */
+    PBW2_PAIR_FAIL_COUNT
+};
+int PbW2_PicaPairFail(void);
 bool PbW2_PicaResolvedPair(void);
 const uint16_t *PbW2_PicaResolvedCentreRight(void);
 /* Forces the next PbW2_PicaFinish to run synchronously (DS capture

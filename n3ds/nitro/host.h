@@ -41,6 +41,7 @@ void NitroHost_SetTouch(uint16_t x, uint16_t y, bool pressed);
  * the wait the thread is stuck in instead of just "did NOT park". */
 void Pbw2_HostRequestGamePark(void);
 int Pbw2_HostGameParkCount(void);
+int Pbw2_HostGameParkRequested(void);
 void Pbw2_HostParkPoint(void);
 
 enum Pbw2GamePhase {

@@ -99,6 +99,21 @@ static void IrCheck_RecvByte(IrTransfer *transfer) {
 }
 
 BOOL IrCheck_IsGenuineCard(void) {
+#ifdef PBW2_N3DS
+    /* EXP-path lane (ghost/exp-path): on DS hardware this interrogates
+     * the cartridge's infrared chip through the card-slot SPI registers
+     * (command 0x08, genuine answer 0xaa). The port has no IR chip
+     * behind its emulated register page (reg_MI_MCD0, 0x040001a2), so
+     * the read-back can never be 0xaa and the check fails
+     * unconditionally. Every caller treats that as a real verdict:
+     * IsExpGainEnabled disables ALL battle EXP/EV awards (the Gen 5
+     * anti-piracy behaviour, triggering on a legitimate install), and
+     * GameBeaconSys_CheckGenuineCard hides the Join Avenue "new" mask.
+     * The port's ROM comes from the user's own genuine cartridge by
+     * construction (patch-builder, BYO-ROM), so the retail-genuine
+     * answer is the only honest one here. See exp-path.md. */
+    return TRUE;
+#endif
     IrCheck_ReadId();
     if (IrCheck_ReadId() == IR_ID) {
         return TRUE;

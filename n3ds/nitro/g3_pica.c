@@ -153,6 +153,16 @@ typedef struct {
 static PicaPairStage s_pairStage;
 static bool s_pairForceNewBatch;
 static unsigned s_pairQueued;
+/* Last pair-path refusal (PBW2_PAIR_FAIL_*), for the raster's
+ * degrade line. Written at each refusal below; drained and read
+ * through PbW2_PicaPairFail. */
+static int s_pairFail;
+
+int PbW2_PicaPairFail(void) {
+    int reason = s_pairFail;
+    s_pairFail = PBW2_PAIR_FAIL_NONE;
+    return reason;
+}
 
 bool PbW2_PicaInit(void) {
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return false;
@@ -271,8 +281,33 @@ static void pica_exit_step(const char *what) {
 
 void PbW2_PicaExit(void) {
     if (!s_ready) return;
+    /* Round 3: the unparked shutdown state, decided once. A park was
+     * requested (so this is Shutdown, not the PicaInit failure path)
+     * and the game side never parked — in Run 26 (Build 44) it was
+     * still fenced inside its own C3D frame fence when the deadline
+     * expired, i.e. GSP event delivery is starved and the GX command
+     * queue can never drain. In that state two of the teardown steps
+     * below are waits on exactly that queue:
+     *   - C3D_RenderTargetDelete on a non-linked target (the port
+     *     never calls C3D_RenderTargetSetOutput, so all three of its
+     *     targets are non-linked) runs C3Di_WaitAndClearQueue(-1) =
+     *     gxCmdQueueWait(queue, -1) — no timeout. Run 26's log ends
+     *     right after "pica: texture cache evicted", i.e. inside the
+     *     first of these deletes.
+     *   - C3D_Fini's C3Di_RenderQueueExit opens with the same
+     *     WaitAndClearQueue(-1).
+     * (Both verified in the citro3d 1.7.1 source and in the shipped
+     * libcitro3d.a: mvn r2/r3 = -1 into gxCmdQueueWait.) On the
+     * unparked path those calls are skipped whole — process exit
+     * reclaims the targets and the GPU session anyway, and hanging
+     * the exit on a queue that cannot drain was the defect. Every
+     * other step (the frees: pure free()/linearFree chains, read in
+     * full) runs on both paths, and the parked path is step-for-step
+     * the round-2 teardown, just with finer step lines. */
+    bool parked = Pbw2_HostGameParkCount() > 0;
+    bool skipGpuWaits = Pbw2_HostGameParkRequested() && !parked;
     if (s_pending.active) {
-        if (Pbw2_HostGameParkCount() > 0) {
+        if (parked) {
             /* The game side is parked, so nothing new can be queued
              * behind the pending frame, and the park itself proves
              * the frame's waits can still complete (the thread got
@@ -303,20 +338,45 @@ void PbW2_PicaExit(void) {
         if (s_program.vertexShader) shaderProgramFree(&s_program);
         DVLB_Free(s_shader);
     }
+    pica_exit_step("pica: shader freed");
     if (s_widePixels) linearFree(s_widePixels);
-    if (s_wideTarget) C3D_RenderTargetDelete(s_wideTarget);
+    if (s_wideTarget && !skipGpuWaits) {
+        C3D_RenderTargetDelete(s_wideTarget);
+        pica_exit_step("pica: wide target deleted");
+    }
     if (s_widePixelsRight) linearFree(s_widePixelsRight);
-    if (s_wideTargetRight) C3D_RenderTargetDelete(s_wideTargetRight);
+    if (s_wideTargetRight && !skipGpuWaits) {
+        C3D_RenderTargetDelete(s_wideTargetRight);
+        pica_exit_step("pica: wide right target deleted");
+    }
     if (s_pixelsRight) linearFree(s_pixelsRight);
-    if (s_targetRight) C3D_RenderTargetDelete(s_targetRight);
+    if (s_targetRight && !skipGpuWaits) {
+        C3D_RenderTargetDelete(s_targetRight);
+        pica_exit_step("pica: right target deleted");
+    }
     if (s_pixels) linearFree(s_pixels);
     if (s_vertices) linearFree(s_vertices);
-    if (s_target) C3D_RenderTargetDelete(s_target);
-    pica_exit_step("pica: targets and shader freed");
-    pica_exit_step("pica: C3D_Fini begin");
-    C3D_Fini();
-    s_ready = false;
-    pica_exit_step("pica: C3D_Fini done");
+    if (s_target && !skipGpuWaits) {
+        C3D_RenderTargetDelete(s_target);
+        pica_exit_step("pica: main target deleted");
+    }
+    if (skipGpuWaits) {
+        pica_exit_step("pica: render target deletes SKIPPED (game side never parked; "
+                       "C3D_RenderTargetDelete waits on the starved GX command queue — "
+                       "the OS reclaims the targets at process exit)");
+    } else {
+        pica_exit_step("pica: targets and shader freed");
+    }
+    if (skipGpuWaits) {
+        s_ready = false;
+        pica_exit_step("pica: C3D_Fini SKIPPED (C3Di_RenderQueueExit opens with the "
+                       "same queue wait; the OS reclaims the GPU at process exit)");
+    } else {
+        pica_exit_step("pica: C3D_Fini begin");
+        C3D_Fini();
+        s_ready = false;
+        pica_exit_step("pica: C3D_Fini done");
+    }
 }
 
 static bool s_initTried;
@@ -482,7 +542,10 @@ unsigned PbW2_PicaTextureAlpha(int texture) {
 
 bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest test,
                       bool decal, unsigned translucentId, bool writeDepth) {
-    if (s_vertexCount + 3 > VERTICES) return false;
+    if (s_vertexCount + 3 > VERTICES) {
+        s_pairFail = PBW2_PAIR_FAIL_ARENA;
+        return false;
+    }
     Batch *batch = s_batchCount ? &s_batch[s_batchCount - 1] : NULL;
     /* The right eye of a staged pair always opens a fresh batch, even
      * when its first triangle's state matches the left eye's last
@@ -494,7 +557,10 @@ bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest te
     }
     if (!batch || batch->texture != texture || batch->test != test || batch->translucentId != translucentId
         || batch->writeDepth != writeDepth || batch->decal != decal) {
-        if (s_batchCount == BATCHES) return false;
+        if (s_batchCount == BATCHES) {
+            s_pairFail = PBW2_PAIR_FAIL_ARENA;
+            return false;
+        }
         batch = &s_batch[s_batchCount++];
         *batch = (Batch){s_vertexCount, 0, texture, test, translucentId, decal, writeDepth};
     }
@@ -865,21 +931,49 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
  * first use, so every failure still happens before any GPU
  * submission. The native frame never stages: it is flat-only. */
 bool PbW2_PicaStagePairLeft(uint32_t clearColor, float clearDepth, uint16_t *result) {
-    if (s_pairStage.staged) return false;
-    if (!s_batchCount) return false;
-    if (s_native) return false;
-    if (s_renderWidth > WIDTH) {
-        if (s_renderWidth > LCD_WIDTH) return false;
-        if (!ensure_wide() || !wide_pair_ready()) return false;
-    } else {
-        if (s_renderWidth != WIDTH) return false;
-        if (!s_targetRight || !s_pixelsRight) return false;
+    if (s_pairStage.staged) {
+        s_pairFail = PBW2_PAIR_FAIL_STAGED;
+        return false;
     }
-    if (!pica_async() || s_forceSync) return false;
+    if (!s_batchCount) {
+        s_pairFail = PBW2_PAIR_FAIL_NO_BATCHES;
+        return false;
+    }
+    if (s_native) {
+        s_pairFail = PBW2_PAIR_FAIL_NATIVE;
+        return false;
+    }
+    if (s_renderWidth > WIDTH) {
+        if (s_renderWidth > LCD_WIDTH) {
+            s_pairFail = PBW2_PAIR_FAIL_NO_PAIRBUF;
+            return false;
+        }
+        if (!ensure_wide() || !wide_pair_ready()) {
+            s_pairFail = PBW2_PAIR_FAIL_WIDE_ALLOC;
+            return false;
+        }
+    } else {
+        if (s_renderWidth != WIDTH) {
+            s_pairFail = PBW2_PAIR_FAIL_NO_PAIRBUF;
+            return false;
+        }
+        if (!s_targetRight || !s_pixelsRight) {
+            s_pairFail = PBW2_PAIR_FAIL_NO_PAIRBUF;
+            return false;
+        }
+    }
+    if (!pica_async() || s_forceSync) {
+        s_pairFail = PBW2_PAIR_FAIL_ASYNC_OFF;
+        return false;
+    }
     /* Same safety net as PbW2_PicaFinish: never stage over an
      * unresolved frame. The raster resolves at the top of every
      * publish, so this only fires on a fence failure there. */
-    if (s_pending.active && !PbW2_PicaResolvePending()) return false;
+    if (s_pending.active && !PbW2_PicaResolvePending()) {
+        s_pairFail = PBW2_PAIR_FAIL_PENDING;
+        return false;
+    }
+    s_pairFail = PBW2_PAIR_FAIL_NONE;
     s_pairStage = (PicaPairStage){true, s_batchCount, clearColor, clearDepth, result,
                                   s_centreAlpha, s_renderWidth, s_renderWidth, svcGetSystemTick()};
     return true;
@@ -890,7 +984,10 @@ bool PbW2_PicaStagePairLeft(uint32_t clearColor, float clearDepth, uint16_t *res
  * cache's frame stamp — both eyes are one game frame). The first
  * triangle submitted after this call always opens a fresh batch. */
 bool PbW2_PicaBeginPairRight(unsigned alphaRef) {
-    if (!s_pairStage.staged) return false;
+    if (!s_pairStage.staged) {
+        s_pairFail = PBW2_PAIR_FAIL_NOT_STAGED;
+        return false;
+    }
     if (!PbW2_PicaEnabled()) return false;
     set_alpha_ref(alphaRef);
     s_pairForceNewBatch = true;
@@ -908,15 +1005,20 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
     /* Exit park point (round 2): same reasoning as PbW2_PicaFinish —
      * the stereo pair's finish enters the same C3D fences. */
     Pbw2_HostParkPoint();
-    if (!s_pairStage.staged) return false;
+    if (!s_pairStage.staged) {
+        s_pairFail = PBW2_PAIR_FAIL_NOT_STAGED;
+        return false;
+    }
     uint64_t start = s_pairStage.start;
     bool async = pica_async() && !s_forceSync;
     s_forceSync = false;
     if (async && s_pending.active && !PbW2_PicaResolvePending()) {
+        s_pairFail = PBW2_PAIR_FAIL_PENDING;
         s_pairStage.staged = false;
         return false;
     }
     if (!C3D_FrameBegin(0)) {
+        s_pairFail = PBW2_PAIR_FAIL_FRAME_BEGIN;
         s_pairStage.staged = false;
         return false;
     }
@@ -977,6 +1079,7 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
     }
     /* Beginning the next frame waits for its predecessor, including the transfers. */
     if (!C3D_FrameBegin(0)) {
+        s_pairFail = PBW2_PAIR_FAIL_FRAME_BEGIN;
         s_pairStage.staged = false;
         return false;
     }

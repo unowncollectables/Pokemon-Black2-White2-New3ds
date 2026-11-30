@@ -251,6 +251,16 @@ int Pbw2_HostGameParkCount(void) {
     return __atomic_load_n(&s_exit_park_count, __ATOMIC_ACQUIRE);
 }
 
+/* Whether a shutdown park has been requested at all (round 3).
+ * Teardown steps that wait on GSP event delivery are only safe to
+ * skip when a shutdown is actually in progress AND the game side
+ * failed to park; PbW2_PicaExit also runs outside shutdown (the
+ * PicaInit failure path), where the full teardown must run as
+ * always. One atomic load, like the park points. */
+int Pbw2_HostGameParkRequested(void) {
+    return __atomic_load_n(&s_exit_park_requested, __ATOMIC_ACQUIRE);
+}
+
 void Pbw2_HostGamePhaseSet(int phase) {
     __atomic_store_n(&s_game_phase, phase, __ATOMIC_RELAXED);
 }
