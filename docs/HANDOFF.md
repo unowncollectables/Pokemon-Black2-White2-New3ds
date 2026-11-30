@@ -4,15 +4,22 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
-## Library optimisation (default on, awaiting hardware battle A/B)
+## Library and game-code optimisation (default on, awaiting hardware playtest)
 
-Game and library C is compiled at -O0 except NNS g3d and NITRO fx/gx
-(`lib/nnsys/src/g3d`, `lib/nitro/src/fx`, `lib/nitro/src/gx`), which
-are -O2 by default with -fno-strict-aliasing -fwrapv
--fno-delete-null-pointer-checks. To build without it, set
-`PBW2_GAME_OPT_LIBS=none` (or empty) for the build. The boot log line
-`[3DS] optimised library trees:` records which build it is. Details and
-the A/B to run: [perf/grok-perf-catalogue.md](perf/grok-perf-catalogue.md) (P3).
+Game and library C was compiled at -O0. Now -O2 by default, with
+-fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks:
+
+- SDK trees NNS g3d/g2d/gfd, NITRO fx/gx and SPL (#37, #39). Opt out with
+  `PBW2_GAME_OPT_LIBS=none` (or empty).
+- Game code `src/gfl`, `src/field`, `src/system` (#40). Opt out with
+  `PBW2_GAME_OPT_SRC=none` (or empty); `all` = all of `src`, or give an
+  explicit comma list such as `src/gfl`.
+
+The boot log lines `[3DS] optimised library trees:` and
+`[3DS] optimised game trees:` record which build it is. Any bug that
+appears only at -O2 (compare with an opt-out build) is a decomp UB
+hazard: see the audit and the A/B in
+[perf/grok-perf-catalogue.md](perf/grok-perf-catalogue.md).
 
 ## Logger (branch ghost/b2w2-logger-hwtest)
 

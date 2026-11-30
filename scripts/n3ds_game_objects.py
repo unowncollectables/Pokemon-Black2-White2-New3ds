@@ -71,13 +71,52 @@ DEFAULT_OPT_LIBS = ("lib/nnsys/src/g3d,lib/nitro/src/fx,lib/nitro/src/gx,"
                     "lib/nnsys/src/g2d,lib/nnsys/src/gfd,lib/spl/src")
 
 
-def opt_prefixes() -> list[str]:
-    raw = os.environ.get("PBW2_GAME_OPT_LIBS")
-    if raw is None:
-        raw = DEFAULT_OPT_LIBS
+# Game code (src/) is a separate list from the library default above
+# (grok/field-perf-2). SoulSilver builds its decompiled game code at -O2;
+# here src/gfl, src/field and src/system are -O2 by default (owner's call,
+# PR #40), awaiting a hardware playtest. Opt out with PBW2_GAME_OPT_SRC=none.
+#
+# PBW2_GAME_OPT_SRC unset           -> DEFAULT_OPT_SRC ("field")
+# PBW2_GAME_OPT_SRC=none or ""      -> opt-out: src/ at -O0
+# PBW2_GAME_OPT_SRC=field           -> src/gfl,src/field,src/system
+# PBW2_GAME_OPT_SRC=a,b             -> exactly those prefixes (e.g. src/gfl)
+#
+# Audit of src/gfl + src/field + src/system at -O2 with these flags
+# (devkitARM GCC 16.1): all 591 files compile; one -Wreturn-type
+# (CreateGameEntryPointEvent falls off the end only for an invalid entry
+# point) and 126 -Wmaybe-uninitialized. The ones spot-checked are
+# switch/flag-guarded locals or original-game bugs the decomp already marks
+# (e.g. SpawnZoneNPCByUID, BUGFIX-guarded): there the stale value read
+# differs between -O0 and -O2, as it did between builds on the DS. That is
+# why a hardware playtest matters. Busy-wait loops in these trees all call a function
+# each pass, so none can be hoisted.
+DEFAULT_OPT_SRC = "field"
+OPT_SRC_ALIASES = {"field": "src/gfl,src/field,src/system", "all": "src"}
+
+
+def _prefix_list(raw: str) -> list[str]:
     if raw.strip().lower() == "none":
         return []
     return [p.strip().strip("/") for p in raw.split(",") if p.strip().strip("/")]
+
+
+def opt_lib_prefixes() -> list[str]:
+    raw = os.environ.get("PBW2_GAME_OPT_LIBS")
+    if raw is None:
+        raw = DEFAULT_OPT_LIBS
+    return [p for p in _prefix_list(raw) if not p.startswith("src")]
+
+
+def opt_src_prefixes() -> list[str]:
+    raw = os.environ.get("PBW2_GAME_OPT_SRC")
+    if raw is None:
+        raw = DEFAULT_OPT_SRC
+    raw = OPT_SRC_ALIASES.get(raw.strip().lower(), raw)
+    return [p for p in _prefix_list(raw) if p == "src" or p.startswith("src/")]
+
+
+def opt_prefixes() -> list[str]:
+    return opt_lib_prefixes() + opt_src_prefixes()
 
 
 def sources(root: Path) -> list[Path]:
@@ -183,7 +222,8 @@ def write_status(counts: dict[str, tuple[int, int, int, int]]) -> None:
         f"#define PBW2_B2_LIB_C_TOTAL {b2[3]}\n"
         f"#define PBW2_W2_LIB_C_OK {w2[2]}\n"
         f"#define PBW2_W2_LIB_C_TOTAL {w2[3]}\n"
-        f"#define PBW2_GAME_OPT_LIBS \"{','.join(opt_prefixes()) or 'none'}\"\n\n"
+        f"#define PBW2_GAME_OPT_LIBS \"{','.join(opt_lib_prefixes()) or 'none'}\"\n"
+        f"#define PBW2_GAME_OPT_SRC \"{','.join(opt_src_prefixes()) or 'none'}\"\n\n"
         "#endif\n"
     )
 
@@ -193,7 +233,8 @@ def main() -> int:
     arch_flags = arch(cc)
     print("compiler", cc)
     print("arch", " ".join(arch_flags))
-    print("optimised library trees:", ",".join(opt_prefixes()) or "none")
+    print("optimised library trees:", ",".join(opt_lib_prefixes()) or "none")
+    print("optimised game trees:", ",".join(opt_src_prefixes()) or "none")
     counts = {}
     lines = []
     failed_src = False
