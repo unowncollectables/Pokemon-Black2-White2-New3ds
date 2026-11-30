@@ -106,8 +106,27 @@ typedef struct GcFrame {
      * present to the finished picture, as compose applies it to the
      * native top (grok/mega-perf-7). */
     u16 bright;
+    /* 2D alpha blend (grok/mega-perf-9). runs[] are the frame's layers
+     * in drawing order (one BG layer, or one priority's OBJs, each),
+     * with whether the layer is a second target and whether it is the
+     * one first-target BG; the pass keeps "the pixel below is a second
+     * target" in the stencil buffer and blends the first-target layer
+     * with constant factors eva/16, evb/16 where it is set. blend is
+     * false for frames without an acting alpha effect (the pass is the
+     * old one, unchanged). */
+    bool blend;
+    u8 eva, evb;
+    u8 backdropSecond, bg0Second;
+    unsigned runCount;
+    struct {
+        u16 start, count;
+        u8 second, first;
+    } runs[20];
 } GcFrame;
 
+/* g3_pica.c: whether the GPU pass can draw a blended frame (its
+ * target has the stencil it needs). */
+bool PbW2_PicaGcCanBlend(void);
 void PbW2_GcAtlasReset(GcAtlas *atlas);
 /* Builds the quads for one layer into quads[]; returns their count,
  * or -1 if the atlas filled (the caller falls back to the CPU layer). */

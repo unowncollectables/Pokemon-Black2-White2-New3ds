@@ -2319,6 +2319,76 @@ static const char *check_gc_effects(char *detail, size_t size) {
     return frames == 24 && refused == 24 && faded ? NULL : detail;
 }
 
+/* GPU compositor alpha blend (mega-perf-9): BG1 as the first target
+ * over random second-target sets (BG0 = the 3D layer, OBJ, backdrop),
+ * random EVA/EVB, BG1 in front of or behind the 3D layer, and the
+ * battle's literal BLDCNT 0x3d42. Every pixel the CPU did not blend
+ * must be identical; blended pixels may differ by the approved 8-bit
+ * blend rule (at most 2 levels per 5-bit channel). */
+const u8 *PbW2_ComposeBlendedMask(void);
+static const char *check_gc_alpha(char *detail, size_t size) {
+    static u8 mask[256 * 192];
+    unsigned frames = 0, blendedPixels = 0, roundDiffer = 0, maxDelta = 0;
+    s_fuzz = 0x3c6ef372fe94f82bull;
+    PbW2_GpuComposeSetPresentState(true, false);
+    for (unsigned state = 0; state < 20; ++state) {
+        gc_frame_setup();
+        u16 seed = (u16)fuzz32();
+        u16 second = (u16)(fuzz32() & 0x3d);
+        if (!second) second = 0x01;
+        u16 bldcnt = state == 0 ? 0x3d42 : (u16)(0x0042 | (second << 8));
+        u16 bldalpha = state == 0 ? 0x0a06 : (u16)((fuzz32() % 18) | ((fuzz32() % 18) << 8));
+        PBW2_VU16(0x04000050) = bldcnt;
+        PBW2_VU16(0x04000052) = bldalpha;
+        PBW2_VU16(0x04000054) = 0;
+        PBW2_VU16(0x0400006c) = 0;
+        u32 alpha3d = state & 1 ? 15 : 31;
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, (u16)(seed ^ 0x5555));
+        PbW2_ComposeScreens(pixels, NULL);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(alpha3d, seed);
+        if (!PbW2_G3PublishedGc() || !gc_take_picture()) {
+            snprintf(detail, size, "state %u (bldcnt %04x bldalpha %04x): not composed on the GPU", state, bldcnt,
+                     bldalpha);
+            return detail;
+        }
+        if (!gc_reference(alpha3d, seed)) return "no CPU native reference";
+        const u8 *cpuMask = PbW2_ComposeBlendedMask();
+        if (!cpuMask) return "CPU compose saw no alpha effect";
+        memcpy(mask, cpuMask, sizeof mask);
+        for (unsigned y = 0; y < 240; ++y)
+            for (unsigned x = 0; x < 400; ++x) {
+                unsigned n = y * 400 + x;
+                bool blended = x >= 40 && x < 360 && mask[((8 * y + 4) / 10) * 256 + (8 * (x - 40) + 4) / 10];
+                blendedPixels += blended;
+                u16 a = s_gcRef[n], b = s_gcPic[n];
+                if (a == b) continue;
+                int d[3] = { (a >> 11) - (b >> 11), ((a >> 6) & 31) - ((b >> 6) & 31), (a & 31) - (b & 31) };
+                unsigned m = 0;
+                for (int c = 0; c < 3; ++c) {
+                    unsigned v = (unsigned)(d[c] < 0 ? -d[c] : d[c]);
+                    if (v > m) m = v;
+                }
+                if (m > maxDelta) maxDelta = m;
+                if (!blended || m > 2) {
+                    gc_dump();
+                    snprintf(detail, size, "state %u (bldcnt %04x bldalpha %04x): (%u,%u) cpu %04x gpu %04x (%s)",
+                             state, bldcnt, bldalpha, x, y, a, b, blended ? "blended, over 2 levels" : "not blended");
+                    return detail;
+                }
+                ++roundDiffer;
+            }
+        ++frames;
+    }
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    PbW2_GpuComposeSetPresentState(false, false);
+    PbW2_G3SetWide(false);
+    snprintf(detail, size, "%u frames GPU-composed with an alpha blend; %u blended pixels, %u differ by rounding (max %u level%s)",
+             frames, blendedPixels, roundDiffer, maxDelta, maxDelta == 1 ? "" : "s");
+    return frames == 20 && blendedPixels ? NULL : detail;
+}
+
 /* Wide edge layouts (mega-perf-7): the surveyed uniform screens get the
  * edge-extension table (centre untouched, strips repeat the edge
  * columns); unsurveyed or non-uniform screens get none. */
@@ -2559,6 +2629,8 @@ int main(void) {
         failure = PbW2_PicaEnabled() ? check_gc_effects(detail, sizeof detail) : "GPU initialization";
         fprintf(f, "GPU compose effects and master brightness vs CPU %s %s\n", failure ? "FAIL" : "PASS",
                 failure ? failure : detail);
+        failure = PbW2_PicaEnabled() ? check_gc_alpha(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose alpha blend vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         fprintf(f, "Wide edge layouts %s %s\n", check_wide_edge(detail, sizeof detail) ? "PASS" : "FAIL", detail);
         fprintf(f, "Readback split identical %s (%u frames compared, %u converted split, %u pixels differ)\n",
                 s_splitChecked == 12 && s_splitRan == 12 && !s_splitDiffer ? "PASS" : "FAIL", s_splitChecked,
