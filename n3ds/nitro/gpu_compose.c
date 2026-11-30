@@ -198,11 +198,10 @@ static bool s_presentAllowed, s_presentSharpText;
 
 enum {
     WHY_LEVEL, WHY_PRESENT, WHY_BLANK, WHY_ROUTE, WHY_NO3D, WHY_SUBSET, WHY_NOT_TEXT, WHY_FULL, WHY_TEXT,
-    WHY_ALPHA, WHY_COUNT,
+    WHY_COUNT,
 };
 static const char *const kWhyNames[WHY_COUNT] = {
     "level", "present", "blank", "bottom-lcd", "no-3d", "subset", "non-text-bg", "atlas-full", "sharp-text",
-    "3d-translucent",
 };
 static struct {
     unsigned asked, built, why[WHY_COUNT];
@@ -253,12 +252,6 @@ static bool build_fail(unsigned why) {
     ++s_draw.why[why];
     draw_window();
     return false;
-}
-
-void PbW2_GpuComposeNoteTranslucent(void) {
-    if (PbW2_GpuComposeLevel() != GPUC_DRAW) return;
-    ++s_draw.asked;
-    build_fail(WHY_ALPHA);
 }
 
 bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {

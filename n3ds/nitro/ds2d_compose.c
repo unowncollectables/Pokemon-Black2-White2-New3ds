@@ -1325,6 +1325,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     }
     if (nativeFrame) {
         const u8 *nativeAlpha = PbW2_G3NativeAlpha();
+        const u16 *nativeFine = PbW2_G3NativeFine();
         for (unsigned y = 0; y < PBW2_NATIVE_TOP_HEIGHT; ++y) {
             unsigned dsRow = ((8 * y + 4) / 10) * 256;
             u16 *row = s_nativeTop + y * PBW2_NATIVE_TOP_WIDTH;
@@ -1335,7 +1336,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 bool visible = !window || (window[dsRow + (side ? 255 : 0)] & GX_WND_PLANEMASK_BG0);
                 for (unsigned x = start; x < start + 40; ++x) {
                     u16 pixel = geometry[x];
-                    row[x] = visible && (pixel & 0x8000) ? PbW2_G3Over(rgb555_to_565(pixel), backdrop, nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]) : backdrop;
+                    row[x] = visible && (pixel & 0x8000) ? PbW2_G3OverFine(pixel, nativeFine[y * PBW2_NATIVE_TOP_WIDTH + x], backdrop, nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]) : backdrop;
                 }
             }
             for (unsigned x = 40; x < 360; ++x) {
@@ -1343,7 +1344,8 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 u16 pixel = geometry[x];
                 if (bg_blend->planes[i]) row[x] = out[i];
                 else if ((pixel & 0x8000) && (!window || (window[i] & GX_WND_PLANEMASK_BG0)))
-                    row[x] = PbW2_G3Over(rgb555_to_565(pixel), underGeometry[i], nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]);
+                    row[x] = PbW2_G3OverFine(pixel, nativeFine[y * PBW2_NATIVE_TOP_WIDTH + x], underGeometry[i],
+                                             nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]);
                 else row[x] = underGeometry[i];
             }
         }

@@ -60,15 +60,11 @@ typedef struct {
  * compositor's output; s_display keeps the last read-back image). */
 static GcFrame s_gcFrame;
 static bool s_publishedGc;
-#ifdef PBW2_G3_SELFCHECK
-static bool s_forceGcTranslucent; /* test-g3: measure the blending stage */
-void PbW2_G3ForceGcTranslucent(bool force) {
-    s_forceGcTranslucent = force;
-}
-#endif
 enum { NATIVE_BUFFERS = 3 };
 static u16 s_nativeFrames[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
 static u8 s_nativeAlpha[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
+/* Each native pixel's low colour bits (PbW2_G3OverFine). */
+static u16 s_nativeFine[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
 static u8 s_drawAlpha[2][MAX_PIXELS], s_displayAlpha[2][MAX_PIXELS];
 static bool s_hasAlpha[2];
 static unsigned s_nativeDisplayed, s_nativeDraw;
@@ -1798,12 +1794,6 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
             }
         }
     }
-    /* Partial 3D alpha anywhere in the frame (translucent polygons,
-     * fractional texels, a translucent clear): the GPU compositor's
-     * "over" blend is 8-bit where the CPU's is RGB565, so such frames
-     * stay on the CPU compositor (test-g3's blending stage). */
-    unsigned clearAlpha = (s_clearColor >> 16) & 31;
-    bool partialAlpha = clearAlpha && clearAlpha < 31;
     for (unsigned i = 0; i < s_gpuCount; ++i) {
         const GpuTriangle *tri = &s_gpuTriangles[i];
         unsigned material = tri->material;
@@ -1849,7 +1839,6 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
             /* PICA interpolation agrees at the endpoints. Fractional GX decals
              * need the software path for their fixed-point color rounding. */
             if (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL) return refuse(PBW2_GPU_REFUSE_DECAL_FRACTIONAL);
-            if (alpha < 31) partialAlpha = true;
             if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, true, alpha < 31 ? translucentId : 0,
                                    alpha == 31 || translucentDepth)) return refuse_pica(PBW2_GPU_REFUSE_ARENA);
             continue;
@@ -1860,7 +1849,6 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         if (s_alphaTest && alpha < 31 && (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL))
             return refuse(PBW2_GPU_REFUSE_ALPHATEST_FRACTIONAL);
         bool blend = alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL);
-        if (blend) partialAlpha = true;
         if (alpha == 31 &&
             textureAlpha == (PICA_TEX_ALPHA_OPAQUE | PICA_TEX_ALPHA_FRACTIONAL)) {
             /* Reject alpha zero in the first pass. The opaque pass replaces
@@ -1895,6 +1883,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
     bool native = eye == 0 && s_nativeFrame;
     PbW2_PicaSetFrameWidth(s_width, native ? s_nativeFrames[s_nativeDraw] : NULL, s_drawAlpha[eye],
                            native ? s_nativeAlpha[s_nativeDraw] : NULL);
+    PbW2_PicaSetNativeFine(native ? s_nativeFine[s_nativeDraw] : NULL);
     /* A capture frame must read back its own pixels, not the previous
      * frame's: force this finish synchronous under async readback.
      * Stereo frames force it too — unless this eye is part of a
@@ -1912,11 +1901,10 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
      * 2D state is in the GPU subset is composed on the GPU; the finish
      * then skips the readback and publish_swap publishes it as a
      * GPU-composed frame. */
-#ifdef PBW2_G3_SELFCHECK
-    if (s_forceGcTranslucent) partialAlpha = false;
-#endif
-    if (native && partialAlpha) PbW2_GpuComposeNoteTranslucent();
-    else if (native && PbW2_GpuComposeBuildFrame(&s_gcFrame)) PbW2_PicaArmGc(&s_gcFrame);
+    /* Translucent 3D composes too: the CPU's native blend
+     * (PbW2_G3OverFine) is the compositor's 8-bit blend (test-g3's
+     * translucent stage). */
+    if (native && PbW2_GpuComposeBuildFrame(&s_gcFrame)) PbW2_PicaArmGc(&s_gcFrame);
     return PbW2_PicaFinish(color, clearDepth, target) || refuse_pica(PBW2_GPU_REFUSE_FRAME_BEGIN);
 }
 
@@ -2461,12 +2449,61 @@ static bool arm_draw_zone(const ClipVertex *v0, const ClipVertex *v1,
     return true;
 }
 
+/* Clip-vertex memo (gx_fast, the "vtx" stage; grok/mega-perf-6). A
+ * vertex's clip coordinates are a pure function of its three 4.12
+ * coordinates and the clip matrix, and field geometry submits the
+ * same corner again and again (quads and strips sharing edges, tiles
+ * sharing corners) under one matrix. 64 direct-mapped entries keyed on
+ * the coordinates, tagged with an epoch that moves whenever the clip
+ * matrix content differs from the memo's copy (compared in full on
+ * every vertex, like the lighting memo), so a hit returns the floats
+ * the transform below would compute. test-g3 self-checks every hit. */
+enum { VTX_MEMO = 64 };
+static struct {
+    u32 xy, epoch;
+    s32 z;
+    float c[4];
+} s_vtxMemo[VTX_MEMO];
+static MtxFx44 s_vtxMemoClip;
+static u32 s_vtxMemoEpoch;
+
 static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
     if (!s_inPrimitive) return;
     ++PbW2_G3Prof.vertices;
     u64 vtxStart = PbW2_GxSampleStart(&s_vtxSample);
     float c[4];
+    bool memoHit = false;
+    unsigned memoSlot = 0;
+    u32 memoXy = 0;
     if (PbW2_G3Fast) {
+        if (!s_vtxMemoEpoch || memcmp(clip, &s_vtxMemoClip, sizeof s_vtxMemoClip)) {
+            s_vtxMemoClip = *clip;
+            if (++s_vtxMemoEpoch == 0) {
+                memset(s_vtxMemo, 0, sizeof s_vtxMemo);
+                s_vtxMemoEpoch = 1;
+            }
+        }
+        memoXy = (u16)s_xyz[0] | ((u32)(u16)s_xyz[1] << 16);
+        u32 h = memoXy * 0x9e3779b1u ^ (u32)(u16)s_xyz[2] * 0x85ebca6bu;
+        memoSlot = h >> 26;
+        if (s_vtxMemo[memoSlot].epoch == s_vtxMemoEpoch && s_vtxMemo[memoSlot].xy == memoXy &&
+            s_vtxMemo[memoSlot].z == s_xyz[2]) {
+            memcpy(c, s_vtxMemo[memoSlot].c, sizeof c);
+            memoHit = true;
+            ++PbW2_G3Prof.fastVtxHits;
+        }
+    }
+    if (memoHit) {
+#ifdef PBW2_G3_SELFCHECK
+        for (unsigned i = 0; i < 4; ++i) {
+            s64 sum = (s64)s_xyz[0] * clip->m[0][i] + (s64)s_xyz[1] * clip->m[1][i] +
+                      (s64)s_xyz[2] * clip->m[2][i] + (s64)FX32_ONE * clip->m[3][i];
+            float ref = (float)sum * (1.0f / (FX32_ONE * FX32_ONE));
+            ++PbW2_G3SelfCheckRuns;
+            if (memcmp(&ref, &c[i], sizeof ref)) ++PbW2_G3SelfCheckFails;
+        }
+#endif
+    } else if (PbW2_G3Fast) {
         /* Same bits as the loop below without the __aeabi_l2f call
          * (g3_fast.h; gx_fast, the "vtx" stage). */
         for (unsigned i = 0; i < 4; ++i) {
@@ -2479,6 +2516,10 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
             if (memcmp(&ref, &c[i], sizeof ref)) ++PbW2_G3SelfCheckFails;
 #endif
         }
+        s_vtxMemo[memoSlot].xy = memoXy;
+        s_vtxMemo[memoSlot].z = s_xyz[2];
+        s_vtxMemo[memoSlot].epoch = s_vtxMemoEpoch;
+        memcpy(s_vtxMemo[memoSlot].c, c, sizeof c);
     } else {
         for (unsigned i = 0; i < 4; ++i) {
             s64 sum = (s64)s_xyz[0] * clip->m[0][i] + (s64)s_xyz[1] * clip->m[1][i] +
@@ -3188,6 +3229,13 @@ bool PbW2_G3RasterCompositeStereo(u16 *rgb565, const u8 *window, u8 *planes, u16
 const u8 *PbW2_G3NativeAlpha(void) {
 #ifdef PBW2_GPU_GEOMETRY
     if (s_nativeReader < NATIVE_BUFFERS) return s_nativeAlpha[s_nativeReader];
+#endif
+    return NULL;
+}
+
+const u16 *PbW2_G3NativeFine(void) {
+#ifdef PBW2_GPU_GEOMETRY
+    if (s_nativeReader < NATIVE_BUFFERS) return s_nativeFine[s_nativeReader];
 #endif
     return NULL;
 }

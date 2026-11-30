@@ -27,6 +27,14 @@ OFF). DRAW composes eligible flat wide-field native frames on the GPU
 frame's 3D readback and the present's main-engine compose; anything else
 stays on the CPU. `[GPUC] draw (overlay N): built/asked ... cpu because:`
 every 240 asks says why. Proof: test-g3 "GPU compose native frame vs CPU".
+Mega-perf-6: the CPU's native 3D-over-2D blend (`PbW2_G3OverFine`) now
+equals the GPU compositor's 8-bit blend, so translucent 3D composes with
+DRAW too (the `3d-translucent` gate is gone; test-g3 "GPU compose
+translucent 3D vs CPU"). `readback_split` (SYSTEM tab, default OFF)
+converts half the 3D readback on a core-2 worker, same picture. gx_fast
+adds a clip-vertex memo (`vtx memo=` in `[PERF2] gx fast per frame`).
+HOME close stops waiting for a game thread stuck in the frame fence after
+300 ms (catalogue "Mega-perf-6").
 GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
 int64->float, lighting memo, clip cache on RESTORE, material memo,
 whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and
