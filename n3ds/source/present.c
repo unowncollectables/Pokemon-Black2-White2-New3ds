@@ -465,7 +465,7 @@ static void draw_top_lane(const u16 *src, unsigned srcW, uint32_t options, const
  * and green move up one bit, blue stays, green's low bit is 0 — the
  * same values rgb555_to_565 gives the CPU compositor. The alpha bit
  * (bit 0) is dropped. */
-static void draw_gc_top(const u16 *pic) {
+static void draw_gc_top(const u16 *pic, u16 bright) {
     u16 stride, width;
     u16 *fb = landscape_fb(GFX_TOP, &stride, &width);
     if (!fb) return;
@@ -476,6 +476,9 @@ static void draw_gc_top(const u16 *pic) {
             u32 w = in[i];
             out[i] = (w & 0xFFC0FFC0u) | ((w >> 1) & 0x001F001Fu);
         }
+        /* Master brightness (fades): compose's own function, per pixel,
+         * so the layout of the words does not matter. */
+        PbW2_MasterBright565(fb, 240 * 400, bright);
         return;
     }
     /* Any other framebuffer shape: unrotate and take the blit. */
@@ -486,6 +489,7 @@ static void draw_gc_top(const u16 *pic) {
             flat[y * 400 + x] = (u16)((w & 0xFFC0u) | ((w >> 1) & 0x001Fu));
         }
     }
+    PbW2_MasterBright565(flat, 400 * 240, bright);
     Present_BlitRGB565(GFX_TOP, flat, 400, 240);
 }
 
@@ -736,7 +740,7 @@ void GxShim_Present(uint32_t flags) {
             }
             const u16 *gcTop = top ? PbW2_ComposeGcTop(NULL) : NULL;
             if (gcTop) {
-                draw_gc_top(gcTop);
+                draw_gc_top(gcTop, PbW2_ComposeGcTopBright());
                 PbW2_ComposeReleaseGcTop();
             } else if (top) {
                 /* Through the configured presentation chain (wide

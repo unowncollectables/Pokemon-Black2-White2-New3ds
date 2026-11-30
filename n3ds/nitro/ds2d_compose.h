@@ -41,6 +41,12 @@ const u16 *PbW2_NativeTop(void);
  * compositor output's sequence number in *seq. Held until
  * PbW2_ComposeReleaseGcTop (or the next Begin). */
 const u16 *PbW2_ComposeGcTop(u32 *seq);
+/* The taken GPU picture's MASTER_BRIGHT (0 when none is taken), and
+ * compose's master-brightness function over RGB565 pixels: the present
+ * applies it to the converted picture exactly as compose applies it to
+ * the native top (grok/mega-perf-7). */
+u16 PbW2_ComposeGcTopBright(void);
+void PbW2_MasterBright565(u16 *fb, unsigned pixels, u16 reg);
 void PbW2_ComposeReleaseGcTop(void);
 /* Snapshot of the inputs to the main engine's wide-extension gate
  * from its most recent compose, kept only for present's

@@ -102,6 +102,10 @@ typedef struct GcFrame {
     GcQuad quads[GC_FRAME_QUADS];
     unsigned count, backCount;
     u16 backdrop;
+    /* MASTER_BRIGHT (0x0400006C) as the frame was built: applied by the
+     * present to the finished picture, as compose applies it to the
+     * native top (grok/mega-perf-7). */
+    u16 bright;
 } GcFrame;
 
 void PbW2_GcAtlasReset(GcAtlas *atlas);

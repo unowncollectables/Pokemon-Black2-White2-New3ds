@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "btl_prof.h"
 #include "ds2d_compose.h"
+#include "scene.h"
+#include "wide_layout.h"
 #include "g3_fast.h"
 #include "gc_atlas.h"
 #include "gpu_compose.h"
@@ -2053,6 +2055,7 @@ static bool gc_take_picture(void) {
             u16 w = pic[x * 240 + 239 - y];
             s_gcPic[y * 400 + x] = (u16)((w & 0xffc0u) | ((w >> 1) & 0x1fu));
         }
+    PbW2_MasterBright565(s_gcPic, 400 * 240, PbW2_ComposeGcTopBright());
     PbW2_ComposeReleaseGcTop();
     return true;
 }
@@ -2124,6 +2127,112 @@ static void gc_frame_setup(void) {
     u16 *objPltt = PbW2_VramMap((void *)HW_OBJ_PLTT);
     for (unsigned i = 0; i < 256; ++i) objPltt[i] = fuzz32() & 0x7fff;
     random_oam(4 + fuzz32() % 10, -1);
+}
+
+/* GPU compositor effects (mega-perf-7): colour effects compose_engine
+ * does not act on (brightness with BLDY 0, alpha without both target
+ * sets and without BG0) and master brightness (every mode and factor,
+ * applied by the present) must compose on the GPU and equal the CPU
+ * native top; an acting effect must stay on the CPU. */
+static const char *check_gc_effects(char *detail, size_t size) {
+    unsigned frames = 0, refused = 0, faded = 0;
+    s_fuzz = 0x6a09e667f3bcc908ull;
+    PbW2_GpuComposeSetPresentState(true, false);
+    for (unsigned state = 0; state < 24; ++state) {
+        gc_frame_setup();
+        u16 seed = (u16)fuzz32();
+        u16 bldcnt, bldalpha = (u16)(fuzz32() & 0x1f1f), bldy = 0;
+        switch (state % 4) {
+        case 0: bldcnt = (u16)(0x0080 | (fuzz32() & 0x3f) | (fuzz32() & 0x3f00)); break; /* brighten, BLDY 0 */
+        case 1: bldcnt = (u16)(0x00c0 | (fuzz32() & 0x3f) | (fuzz32() & 0x3f00)); bldy = (u16)(fuzz32() & 0xffe0); break;
+        case 2: bldcnt = (u16)(0x0040 | (fuzz32() & 0x3e)); break; /* alpha, no second target, no BG0 */
+        default: bldcnt = (u16)(0x0040 | ((fuzz32() & 0x3e) << 8)); break; /* alpha, no first target */
+        }
+        u16 bright = (u16)(((fuzz32() & 3) << 14) | (fuzz32() % 20));
+        PBW2_VU16(0x04000050) = bldcnt;
+        PBW2_VU16(0x04000052) = bldalpha;
+        PBW2_VU16(0x04000054) = bldy;
+        PBW2_VU16(0x0400006c) = bright;
+        if ((bright & 0xc000) == 0x4000 || (bright & 0xc000) == 0x8000) faded += (bright & 31) != 0;
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, (u16)(seed ^ 0x5555));
+        PbW2_ComposeScreens(pixels, NULL);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(state & 1 ? 15 : 31, seed);
+        if (!PbW2_G3PublishedGc() || !gc_take_picture()) {
+            snprintf(detail, size, "state %u (bldcnt %04x bright %04x): not composed on the GPU", state, bldcnt, bright);
+            return detail;
+        }
+        if (!gc_reference(state & 1 ? 15 : 31, seed)) return "no CPU native reference";
+        unsigned first = 0, maxDelta = 0;
+        unsigned differ = gc_diff(&first, &maxDelta);
+        if (differ) {
+            gc_dump();
+            snprintf(detail, size, "state %u (bldcnt %04x bright %04x): %u pixels differ, first (%u,%u) cpu %04x gpu %04x",
+                     state, bldcnt, bright, differ, first % 400, first / 400, s_gcRef[first], s_gcPic[first]);
+            return detail;
+        }
+        ++frames;
+        /* An acting effect (BG1 brightened, BLDY > 0) stays on the CPU. */
+        PBW2_VU16(0x04000050) = 0x0082;
+        PBW2_VU16(0x04000054) = (u16)(1 + fuzz32() % 16);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, (u16)(seed ^ 0x77));
+        if (PbW2_G3PublishedGc()) {
+            snprintf(detail, size, "state %u: an acting brightness effect was GPU-composed", state);
+            return detail;
+        }
+        ++refused;
+    }
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    PbW2_GpuComposeSetPresentState(false, false);
+    PbW2_G3SetWide(false);
+    snprintf(detail, size, "%u frames equal (no-op effects; %u with an active master brightness), %u acting effects kept on the CPU",
+             frames, faded, refused);
+    return frames == 24 && refused == 24 && faded ? NULL : detail;
+}
+
+/* Wide edge layouts (mega-perf-7): the surveyed uniform screens get the
+ * edge-extension table (centre untouched, strips repeat the edge
+ * columns); unsurveyed or non-uniform screens get none. */
+static bool check_wide_edge(char *detail, size_t size) {
+    static const struct { uint32_t overlay; int isTop, mainUpper; bool want; } cases[] = {
+        {33, 1, 1, true}, {33, 0, 1, true}, {80, 0, 1, true}, {162, 0, 1, true}, {264, 0, 1, true},
+        {80, 1, 1, false}, {301, 0, 0, false}, {301, 1, 0, false}, {74, 0, 1, false}, {162, 1, 1, false},
+        {80, 0, 0, false},
+    };
+    static u16 src[WL_DS_WIDTH * WL_HEIGHT], dst[WL_WIDE_WIDTH * WL_HEIGHT];
+    for (unsigned i = 0; i < WL_DS_WIDTH * WL_HEIGHT; ++i) src[i] = (u16)fuzz32();
+    unsigned checked = 0;
+    for (unsigned c = 0; c < sizeof cases / sizeof cases[0]; ++c) {
+        PbW2_SceneOverlayLoaded(cases[c].overlay);
+        PbW2_WideSetFrameContext(cases[c].mainUpper);
+        unsigned count = 0;
+        const char *name = NULL;
+        const WlPart *parts = cases[c].isTop ? PbW2_WideLayoutTop(&count, &name) : PbW2_WideLayoutBottom(&count, &name);
+        PbW2_SceneOverlayUnloaded(cases[c].overlay);
+        if (!!parts != cases[c].want) {
+            snprintf(detail, size, "overlay %lu %s: layout %s", (unsigned long)cases[c].overlay,
+                     cases[c].isTop ? "top" : "bottom", parts ? "unexpected" : "missing");
+            return false;
+        }
+        if (!parts) continue;
+        PbW2_WideApplyLayout(src, dst, parts, count);
+        for (unsigned y = 0; y < WL_HEIGHT; ++y)
+            for (unsigned x = 0; x < WL_WIDE_WIDTH; ++x) {
+                int sx = (int)x - WL_LEFT;
+                u16 want = src[y * WL_DS_WIDTH + (sx < 0 ? 0 : sx > WL_DS_WIDTH - 1 ? WL_DS_WIDTH - 1 : sx)];
+                if (dst[y * WL_WIDE_WIDTH + x] != want) {
+                    snprintf(detail, size, "%s: (%u,%u) wrong", name, x, y);
+                    return false;
+                }
+            }
+        ++checked;
+    }
+    PbW2_WideSetFrameContext(1);
+    snprintf(detail, size, "%u edge screens exact, %u screens without a table", checked,
+             (unsigned)(sizeof cases / sizeof cases[0]) - checked);
+    return true;
 }
 
 static unsigned s_splitRan, s_splitDiffer, s_splitChecked;
@@ -2316,6 +2425,10 @@ int main(void) {
                                      : "GPU initialization";
         fprintf(f, "GPU compose native frame vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         fprintf(f, "GPU compose translucent 3D vs CPU %s\n", blendDetail[0] ? blendDetail : "FAIL not run");
+        failure = PbW2_PicaEnabled() ? check_gc_effects(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose effects and master brightness vs CPU %s %s\n", failure ? "FAIL" : "PASS",
+                failure ? failure : detail);
+        fprintf(f, "Wide edge layouts %s %s\n", check_wide_edge(detail, sizeof detail) ? "PASS" : "FAIL", detail);
         fprintf(f, "Readback split identical %s (%u frames compared, %u converted split, %u pixels differ)\n",
                 s_splitChecked == 12 && s_splitRan == 12 && !s_splitDiffer ? "PASS" : "FAIL", s_splitChecked,
                 s_splitRan, s_splitDiffer);

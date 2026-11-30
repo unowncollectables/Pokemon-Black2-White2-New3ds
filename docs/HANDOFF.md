@@ -35,6 +35,12 @@ converts half the 3D readback on a core-2 worker, same picture. gx_fast
 adds a clip-vertex memo (`vtx memo=` in `[PERF2] gx fast per frame`).
 HOME close stops waiting for a game thread stuck in the frame fence after
 300 ms (catalogue "Mega-perf-6").
+Mega-perf-7: DRAW also takes frames whose colour effect compose ignores
+(BLDY 0 brightness, alpha without both targets / BG0; the field's usual
+0x0081/0x0088) and frames under master brightness (the present applies
+compose's function to the GPU picture); test-g3 "GPU compose effects and
+master brightness vs CPU". Wide field adds edge-extension tables for the
+surveyed uniform screens (overlay 33 top/bottom, 80/162/264 bottom).
 GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
 int64->float, lighting memo, clip cache on RESTORE, material memo,
 whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and

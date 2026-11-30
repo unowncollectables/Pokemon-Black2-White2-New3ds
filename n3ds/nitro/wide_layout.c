@@ -127,6 +127,37 @@ static const WlPart kWlBagBottom[] = {
 
 enum { SCENE_OVERLAY_FIELD_MENU = 11 };
 
+/* Edge extension (grok/mega-perf-7): the default no-layout treatment
+ * (each row's edge column repeats into the strip), for 2D screens the
+ * wide-table survey measured as uniform at both edges. Source: Run 33's
+ * survey (hardware, #46 build), each line "edge 8 columns uniform in
+ * rows L 192/192 R 192/192 (worst of 60 frames)" for:
+ *   overlay 33 top and bottom (main engine on top),
+ *   overlay 80 bottom (main on top: the field's bottom screen),
+ *   overlay 162 bottom (main on top), overlay 264 bottom (main on top).
+ * Every row's eight edge columns were one colour in every surveyed
+ * frame, so the strips continue a flat or vertically-varying backdrop;
+ * nothing in the centre moves. Screens that were not uniform (301 both
+ * screens, 74 bottom, 162/264 top) keep the centred picture: they need
+ * real layout tables, and their content is not established. */
+static const WlPart kWlEdge[] = {
+    WL_FILL(0, 192, -32, 0, 0),
+    WL_FILL(0, 192, 256, 288, 255),
+    WL_END,
+};
+
+static const struct {
+    uint32_t overlay;
+    int isTop, mainUpper;
+    const char *name;
+} kEdgeScreens[] = {
+    { 33, 1, 1, "overlay 33 top (edge)" },
+    { 33, 0, 1, "overlay 33 bottom (edge)" },
+    { 80, 0, 1, "overlay 80 bottom (edge)" },
+    { 162, 0, 1, "overlay 162 bottom (edge)" },
+    { 264, 0, 1, "overlay 264 bottom (edge)" },
+};
+
 static int s_mainUpper = 1;
 
 void PbW2_WideSetFrameContext(int mainUpper) {
@@ -135,7 +166,17 @@ void PbW2_WideSetFrameContext(int mainUpper) {
 
 static const WlPart *layout_for(int isTop, unsigned *count, const char **name) {
     uint32_t scene = PbW2_SceneCurrentOverlay();
-    if (scene != SCENE_OVERLAY_FIELD_MENU) return NULL;
+    if (scene != SCENE_OVERLAY_FIELD_MENU) {
+        for (unsigned i = 0; i < sizeof kEdgeScreens / sizeof kEdgeScreens[0]; ++i) {
+            if (kEdgeScreens[i].overlay != scene || kEdgeScreens[i].isTop != isTop ||
+                kEdgeScreens[i].mainUpper != s_mainUpper)
+                continue;
+            if (count) *count = sizeof kWlEdge / sizeof kWlEdge[0];
+            if (name) *name = kEdgeScreens[i].name;
+            return kWlEdge;
+        }
+        return NULL;
+    }
     if (!s_mainUpper) {
         /* SUB_MAIN under the field-menu overlay: the Bag. */
         if (count) *count = isTop ? (sizeof kWlBagTop / sizeof kWlBagTop[0]) : (sizeof kWlBagBottom / sizeof kWlBagBottom[0]);
