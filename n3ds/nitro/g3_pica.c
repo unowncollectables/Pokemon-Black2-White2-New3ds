@@ -2279,7 +2279,14 @@ static void gc_draw_runs(const GcFrame *frame, unsigned from, unsigned to) {
  * so the clear below cannot overtake them) and the next 3D frame
  * clears it again. The borrowed buffer is bound only for this pass. */
 static bool gc_emit_blend(const GcFrame *frame, int set) {
-    C3D_FrameSplit(0);
+    /* GX_CMDLIST_FLUSH, as every other split here: the split hands the
+     * command list to the GPU, which reads it from memory, so it must
+     * be flushed out of the CPU data cache first. #50 split with flags
+     * 0: on hardware the GPU could read a stale list and hang, which
+     * froze the first battle (alpha 0x3d42 is the first frame to take
+     * this path; Run 36). Azahar has no data cache, so test-g3 could
+     * not see it. */
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
     C3D_FrameBufDepth(&s_gcr.target->frameBuf, s_gcr.heldTarget->frameBuf.depthBuf, GPU_RB_DEPTH24_STENCIL8);
     C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_ALL, gc_rgba(frame->backdrop, true),
                           (u32)frame->backdropSecond << 24);
