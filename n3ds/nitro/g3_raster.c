@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "g3_raster.h"
+#include "btl_prof.h"
 
 #include "g3_replay.h"
 #include "host.h"
@@ -1902,7 +1903,10 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
     if (s_gpuFrame) {
         float area = edge(a, b, c.x, c.y);
         unsigned alpha = (s_polygon >> 16) & 31;
-        if (fabsf(area) < 0.001f || !(s_polygon & (area < 0 ? 0x80u : 0x40u)) || alpha <= s_alphaRef) return;
+        if (fabsf(area) < 0.001f || !(s_polygon & (area < 0 ? 0x80u : 0x40u)) || alpha <= s_alphaRef) {
+            ++PbW2_G3Prof.trisCulled;
+            return;
+        }
     }
 #endif
     if (!*textureReady) {
@@ -1918,6 +1922,7 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
             else if (mode == GX_POLYGONMODE_SHADOW) report_gpu_fallback(GPU_FALLBACK_SHADOW, "shadow polygons");
             else report_gpu_fallback(GPU_FALLBACK_FOG, "fog");
             replay_on_cpu();
+            ++PbW2_G3Prof.trisCpu;
             raster_cpu_pair(a, b, c, texture, s_polygon, shL, shR);
             return;
         }
@@ -1935,17 +1940,23 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
             s_gpuTriangles[i].shR[2] = shR[2];
             s_gpuTriangles[i].material = material;
             s_gpuTriangles[i].polygon = s_polygon;
+            ++PbW2_G3Prof.trisGpu;
             return;
         }
         report_gpu_fallback(GPU_FALLBACK_CAPACITY, "geometry batch capacity");
         replay_on_cpu();
     }
 #endif
+    ++PbW2_G3Prof.trisCpu;
     raster_cpu_pair(a, b, c, texture, s_polygon, shL, shR);
 }
 
 static void submit_triangle(const ClipVertex *a, const ClipVertex *b, const ClipVertex *c) {
-    if (a->outside & b->outside & c->outside) return;
+    ++PbW2_G3Prof.trisIn;
+    if (a->outside & b->outside & c->outside) {
+        ++PbW2_G3Prof.trisOffscreen;
+        return;
+    }
     Vertex vertices[12], scratch[12];
     Vertex *input = vertices;
     input[0] = a->vertex;
@@ -1954,6 +1965,7 @@ static void submit_triangle(const ClipVertex *a, const ClipVertex *b, const Clip
     unsigned count = 3;
     unsigned outside = a->outside | b->outside | c->outside;
     if (outside) {
+        ++PbW2_G3Prof.trisClipped;
         Vertex *output = scratch;
         for (unsigned plane = 0; plane < 6; ++plane) {
             /* Clipping interpolates along an edge. A plane containing all
@@ -2120,6 +2132,7 @@ static bool arm_draw_zone(const ClipVertex *v0, const ClipVertex *v1,
 
 static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
     if (!s_inPrimitive) return;
+    ++PbW2_G3Prof.vertices;
     float c[4];
     for (unsigned i = 0; i < 4; ++i) {
         s64 sum = (s64)s_xyz[0] * clip->m[0][i] + (s64)s_xyz[1] * clip->m[1][i] +
@@ -2426,6 +2439,7 @@ void PbW2_G3RasterCommand(u32 op, const u32 *p, const MtxFx44 *clip,
                 s_texcoord[i] = (s16)(s_rawTexcoord[i] + (matrix_dot(texture, normal, i) >> 21));
             }
         }
+        if (s_lightMask) ++PbW2_G3Prof.litNormals;
         s_vertexColor = lit_color(normal, vector);
         return;
     }

@@ -14,6 +14,7 @@
 #include "nitro/fx.h"
 #include "nitro/gx.h"
 #include "nnsys/g3d.h"
+#include "btl_prof.h"
 
 // How a ground's animation runs
 enum {
@@ -262,7 +263,13 @@ void BtlvStage_Draw(BtlvStage *stage) {
 
     for (i = 0; i < 2; i++) {
         if (!(stage->hidden & (1 << i))) {
+#ifdef PBW2_N3DS
+            uint64_t start = svcGetSystemTick();
+#endif
             GFL_G3DSysDrawObj(stage->actors[i], &stage->srt[i]);
+#ifdef PBW2_N3DS
+            PbW2_BtlStageActorTicks[i] += svcGetSystemTick() - start;
+#endif
         }
     }
 }

@@ -6,6 +6,7 @@
 
 #if defined(PBW2_LINK_GAME)
 
+#include "btl_prof.h"
 #include "g3_raster.h"
 #include "g3_replay.h"
 #include "nitro/gx.h"
@@ -121,6 +122,10 @@ void PbW2_G3InterceptInit(void) {
     PbW2_G3ReplayInit();
 }
 
+/* Battle draw detail counters (btl_prof.h). Game thread only. */
+PbW2_G3ProfCounters PbW2_G3Prof;
+static bool s_inFifo;
+
 static void store_matrix(unsigned index, int restore) {
     unsigned mode = s_mode;
     if (restore) s_clipDirty = 1;
@@ -181,6 +186,7 @@ static void g3_command_impl(u32 opcode, const u32 *p) {
     MtxFx44 matrix;
     unsigned mode = s_mode == GX_MTXMODE_POSITION_VECTOR ? GX_MTXMODE_POSITION : s_mode;
     int load = opcode <= G3OP_MTX_LOAD_4x3;
+    if (opcode >= 0x10 && opcode <= 0x1c) ++PbW2_G3Prof.matrixCmds;
     switch (opcode) {
     case G3OP_MTX_MODE:
         s_mode = p[0] & 3;
@@ -267,6 +273,8 @@ void PbW2_G3Command(u32 opcode, const u32 *p) {
         s_recActive = PbW2_G3ReplayRecording();
         return;
     }
+    if (s_inFifo) ++PbW2_G3Prof.fifoCmds;
+    else ++PbW2_G3Prof.directCmds;
     if (s_recActive)
         PbW2_G3ReplayRecord(opcode, p, opcode < sizeof s_arguments ? s_arguments[opcode] : 0);
     g3_command_impl(opcode, p);
@@ -293,9 +301,20 @@ void PbW2_G3FifoWord(u32 word) {
 
 void PbW2_G3RecordFifo(const void *src, u32 words) {
     const u32 *p = src;
+    /* Timed only inside a battle draw phase (btl_prof.h): two tick
+     * reads per packed send, nothing otherwise. Nested sends (none
+     * today) would be timed by the outermost call only. */
+    bool timed = PbW2_G3Prof.active && !s_inFifo;
+    uint64_t start = timed ? svcGetSystemTick() : 0;
+    bool outer = !s_inFifo;
+    s_inFifo = true;
     for (u32 i = 0; p && i < words; ++i) {
         PbW2_G3FifoWord(p[i]);
     }
+    if (outer) s_inFifo = false;
+    ++PbW2_G3Prof.fifoCalls;
+    PbW2_G3Prof.fifoWords += words;
+    if (timed) PbW2_G3Prof.fifoTicks += svcGetSystemTick() - start;
 }
 
 int G3X_GetClipMtx(MtxFx44 *dest) {
