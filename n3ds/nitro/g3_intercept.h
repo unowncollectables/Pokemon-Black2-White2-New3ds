@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include "types.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+
+void PbW2_G3FifoWord(u32 word);
+void PbW2_G3Command(u32 opcode, const u32 *params);
+
+#if defined(PBW2_LINK_GAME)
+
+void PbW2_G3InterceptInit(void);
+void PbW2_G3RecordFifo(const void *src, u32 words);
+void PbW2_G3Compose(int is_main, u16 *fb_rgb565);
+
+/* GX record/replay support (g3_replay.c): opaque save/restore of the
+ * intercept's full matrix state, and the replay mode in which test
+ * commands are suppressed and the clip matrix carries the right
+ * eye's projection shift. */
+size_t PbW2_G3InterceptStateSize(void);
+void PbW2_G3InterceptStateSave(void *dst);
+void PbW2_G3InterceptStateRestore(const void *src);
+void PbW2_G3InterceptReplayBegin(float ndcShiftX);
+void PbW2_G3InterceptReplayEnd(void);
+
+/* Output-identical GX fast paths (grok/mega-perf-3, setting gx_fast,
+ * SYSTEM tab, default on): the FIFO whole-packet dispatch and the
+ * clip-matrix cache here, and the vertex conversion, lighting memo and
+ * material memo in g3_raster.c. Each is proven against its reference
+ * (n3ds/tests/g3_fast.c on the host; test-g3 with PBW2_G3_SELFCHECK on
+ * the ARM11). Off runs the reference code. Any thread may set it; the
+ * game thread reads it once per command. */
+void PbW2_G3SetFastPaths(bool enabled);
+extern unsigned char PbW2_G3Fast;
+#ifdef PBW2_G3_SELFCHECK
+/* Fast results that disagreed with their reference (test builds). */
+extern unsigned PbW2_G3SelfCheckFails, PbW2_G3SelfCheckRuns;
+#endif
+
+#endif

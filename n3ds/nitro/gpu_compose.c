@@ -1,0 +1,321 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* GPU 2D compositor, stage 0: eligibility census (grok/mega-perf);
+ * stage 2: the frame builder for GPU-composed native frames
+ * (grok/mega-perf-5, see PbW2_GpuComposeBuildFrame below).
+ *
+ * The compositor to be ported is SoulSilver/Platinum 3DS
+ * platform/gpucomp.c (GPL-3.0; Pokemon Platinum 3DS run 60 onwards and
+ * SoulSilver 3DS, unowncollectables). Its stage 1 composes only frames
+ * that use a simple subset of the DS 2D engine: text BGs (no affine,
+ * bitmap or extended palettes), the 3D layer on BG0, plain OBJs (no
+ * affine, semi-transparent, window or bitmap OBJs), no windows, no
+ * colour effects, no master brightness, no mosaic, no capture, display
+ * mode 1. Everything else stays on the CPU compositor.
+ *
+ * Before any drawing code goes in, this stage measures how many B2W2
+ * frames (field, battle, menus) fall inside that subset and which
+ * feature vetoes the rest, so stage 1 targets the subset the game
+ * actually uses. It reads the register block and OAM copy the CPU
+ * compose already made; it writes only its own counters. Each engine
+ * keeps its own counters (main and sub can compose concurrently). */
+#include "gpu_compose.h"
+
+#if defined(PBW2_LINK_GAME)
+
+#include "g3_raster.h"
+#include "gc_atlas.h"
+#include "log.h"
+#include "vram_host.h"
+#include "nitro/hw.h"
+#include "scene.h"
+#include "nitro/gx.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern u8 pbw2_io[];
+extern uint64_t svcGetSystemTick(void);
+/* The ARM11 system tick rate (libctru's GPUC_TICKS_PER_SEC). */
+enum { GPUC_TICKS_PER_SEC = 268111856 };
+
+enum {
+    VETO_DISPLAY_MODE,
+    VETO_BG_MODE,
+    VETO_EXT_PALETTE,
+    VETO_WINDOW,
+    VETO_EFFECT,
+    VETO_MASTER_BRIGHT,
+    VETO_MOSAIC,
+    VETO_CAPTURE,
+    VETO_OBJ_AFFINE,
+    VETO_OBJ_SEMI,
+    VETO_OBJ_WINDOW,
+    VETO_OBJ_BITMAP,
+    VETO_COUNT,
+    WINDOW_FRAMES = 240,
+};
+
+static const char *const kVetoNames[VETO_COUNT] = {
+    "dispmode", "bgmode", "extpltt", "window", "effect", "bright",
+    "mosaic", "capture", "obj-affine", "obj-semi", "obj-window", "obj-bitmap",
+};
+
+typedef struct {
+    unsigned frames, eligible, with3d, wide3d;
+    unsigned veto[VETO_COUNT];
+    /* The last effect veto's BLDCNT / BLDALPHA / BLDY, so the log says
+     * which blend the field uses (the blending stage's target). */
+    u16 effectCnt, effectAlpha, effectY;
+} Census;
+
+static int s_level;
+static Census s_census[2];
+
+void PbW2_GpuComposeSetLevel(int level) {
+    if (level < GPUC_OFF || level > GPUC_DRAW) level = GPUC_OFF;
+    if (level != __atomic_load_n(&s_level, __ATOMIC_RELAXED))
+        Log_Line("GPUC", "GPU compositor: %s (setting gpu_compose, SYSTEM tab)",
+                 level == GPUC_DRAW     ? "draw (eligible native field frames composed and presented on the GPU) + census"
+                 : level == GPUC_CENSUS ? "census only (draws nothing)"
+                                        : "off");
+    __atomic_store_n(&s_level, level, __ATOMIC_RELAXED);
+}
+
+int PbW2_GpuComposeLevel(void) {
+    return __atomic_load_n(&s_level, __ATOMIC_RELAXED);
+}
+
+bool PbW2_GpuComposeEnabled(void) {
+    return PbW2_GpuComposeLevel() != GPUC_OFF;
+}
+
+static u16 reg16(const u8 *regs, unsigned off) {
+    u16 v;
+    memcpy(&v, regs + off, sizeof v);
+    return v;
+}
+
+static u32 reg32(const u8 *regs, unsigned off) {
+    u32 v;
+    memcpy(&v, regs + off, sizeof v);
+    return v;
+}
+
+static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d) {
+    unsigned vetoes = 0;
+    u32 dc = reg32(regs, 0);
+    unsigned bgOn = (dc >> 8) & 15;
+    *has3d = !is_sub && (dc & REG_GX_DISPCNT_BG02D3D_MASK) && (bgOn & 1);
+    if (((dc >> 16) & 3) != 1) vetoes |= 1u << VETO_DISPLAY_MODE;
+    /* Mode 0 is four text BGs. Higher modes make BG2/BG3 affine or
+     * bitmap; they veto only when that BG is actually shown. */
+    unsigned bgmode = dc & 7;
+    if ((bgmode >= 1 && (bgOn & 8)) || (bgmode >= 2 && (bgOn & 4)) || bgmode == 6) vetoes |= 1u << VETO_BG_MODE;
+    if (dc & 0x40000000u) vetoes |= 1u << VETO_EXT_PALETTE;
+    if (dc & 0xe000u) vetoes |= 1u << VETO_WINDOW;
+    /* A colour effect vetoes only when compose_engine would act on it
+     * (grok/mega-perf-7). Its terms: brightness up/down needs a
+     * non-zero BLDY factor (layerBrightness / bg0Brightness); alpha
+     * acts on the layers when it has first and second targets
+     * (layerAlpha) and on the 3D layer when BG0 is either target
+     * (bg0Alpha). Anything else composes exactly as with no effect -
+     * the field's usual BLDCNT 0x0081 / 0x0088 with BLDY 0 included. */
+    u16 bldcnt = reg16(regs, 0x50);
+    unsigned effect = bldcnt & REG_G2_BLDCNT_EFFECT_MASK;
+    bool brightnessActs = (effect == REG_G2_BLDCNT_EFFECT_INCREASE || effect == REG_G2_BLDCNT_EFFECT_DECREASE) &&
+                          (bldcnt & 0x3f) && (reg16(regs, 0x54) & 31);
+    bool alphaActs = effect == REG_G2_BLDCNT_EFFECT_ALPHA &&
+                     (((bldcnt & 0x3f) && (bldcnt & 0x3f00)) || (bldcnt & 0x0101));
+    if (brightnessActs || alphaActs) vetoes |= 1u << VETO_EFFECT;
+    u16 bright = reg16(regs, 0x6c);
+    if ((bright & 0xc000) && (bright & 31)) vetoes |= 1u << VETO_MASTER_BRIGHT;
+    if (reg16(regs, 0x4c)) {
+        for (unsigned bg = 0; bg < 4; ++bg)
+            if ((bgOn & (1u << bg)) && (reg16(regs, 8 + bg * 2) & 0x40)) vetoes |= 1u << VETO_MOSAIC;
+    }
+    /* DISPCAPCNT is main-engine I/O outside the 0x70-byte block regs
+     * may be a copy of; read the live register like capture_main. */
+    if (!is_sub && (reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK)) vetoes |= 1u << VETO_CAPTURE;
+    if (oam && (dc & 0x1000u)) {
+        for (unsigned i = 0; i < 128; ++i) {
+            u16 a0 = oam[i * 4];
+            if ((a0 & 0x300) == 0x200) continue; /* hidden */
+            unsigned mode = (a0 >> 10) & 3;
+            if (a0 & 0x100) vetoes |= 1u << VETO_OBJ_AFFINE;
+            if (mode == 1) vetoes |= 1u << VETO_OBJ_SEMI;
+            else if (mode == 2) vetoes |= 1u << VETO_OBJ_WINDOW;
+            else if (mode == 3) vetoes |= 1u << VETO_OBJ_BITMAP;
+        }
+    }
+    return vetoes;
+}
+
+void PbW2_GpuComposeCensus(const u8 *regs, int is_sub, const u16 *oam) {
+    if (!PbW2_GpuComposeEnabled()) return;
+    Census *c = &s_census[is_sub ? 1 : 0];
+    bool has3d;
+    unsigned vetoes = classify(regs, is_sub, oam, &has3d);
+    ++c->frames;
+    c->with3d += has3d;
+    /* Wide 3D (wide_field) needs the side margins, which stage 1 of
+     * SoulSilver's compositor does not draw: counted apart so the log
+     * says how many eligible frames are also wide. */
+    c->wide3d += has3d && PbW2_G3PublishedWide();
+    if (!vetoes) ++c->eligible;
+    if (vetoes & (1u << VETO_EFFECT)) {
+        c->effectCnt = reg16(regs, 0x50);
+        c->effectAlpha = reg16(regs, 0x52);
+        c->effectY = reg16(regs, 0x54);
+    }
+    for (unsigned v = 0; v < VETO_COUNT; ++v)
+        if (vetoes & (1u << v)) ++c->veto[v];
+    if (c->frames < WINDOW_FRAMES) return;
+    char line[256];
+    int n = 0;
+    for (unsigned v = 0; v < VETO_COUNT && n < (int)sizeof line - 24; ++v)
+        if (c->veto[v]) n += snprintf(line + n, sizeof line - (size_t)n, " %s=%u", kVetoNames[v], c->veto[v]);
+    if (!n) snprintf(line, sizeof line, " none");
+    if (c->veto[VETO_EFFECT] && n < (int)sizeof line - 48)
+        snprintf(line + n, sizeof line - (size_t)n, " (last effect bldcnt=%04x bldalpha=%04x bldy=%04x)", c->effectCnt,
+                 c->effectAlpha, c->effectY);
+    Log_Line("GPUC", "%s engine (overlay %u): %u/%u frames in the stage-1 subset (%u with 3D on BG0, %u of them wide); vetoes:%s",
+             is_sub ? "sub" : "main", (unsigned)PbW2_SceneCurrentOverlay(), c->eligible, c->frames, c->with3d,
+             c->wide3d, line);
+    memset(c, 0, sizeof *c);
+}
+
+
+/* ---- Stage 2: GPU-composed native frames (grok/mega-perf-5) ----
+ *
+ * The game thread asks, for each native (400x240, wide field) GPU
+ * frame it is about to finish, whether the frame can be composed on
+ * the GPU instead of being read back for the CPU compositor. The
+ * answer uses the live main-engine state at that moment - the state
+ * the DS would scan out at the end of the frame - and the subset is
+ * stage 1's (census-clean: text BGs, plain OBJs, no windows, effects,
+ * master brightness, mosaic, capture or extended palettes), the 3D
+ * layer on BG0, the engine in graphics display mode and routed to the
+ * top LCD, and nothing the present cannot show: the present thread
+ * publishes whether it can show a GPU picture (flat, wide field, draw
+ * level) and whether sharp text is on, in which case any glyph tile in
+ * the frame keeps it on the CPU (the native text stamp is CPU-only).
+ *
+ * The quads follow compose_engine's loop exactly: priorities 3..0,
+ * within a priority BG3..BG0 (BG0, the 3D layer, wins a tie among BGs)
+ * and then that priority's OBJs. Everything drawn before BG0 is
+ * behind the 3D layer. */
+static bool s_presentAllowed, s_presentSharpText;
+
+enum {
+    WHY_LEVEL, WHY_PRESENT, WHY_BLANK, WHY_ROUTE, WHY_NO3D, WHY_SUBSET, WHY_NOT_TEXT, WHY_FULL, WHY_TEXT,
+    WHY_COUNT,
+};
+static const char *const kWhyNames[WHY_COUNT] = {
+    "level", "present", "blank", "bottom-lcd", "no-3d", "subset", "non-text-bg", "atlas-full", "sharp-text",
+};
+static struct {
+    unsigned asked, built, why[WHY_COUNT];
+    uint64_t buildTicks;
+    unsigned shown, fresh, fallback; /* present thread, atomics */
+} s_draw;
+
+void PbW2_GpuComposeSetPresentState(bool allowed, bool sharpText) {
+    __atomic_store_n(&s_presentAllowed, allowed, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_presentSharpText, sharpText, __ATOMIC_RELAXED);
+}
+
+bool PbW2_GpuComposePresentAllowed(void) {
+    return __atomic_load_n(&s_presentAllowed, __ATOMIC_RELAXED);
+}
+
+void PbW2_GpuComposeNoteShown(bool fresh) {
+    __atomic_fetch_add(&s_draw.shown, 1, __ATOMIC_RELAXED);
+    if (fresh) __atomic_fetch_add(&s_draw.fresh, 1, __ATOMIC_RELAXED);
+}
+
+void PbW2_GpuComposeNoteFallback(void) {
+    __atomic_fetch_add(&s_draw.fallback, 1, __ATOMIC_RELAXED);
+}
+
+static void draw_window(void) {
+    if (s_draw.asked < WINDOW_FRAMES) return;
+    char line[160];
+    int n = 0;
+    for (unsigned w = 0; w < WHY_COUNT && n < (int)sizeof line - 24; ++w)
+        if (s_draw.why[w]) n += snprintf(line + n, sizeof line - (size_t)n, " %s=%u", kWhyNames[w], s_draw.why[w]);
+    if (!n) snprintf(line, sizeof line, " none");
+    unsigned buildUs = s_draw.built ? (unsigned)(s_draw.buildTicks * 1000000ull /
+                                                 ((uint64_t)s_draw.built * GPUC_TICKS_PER_SEC))
+                                    : 0;
+    Log_Line("GPUC", "draw (overlay %u): %u/%u native frames GPU-composed (build avg %u us); presents shown=%u fresh=%u "
+                     "cpu-fallback=%u; cpu because:%s",
+             (unsigned)PbW2_SceneCurrentOverlay(), s_draw.built, s_draw.asked, buildUs,
+             __atomic_exchange_n(&s_draw.shown, 0, __ATOMIC_RELAXED),
+             __atomic_exchange_n(&s_draw.fresh, 0, __ATOMIC_RELAXED),
+             __atomic_exchange_n(&s_draw.fallback, 0, __ATOMIC_RELAXED), line);
+    s_draw.asked = s_draw.built = 0;
+    s_draw.buildTicks = 0;
+    memset(s_draw.why, 0, sizeof s_draw.why);
+}
+
+static bool build_fail(unsigned why) {
+    ++s_draw.why[why];
+    draw_window();
+    return false;
+}
+
+bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
+    if (PbW2_GpuComposeLevel() != GPUC_DRAW) return false;
+    ++s_draw.asked;
+    if (!__atomic_load_n(&s_presentAllowed, __ATOMIC_RELAXED)) return build_fail(WHY_PRESENT);
+    uint64_t start = svcGetSystemTick();
+    const u8 *regs = pbw2_io;
+    u32 dc = reg32(regs, 0);
+    if (dc & 0x80u) return build_fail(WHY_BLANK);
+    if (!(reg16(pbw2_io, 0x304) & 0x8000u)) return build_fail(WHY_ROUTE);
+    const u16 *oam = (dc & 0x1000u) ? (const u16 *)PbW2_VramMap((void *)HW_OAM) : NULL;
+    bool has3d;
+    /* Master brightness is applied to the finished GPU picture by the
+     * present, with compose's own function (PbW2_MasterBright565). */
+    if (classify(regs, 0, oam, &has3d) & ~(1u << VETO_MASTER_BRIGHT)) return build_fail(WHY_SUBSET);
+    if (!has3d) return build_fail(WHY_NO3D);
+    bool sharpText = __atomic_load_n(&s_presentSharpText, __ATOMIC_RELAXED);
+    GcAtlas *atlas = &frame->atlas;
+    PbW2_GcAtlasReset(atlas);
+    frame->count = frame->backCount = 0;
+    static GcObjScene objects;
+    bool haveObjs = oam && PbW2_ComposeObjSource(regs, 0, &objects);
+    for (int pri = 3; pri >= 0; --pri) {
+        for (int bg = 3; bg >= 0; --bg) {
+            if (!(dc & (0x100u << bg)) || (reg16(regs, 8 + bg * 2) & 3u) != (unsigned)pri) continue;
+            if (bg == 0) {
+                frame->backCount = frame->count;
+                continue;
+            }
+            static GcTextBg layer;
+            if (!PbW2_ComposeTextBgSource(regs, 0, bg, &layer)) return build_fail(WHY_NOT_TEXT);
+            if (sharpText) layer.liveChars = layer.chars;
+            int n = PbW2_GcBuildTextBg(&layer, atlas, frame->quads + frame->count, GC_FRAME_QUADS - frame->count);
+            if (n < 0) return build_fail(WHY_FULL);
+            if (atlas->text) return build_fail(WHY_TEXT);
+            frame->count += (unsigned)n;
+        }
+        if (haveObjs) {
+            int n = PbW2_GcBuildObjs(&objects, (unsigned)pri, atlas, frame->quads + frame->count,
+                                     GC_FRAME_QUADS - frame->count);
+            if (n < 0) return build_fail(WHY_FULL);
+            frame->count += (unsigned)n;
+        }
+    }
+    const u16 *palette = (const u16 *)PbW2_VramMap((void *)HW_BG_PLTT);
+    u16 c = palette[0];
+    frame->backdrop = (u16)(((c & 31) << 11) | (((c >> 5) & 31) << 6) | ((c >> 10) & 31));
+    frame->bright = reg16(regs, 0x6c);
+    s_draw.buildTicks += svcGetSystemTick() - start;
+    ++s_draw.built;
+    draw_window();
+    return true;
+}
+
+#endif

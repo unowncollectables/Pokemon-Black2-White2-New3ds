@@ -1,0 +1,502 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* DS GXFIFO decoder and geometry engine matrix state.
+ * Packet shortcut layout adapted from unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds
+ * (soulsilver3ds/platform/g3packet.c, GPL-3.0). */
+#include "g3_intercept.h"
+
+#if defined(PBW2_LINK_GAME)
+
+#include "btl_prof.h"
+#include "g3_fast.h"
+#include "g3_raster.h"
+#include "g3_replay.h"
+#include "log.h"
+#include "nitro/gx.h"
+#include "types.h"
+
+#include <string.h>
+
+/* Packed commands are consumed in FIFO order, including commands split across writes. */
+static const u8 s_arguments[0x73] = {
+    [0x10] = 1, [0x12] = 1, [0x13] = 1, [0x14] = 1,
+    [0x16] = 16, [0x17] = 12, [0x18] = 16, [0x19] = 12, [0x1a] = 9, [0x1b] = 3, [0x1c] = 3,
+    [0x20] = 1, [0x21] = 1, [0x22] = 1, [0x23] = 2, [0x24] = 1, [0x25] = 1,
+    [0x26] = 1, [0x27] = 1, [0x28] = 1, [0x29] = 1, [0x2a] = 1, [0x2b] = 1,
+    [0x30] = 1, [0x31] = 1, [0x32] = 1, [0x33] = 1, [0x34] = 32, [0x40] = 1,
+    [0x50] = 1, [0x60] = 1, [0x70] = 3, [0x71] = 2, [0x72] = 1,
+};
+
+static struct {
+    u32 opcodes;
+    unsigned remaining;
+    unsigned count;
+    u32 args[32];
+} s_packet;
+static MtxFx44 s_matrix[4];
+static MtxFx44 s_positionStack[32], s_vectorStack[32];
+static MtxFx44 s_projectionStack, s_textureStack;
+static unsigned s_mode, s_depth;
+static MtxFx44 s_clip;
+static int s_clipDirty;
+
+/* GX fast paths (g3_intercept.h). */
+unsigned char PbW2_G3Fast = 1;
+#ifdef PBW2_G3_SELFCHECK
+unsigned PbW2_G3SelfCheckFails, PbW2_G3SelfCheckRuns;
+#endif
+
+void PbW2_G3SetFastPaths(bool enabled) {
+    unsigned char was = __atomic_exchange_n(&PbW2_G3Fast, enabled ? 1 : 0, __ATOMIC_RELAXED);
+    if (was != (enabled ? 1 : 0))
+        Log_Line("GPU", "gx fast paths: %s (setting gx_fast, SYSTEM tab)", enabled ? "on" : "off");
+}
+
+/* Clip-matrix cache per position-stack slot (the "mtx" stage).
+ *
+ * The clip matrix is position x projection (plus the replay eye shift),
+ * rebuilt with a 64-multiply MTX_Concat44 on the first vertex after any
+ * matrix change. Skinned models RESTORE a stored bone matrix before each
+ * bone's vertices (battle: ~1,100 matrix commands a frame), so the same
+ * few products are rebuilt over and over. Each slot remembers the clip
+ * matrix last built while the position matrix was a copy of that slot,
+ * tagged with s_clipEpoch. The epoch moves whenever anything else the
+ * product depends on can have changed: a projection load/mult/restore,
+ * replay begin/end (eye shift), the snapshot restore and init. A slot's
+ * cache is dropped when the slot is overwritten (STORE / PUSH) - unless
+ * the clip matrix is current at that moment, in which case it is the
+ * product for exactly the stored contents and is kept. RESTORE / POP
+ * of a slot whose tag matches therefore gets the identical bits
+ * MTX_Concat44 would produce, without the multiplies. s_posSlot names
+ * the slot the current position matrix is a copy of (-1 after any
+ * position change), so a rebuild after RESTORE can fill the slot. */
+static MtxFx44 s_slotClip[32];
+static u32 s_slotClipEpoch[32]; /* 0 = never valid; the epoch starts at 1 */
+static u32 s_clipEpoch = 1;
+static int s_posSlot = -1;
+
+static void clip_cache_invalidate(void) {
+    if (++s_clipEpoch == 0) {
+        /* Wrapped: clear every tag so no stale slot can match. */
+        memset(s_slotClipEpoch, 0, sizeof s_slotClipEpoch);
+        s_clipEpoch = 1;
+    }
+    s_posSlot = -1;
+}
+
+/* GX record/replay (g3_replay.c): while s_replaying is set, commands
+ * are being re-executed from a recorded stream — test commands are
+ * suppressed and the clip matrix carries the right eye's projection
+ * shift. s_recActive caches the recorder's state so the per-command
+ * cost while recording is off is a single branch. */
+static bool s_replaying;
+static float s_replayShift;
+static bool s_recActive;
+static void calibrate_sample_bias(void);
+
+/* The intercept's complete state, for the recorder's frame-start /
+ * frame-end snapshots. The packet decoder state is excluded: it is
+ * always empty at a command boundary, and replay feeds whole commands
+ * directly, bypassing the decoder. */
+typedef struct {
+    MtxFx44 matrix[4];
+    MtxFx44 positionStack[32], vectorStack[32];
+    MtxFx44 projectionStack, textureStack;
+    MtxFx44 clip;
+    unsigned mode, depth;
+    int clipDirty;
+} InterceptState;
+
+size_t PbW2_G3InterceptStateSize(void) {
+    return sizeof(InterceptState);
+}
+
+void PbW2_G3InterceptStateSave(void *dst) {
+    InterceptState *state = dst;
+    memcpy(state->matrix, s_matrix, sizeof state->matrix);
+    memcpy(state->positionStack, s_positionStack, sizeof state->positionStack);
+    memcpy(state->vectorStack, s_vectorStack, sizeof state->vectorStack);
+    state->projectionStack = s_projectionStack;
+    state->textureStack = s_textureStack;
+    state->clip = s_clip;
+    state->mode = s_mode;
+    state->depth = s_depth;
+    state->clipDirty = s_clipDirty;
+}
+
+void PbW2_G3InterceptStateRestore(const void *src) {
+    const InterceptState *state = src;
+    memcpy(s_matrix, state->matrix, sizeof s_matrix);
+    memcpy(s_positionStack, state->positionStack, sizeof s_positionStack);
+    memcpy(s_vectorStack, state->vectorStack, sizeof s_vectorStack);
+    s_projectionStack = state->projectionStack;
+    s_textureStack = state->textureStack;
+    s_clip = state->clip;
+    s_mode = state->mode;
+    s_depth = state->depth;
+    s_clipDirty = state->clipDirty;
+    clip_cache_invalidate();
+}
+
+void PbW2_G3InterceptReplayBegin(float ndcShiftX) {
+    s_replaying = true;
+    s_replayShift = ndcShiftX;
+    s_clipDirty = 1;
+    clip_cache_invalidate();
+}
+
+void PbW2_G3InterceptReplayEnd(void) {
+    s_replaying = false;
+    s_replayShift = 0.0f;
+    s_clipDirty = 1;
+    clip_cache_invalidate();
+}
+
+void PbW2_G3InterceptInit(void) {
+    memset(&s_packet, 0, sizeof s_packet);
+    for (unsigned i = 0; i < 4; ++i) {
+        MTX_Identity44_(&s_matrix[i]);
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+        s_positionStack[i] = s_matrix[GX_MTXMODE_POSITION];
+        s_vectorStack[i] = s_matrix[GX_MTXMODE_POSITION_VECTOR];
+    }
+    s_projectionStack = s_matrix[GX_MTXMODE_PROJECTION];
+    s_textureStack = s_matrix[GX_MTXMODE_TEXTURE];
+    s_mode = GX_MTXMODE_PROJECTION;
+    s_depth = 0;
+    s_clipDirty = 1;
+    s_replaying = false;
+    s_replayShift = 0.0f;
+    s_recActive = false;
+    memset(s_slotClipEpoch, 0, sizeof s_slotClipEpoch);
+    s_clipEpoch = 1;
+    s_posSlot = -1;
+    PbW2_G3RasterReset();
+    PbW2_G3ReplayInit();
+    calibrate_sample_bias();
+}
+
+/* Battle draw detail counters (btl_prof.h). Game thread only. */
+PbW2_G3ProfCounters PbW2_G3Prof;
+uint32_t PbW2_GxSampleBias;
+uint8_t PbW2_GxSampleOn;
+
+/* The cheapest of 64 back-to-back tick-read pairs: the fixed cost a
+ * sampled split measurement carries on top of the work it times. */
+static void calibrate_sample_bias(void) {
+    uint64_t best = ~0ull;
+    for (unsigned i = 0; i < 64; ++i) {
+        uint64_t a = svcGetSystemTick();
+        uint64_t b = svcGetSystemTick();
+        if (b - a < best) best = b - a;
+    }
+    PbW2_GxSampleBias = (uint32_t)best;
+    PbW2_GxSampleOn = Log_Verbose();
+}
+static bool s_inFifo;
+
+static void store_matrix(unsigned index, int restore) {
+    unsigned mode = s_mode;
+    if (restore) s_clipDirty = 1;
+    if (mode == GX_MTXMODE_PROJECTION || mode == GX_MTXMODE_TEXTURE) {
+        MtxFx44 *saved = mode == GX_MTXMODE_PROJECTION ? &s_projectionStack : &s_textureStack;
+        if (restore) s_matrix[mode] = *saved;
+        else *saved = s_matrix[mode];
+        if (restore && mode == GX_MTXMODE_PROJECTION) clip_cache_invalidate();
+    } else if (restore) {
+        s_matrix[GX_MTXMODE_POSITION] = s_positionStack[index];
+        s_matrix[GX_MTXMODE_POSITION_VECTOR] = s_vectorStack[index];
+        s_posSlot = (int)index;
+        if (PbW2_G3Fast && s_slotClipEpoch[index] == s_clipEpoch) {
+            s_clip = s_slotClip[index];
+            s_clipDirty = 0;
+            ++PbW2_G3Prof.fastClipHits;
+#ifdef PBW2_G3_SELFCHECK
+            MtxFx44 ref;
+            G3X_GetClipMtx(&ref);
+            ++PbW2_G3SelfCheckRuns;
+            if (memcmp(&ref, &s_clip, sizeof ref)) ++PbW2_G3SelfCheckFails;
+#endif
+        }
+    } else {
+        s_positionStack[index] = s_matrix[GX_MTXMODE_POSITION];
+        s_vectorStack[index] = s_matrix[GX_MTXMODE_POSITION_VECTOR];
+        /* The slot now holds the current position matrix: its cached
+         * product is the current clip matrix if that is up to date,
+         * and unknown otherwise. */
+        if (!s_clipDirty) {
+            s_slotClip[index] = s_clip;
+            s_slotClipEpoch[index] = s_clipEpoch;
+        } else {
+            s_slotClipEpoch[index] = 0;
+        }
+        s_posSlot = (int)index;
+    }
+}
+
+/* Sampled-timing counters for the [PERF2] gx split (btl_prof.h). */
+static u32 s_mtxSample, s_cmdSample;
+
+static void update_clip_matrix(void) {
+    if (s_clipDirty) {
+        u64 start = PbW2_GxSampleStart(&s_mtxSample);
+        G3X_GetClipMtx(&s_clip);
+        s_clipDirty = 0;
+        if (s_posSlot >= 0) {
+            s_slotClip[s_posSlot] = s_clip;
+            s_slotClipEpoch[s_posSlot] = s_clipEpoch;
+        }
+        PbW2_GxSampleEnd(start, &PbW2_G3Prof.estMtxTicks);
+    }
+}
+
+static void box_test(const u32 *params) {
+    update_clip_matrix();
+    s32 origin[3] = {(s16)params[0], (s16)(params[0] >> 16), (s16)params[1]};
+    s32 extent[3] = {(s16)(params[1] >> 16), (s16)params[2], (s16)(params[2] >> 16)};
+    unsigned outside = 0x3f;
+    bool wide = PbW2_G3WideCamera();
+    for (unsigned corner = 0; corner < 8 && outside; ++corner) {
+        s64 clip[4];
+        for (unsigned column = 0; column < 4; ++column) {
+            clip[column] = (s64)FX32_ONE * s_clip.m[3][column];
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                s32 coordinate = origin[axis];
+                if (corner & (1u << axis)) coordinate += extent[axis];
+                clip[column] += (s64)coordinate * s_clip.m[axis][column];
+            }
+        }
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            s64 limit = wide && axis == 0 ? clip[3] * 5 / 4 : clip[3];
+            if (clip[axis] >= -limit) outside &= ~(1u << (2 * axis));
+            if (clip[axis] <= limit) outside &= ~(2u << (2 * axis));
+        }
+    }
+    /* Keep intersecting boxes for the rasterizer to clip per primitive. */
+    reg_G3X_GXSTAT &= ~(REG_G3X_GXSTAT_TB_MASK | REG_G3X_GXSTAT_TR_MASK);
+    if (!outside) reg_G3X_GXSTAT |= REG_G3X_GXSTAT_TR_MASK;
+}
+
+/* ab = a * b for an affine a (column 3 is 0,0,0,FX32_ONE), written into b.
+ * Output-identical to MTX_Concat44(a, b, b): for rows 0-2 the a[r][3]
+ * term is zero, and for row 3 a[3][3] * b[3][j] is b[3][j] << 12, so
+ * floor((x + (b << 12)) / 4096) == (x >> 12) + b exactly. 36 multiplies
+ * instead of 64, and no zero terms (grok/mega-perf). */
+static void concat_affine(const MtxFx44 *a, MtxFx44 *b) {
+    MtxFx44 in = *b;
+    for (unsigned r = 0; r < 4; ++r) {
+        fx32 a0 = a->m[r][0], a1 = a->m[r][1], a2 = a->m[r][2];
+        for (unsigned j = 0; j < 4; ++j) {
+            fx64 sum = (fx64)a0 * in.m[0][j] + (fx64)a1 * in.m[1][j] + (fx64)a2 * in.m[2][j];
+            if (r == 3) sum += (fx64)in.m[3][j] << FX32_SHIFT;
+            b->m[r][j] = (fx32)(sum >> FX32_SHIFT);
+        }
+    }
+}
+
+static void g3_command_impl(u32 opcode, const u32 *p) {
+    /* Replay suppression: the test commands must not re-run. BOX_TEST
+     * writes GXSTAT bits the game reads back, and under the shifted
+     * projection its answer could differ from the live test the
+     * recorded geometry was submitted under; POS_TEST / VEC_TEST are
+     * no-ops in the rasterizer already. None of them affects a pixel. */
+    if (s_replaying && (opcode == G3OP_BOX_TEST || opcode == 0x71 || opcode == 0x72)) return;
+    MtxFx44 matrix;
+    unsigned mode = s_mode == GX_MTXMODE_POSITION_VECTOR ? GX_MTXMODE_POSITION : s_mode;
+    int load = opcode <= G3OP_MTX_LOAD_4x3;
+    if (opcode >= 0x10 && opcode <= 0x1c) ++PbW2_G3Prof.matrixCmds;
+    switch (opcode) {
+    case G3OP_MTX_MODE:
+        s_mode = p[0] & 3;
+        return;
+    case G3OP_MTX_PUSH:
+        store_matrix(s_depth, 0);
+        if (mode == GX_MTXMODE_POSITION) s_depth = (s_depth + 1) & 31;
+        return;
+    case G3OP_MTX_POP:
+        if (mode == GX_MTXMODE_POSITION) {
+            int offset = (int)(p[0] & 63);
+            if (offset >= 32) offset -= 64;
+            s_depth = (s_depth - offset) & 31;
+        }
+        store_matrix(s_depth, 1);
+        return;
+    case G3OP_MTX_STORE:
+    case G3OP_MTX_RESTORE:
+        store_matrix(p[0] & 31, opcode == G3OP_MTX_RESTORE);
+        return;
+    case G3OP_MTX_IDENTITY:
+        MTX_Identity44_(&matrix);
+        break;
+    case G3OP_MTX_LOAD_4x4:
+    case G3OP_MTX_MULT_4x4:
+        memcpy(&matrix, p, sizeof matrix);
+        break;
+    case G3OP_MTX_LOAD_4x3:
+    case G3OP_MTX_MULT_4x3:
+    case G3OP_MTX_MULT_3x3: {
+        unsigned rows = opcode == G3OP_MTX_MULT_3x3 ? 3 : 4;
+        MTX_Identity44_(&matrix);
+        for (unsigned i = 0; i < rows; ++i) {
+            memcpy(matrix.m[i], p + 3 * i, 3 * sizeof(u32));
+        }
+        break;
+    }
+    case G3OP_MTX_SCALE:
+    case G3OP_MTX_TRANS:
+        MTX_Identity44_(&matrix);
+        for (unsigned i = 0; i < 3; ++i) {
+            matrix.m[opcode == G3OP_MTX_SCALE ? i : 3][i] = (fx32)p[i];
+        }
+        break;
+    case G3OP_BOX_TEST:
+        box_test(p);
+        return;
+    default:
+        if (opcode >= G3OP_VTX_16 && opcode <= 0x28) update_clip_matrix();
+        PbW2_G3RasterCommand(opcode, p, &s_clip, &s_matrix[GX_MTXMODE_TEXTURE],
+                            &s_matrix[GX_MTXMODE_POSITION_VECTOR]);
+        return;
+    }
+    if (mode != GX_MTXMODE_TEXTURE) s_clipDirty = 1;
+    if (mode == GX_MTXMODE_PROJECTION) clip_cache_invalidate();
+    else if (mode == GX_MTXMODE_POSITION) s_posSlot = -1;
+    /* Every MULT except 4x4 is built from the identity, so its column 3
+     * is (0,0,0,1) and the affine concat gives the same bits. */
+    if (load) s_matrix[mode] = matrix;
+    else if (opcode != G3OP_MTX_MULT_4x4) concat_affine(&matrix, &s_matrix[mode]);
+    else MTX_Concat44(&matrix, &s_matrix[mode], &s_matrix[mode]);
+
+    if (s_mode == GX_MTXMODE_POSITION_VECTOR && opcode != G3OP_MTX_SCALE && opcode != G3OP_MTX_TRANS) {
+        for (unsigned i = 0; i < 3; ++i) {
+            matrix.m[3][i] = matrix.m[i][3] = 0;
+        }
+        matrix.m[3][3] = FX32_ONE;
+        MtxFx44 *vector = &s_matrix[GX_MTXMODE_POSITION_VECTOR];
+        if (load) *vector = matrix;
+        else concat_affine(&matrix, vector); /* column 3 was just set to (0,0,0,1) */
+    }
+}
+
+/* The single GX command entry point — and the record/replay layer's
+ * record point (see g3_replay.c for the audit). Commands are recorded
+ * post-decoder, exactly as executed; SWAP_BUFFERS is the frame
+ * delimiter and is never recorded: the recorder is notified after it
+ * has been fully processed, which is also where a replay of the
+ * just-closed frame runs. Replayed commands enter here too (the
+ * recorder feeds them) and skip both hooks. */
+void PbW2_G3Command(u32 opcode, const u32 *p) {
+    if (s_replaying) {
+        g3_command_impl(opcode, p);
+        return;
+    }
+    if (opcode == 0x50) { /* G3OP_SWAP_BUFFERS */
+        g3_command_impl(opcode, p);
+        PbW2_G3ReplayFrameSwapped();
+        s_recActive = PbW2_G3ReplayRecording();
+        return;
+    }
+    if (s_inFifo) ++PbW2_G3Prof.fifoCmds;
+    else ++PbW2_G3Prof.directCmds;
+    if (s_recActive)
+        PbW2_G3ReplayRecord(opcode, p, opcode < sizeof s_arguments ? s_arguments[opcode] : 0);
+    /* Command-level split (btl_prof.h), FIFO commands only. */
+    u64 cmdStart = s_inFifo ? PbW2_GxSampleStart(&s_cmdSample) : 0;
+    if (opcode >= 0x10 && opcode <= 0x1c) {
+        u64 start = PbW2_GxSampleStart(&s_mtxSample);
+        g3_command_impl(opcode, p);
+        PbW2_GxSampleEnd(start, &PbW2_G3Prof.estMtxTicks);
+        PbW2_GxSampleEnd(cmdStart, &PbW2_G3Prof.estCmdMtxTicks);
+        return;
+    }
+    g3_command_impl(opcode, p);
+    PbW2_GxSampleEnd(cmdStart, opcode >= 0x23 && opcode <= 0x28 ? &PbW2_G3Prof.estCmdVtxTicks
+                                                                 : &PbW2_G3Prof.estCmdOtherTicks);
+}
+
+void PbW2_G3FifoWord(u32 word) {
+    if (s_packet.remaining == 0) {
+        s_packet.opcodes = word;
+        s_packet.remaining = 4;
+    } else {
+        s_packet.args[s_packet.count++] = word;
+    }
+
+    while (s_packet.remaining) {
+        u32 op = s_packet.opcodes & 255;
+        unsigned needed = op < sizeof s_arguments ? s_arguments[op] : 0;
+        if (s_packet.count < needed) return;
+        PbW2_G3Command(op, s_packet.args);
+        s_packet.opcodes >>= 8;
+        --s_packet.remaining;
+        s_packet.count = 0;
+    }
+}
+
+void PbW2_G3RecordFifo(const void *src, u32 words) {
+    const u32 *p = src;
+    /* Always timed (grok/field-perf): two tick reads per packed send
+     * (~200 a frame). The battle draw phases read deltas between their
+     * own snapshots, so ticks outside them change nothing there; the
+     * main loop's [PERF2] gx line reads the per-window total for the
+     * field. Nested sends (none today) are timed by the outermost
+     * call only. */
+    bool timed = !s_inFifo;
+    uint64_t start = timed ? svcGetSystemTick() : 0;
+    bool outer = !s_inFifo;
+    s_inFifo = true;
+    /* Whole-packet dispatch (g3_fast.h): while no packet is open, a
+     * packed word whose arguments are all in this send runs straight
+     * from the buffer; a packet split across sends, and everything
+     * with gx_fast off, goes through the word decoder as before. */
+    bool fast = PbW2_G3Fast;
+    for (u32 i = 0; p && i < words;) {
+        /* gx_fast: ask for the display list's cache line 128 bytes
+         * ahead (PLD is a hint; no architectural effect). The lists are
+         * built in FCRAM by the game just before the send. */
+        if (fast && i + 32 < words) __builtin_prefetch(p + i + 32, 0, 0);
+        if (fast && s_packet.remaining == 0) {
+            unsigned used = g3_packet_whole(p + i, words - i, s_arguments, sizeof s_arguments, PbW2_G3Command);
+            if (used) {
+                i += used;
+                ++PbW2_G3Prof.fastPackets;
+                continue;
+            }
+        }
+        PbW2_G3FifoWord(p[i++]);
+    }
+    if (outer) s_inFifo = false;
+    ++PbW2_G3Prof.fifoCalls;
+    PbW2_G3Prof.fifoWords += words;
+    if (timed) PbW2_G3Prof.fifoTicks += svcGetSystemTick() - start;
+}
+
+int G3X_GetClipMtx(MtxFx44 *dest) {
+    MTX_Concat44(&s_matrix[GX_MTXMODE_POSITION], &s_matrix[GX_MTXMODE_PROJECTION], dest);
+    if (s_replaying && s_replayShift != 0.0f) {
+        /* Per-eye geometry: shift clip X by a fraction of clip W, so
+         * the perspective divide moves every vertex by the same NDC
+         * offset — a true second viewpoint of the recorded scene,
+         * not a layer shift. Only the replay's private clip matrix
+         * (a local copy here, or the intercept's cached s_clip via
+         * update_clip_matrix) is modified; the game-visible matrix
+         * state is the restored snapshot and ReplayEnd clears this
+         * before any live command can observe it. */
+        for (unsigned row = 0; row < 4; ++row)
+            dest->m[row][0] += (fx32)(s_replayShift * (float)dest->m[row][3]);
+    }
+    return 0;
+}
+
+int G3X_GetVectorMtx(MtxFx33 *dest) {
+    for (unsigned i = 0; i < 3; ++i) {
+        memcpy(dest->m[i], s_matrix[GX_MTXMODE_POSITION_VECTOR].m[i], sizeof dest->m[i]);
+    }
+    return 0;
+}
+
+void PbW2_G3Compose(int is_main, u16 *fb_rgb565) {
+    if (is_main && fb_rgb565 != NULL) PbW2_G3RasterComposite(fb_rgb565, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0);
+}
+
+#endif

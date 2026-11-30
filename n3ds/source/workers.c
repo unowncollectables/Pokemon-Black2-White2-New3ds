@@ -1,0 +1,96 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "workers.h"
+
+#include "log.h"
+#include "pbw2_port.h"
+
+#include <stdio.h>
+
+struct Worker {
+    Thread thread;
+    volatile bool run;
+    const char *name;
+    int core;
+    bool started;
+};
+
+/* Main is one thread. The rest of the budget is for workers. */
+#define PBW2_WORKER_MAX 8
+
+/* Per-worker join budget at shutdown. Every worker loop is built to
+ * notice the run flag within ~50 ms (the slowest idle wait in the
+ * set), so 2 s is forty times the honest worst case; a worker that
+ * needs longer is stuck, not slow. */
+#define WORKER_JOIN_TIMEOUT_NS 2000000000ull
+
+static Worker s_workers[PBW2_WORKER_MAX];
+static int s_count;
+
+bool Workers_Start(const char *name, ThreadFunc fn, int prio, int core, Worker **out) {
+    if (s_count >= PBW2_WORKER_MAX || s_count + 1 >= PBW2_THREAD_BUDGET) {
+        Log_Line("3DS", "refused worker %s (budget %d)", name, PBW2_THREAD_BUDGET);
+        return false;
+    }
+    Worker *worker = &s_workers[s_count];
+    worker->run = true;
+    worker->name = name;
+    worker->core = core;
+    worker->thread = threadCreate(fn, worker, 32 * 1024, prio, core, false);
+    if (!worker->thread && core != 0) {
+        Log_Line("3DS", "core %d refused for %s, using core 0", core, name);
+        worker->core = 0;
+        worker->thread = threadCreate(fn, worker, 32 * 1024, prio, 0, false);
+    }
+    if (!worker->thread) {
+        Log_Error("3DS", "threadCreate failed for %s", name);
+        worker->run = false;
+        return false;
+    }
+    worker->started = true;
+    s_count++;
+    if (out) {
+        *out = worker;
+    }
+    Log_Line("3DS", "worker %s on core %d (%d threads, budget %d)", name, worker->core, s_count + 1,
+             PBW2_THREAD_BUDGET);
+    return true;
+}
+
+bool Worker_Run(Worker *worker) {
+    return worker && worker->run;
+}
+
+int Workers_Count(void) {
+    return s_count + 1;
+}
+
+void Workers_Shutdown(void) {
+    for (int i = s_count - 1; i >= 0; i--) {
+        Worker *worker = &s_workers[i];
+        worker->run = false;
+        if (!worker->started) {
+            continue;
+        }
+        Result joined = threadJoin(worker->thread, WORKER_JOIN_TIMEOUT_NS);
+        if (R_FAILED(joined)) {
+            /* A worker that will not stop must not take the whole
+             * exit down with it: name it on the card, leave its
+             * handle un-freed (the process is exiting; the kernel
+             * reclaims it) and keep tearing down. */
+            Log_Line("3DS", "worker %s did not stop in %u s (join 0x%08lx); exiting without it",
+                     worker->name, (unsigned)(WORKER_JOIN_TIMEOUT_NS / 1000000000ull),
+                     (unsigned long)joined);
+            Log_Flush();
+            worker->started = false;
+            continue;
+        }
+        threadFree(worker->thread);
+        worker->started = false;
+        Log_Line("3DS", "joined %s", worker->name);
+        /* Flush per join: if the NEXT join hangs, this line must
+         * already be on the card — the main loop's drip flush is no
+         * longer running to carry it there. */
+        Log_Flush();
+    }
+    s_count = 0;
+}

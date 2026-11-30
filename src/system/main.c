@@ -1,0 +1,368 @@
+#include "types.h"
+#include "gfl/g3d.h"
+#include "gfl/net.h"
+#include "gfl/net_system.h"
+#include "gfl/overlay.h"
+#include "gfl/proc.h"
+#include "gfl/sound.h"
+#include "gfl/std.h"
+#include "nitro/gx.h"
+#include "nitro/hw.h"
+#include "nitro/mi.h"
+#include "nitro/os.h"
+#include "pml/poke_party.h"
+#include "pml/species_names.h"
+#include "save/config.h"
+#include "save/high_link.h"
+#include "save/join_avenue.h"
+#include "system/boot_proc.h"
+#include "system/brightness.h"
+#include "system/game_beacon.h"
+#include "system/gfl_use.h"
+#include "system/machine_use.h"
+#include "system/main.h"
+
+#ifdef PBW2_N3DS
+#include "fs_prefetch.h"
+#include "btl_prof.h"
+#include "g3_raster.h"
+#include "host.h"
+#include "log.h"
+#endif
+#include "system/printsys.h"
+#include "system/savedata/save_control.h"
+#include "system/savedata/trainer_data_savedata.h"
+#include "system/text_speed.h"
+#include "system/wih_dwc.h"
+#include "system/wipe.h"
+
+// The game's main file: the main loop, the game's setup and its per-frame updates. The file name is a guess, as the
+// ROM does not embed it. Names from swan (https://github.com/ds-pokemon-hacking/swan, GPL-3.0), except those of the
+// statics
+
+static BOOL IsMainMemoryPriorityFree(void);
+static void GFLAppIRQHBlank(void);
+static void GFLAppIRQVBlank(void);
+static void GameUpdateVBlank(void);
+static void GameInit(void);
+static void GameUpdate(void);
+static void setMonoSnd(const Config *config);
+
+// Not static: it is the first object of .bss, and the boot code's parameter block (0x02004fb8), which is not
+// decompiled, points at the start of .bss through this symbol
+BOOL g_MainMemoryPriorityBlocked;
+
+#ifdef PBW2_N3DS
+static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u64 transferEnd, u64 finish) {
+    static struct {
+        u64 start;
+        u64 update;
+        u64 submit;
+        u64 wait;
+        u64 transfers;
+        u64 render;
+        unsigned samples;
+        /* Autopsy (Build 30): the window's worst single frame and
+         * its per-phase split, snapshotted when it happened. The
+         * PERF2 averages below hide exactly this frame. */
+        u64 worstTotal;
+        u64 worst[5];
+        /* Perf round 3: the worst frame's own fill count/time,
+         * snapshotted with its phase split. The window totals in
+         * the SPIKE line could not attribute card stall to the
+         * spike frame itself; these can. */
+        u32 worstFillCount;
+        u32 worstFillUsec;
+    } profile;
+    /* This frame's fills (block fills run only on this thread, in
+     * update): drained every frame so the pair below always names
+     * the frame that just ended. */
+    u32 frameFillCount = 0, frameFillUsec = 0;
+    PbW2_FsTakeFrameFillStats(&frameFillCount, &frameFillUsec);
+    static PbW2_G3ProfCounters gxSnap;
+    if (!profile.samples) {
+        profile.start = start;
+        gxSnap = PbW2_G3Prof;
+    }
+    profile.update += updateEnd - start;
+    profile.submit += swapEnd - updateEnd;
+    profile.wait += waitEnd - swapEnd;
+    profile.transfers += transferEnd - waitEnd;
+    profile.render += finish - transferEnd;
+    ++profile.samples;
+    {
+        u64 phases[5] = { updateEnd - start, swapEnd - updateEnd, waitEnd - swapEnd,
+                          transferEnd - waitEnd, finish - transferEnd };
+        u64 total = finish - start;
+        if (total > profile.worstTotal) {
+            profile.worstTotal = total;
+            for (unsigned i = 0; i < 5; ++i) profile.worst[i] = phases[i];
+            profile.worstFillCount = frameFillCount;
+            profile.worstFillUsec = frameFillUsec;
+        }
+    }
+    if (finish - profile.start >= OS_MilliSecondsToTicks(4000)) {
+        /* Fill accounting for the same window (find #5's instrument):
+         * how many content-cache fills hit the card and what their
+         * fseek+fread time totalled, so a PERF2 window can split
+         * SD stall from game CPU inside update=. */
+        u32 fillCount = 0, fillUsec = 0;
+        PbW2_FsTakeFillStats(&fillCount, &fillUsec);
+        Log_Line("PERF2", "main-loop %u samples avg us: update=%u submit=%u wait+irq=%u transfers=%u render=%u fills=%u fillms=%u",
+                 profile.samples, (unsigned)(OS_TicksToMicroSeconds(profile.update) / profile.samples),
+                 (unsigned)(OS_TicksToMicroSeconds(profile.submit) / profile.samples),
+                 (unsigned)(OS_TicksToMicroSeconds(profile.wait) / profile.samples),
+                 (unsigned)(OS_TicksToMicroSeconds(profile.transfers) / profile.samples),
+                 (unsigned)(OS_TicksToMicroSeconds(profile.render) / profile.samples),
+                 fillCount, fillUsec / 1000);
+        /* GX share of the same window (grok/field-perf): the time
+         * inside the 3D FIFO decoder (part of update=) and the
+         * geometry it produced, per main-loop frame. The field had no
+         * split of update= at all. Counter reads only. */
+        {
+            const PbW2_G3ProfCounters *now = &PbW2_G3Prof;
+            unsigned n = profile.samples;
+            Log_Line("PERF2", "gx per frame: fifo us=%u sends=%u words=%u vtx=%u tris in=%u gpu=%u cpu=%u",
+                     (unsigned)((now->fifoTicks - gxSnap.fifoTicks) / 268ull / n), /* ARM11 ticks, ~268/us */
+                     (now->fifoCalls - gxSnap.fifoCalls) / n, (now->fifoWords - gxSnap.fifoWords) / n,
+                     (now->vertices - gxSnap.vertices) / n, (now->trisIn - gxSnap.trisIn) / n,
+                     (now->trisGpu - gxSnap.trisGpu) / n, (now->trisCpu - gxSnap.trisCpu) / n);
+            /* Sampled split of the fifo time above (grok/mega-perf-2,
+             * btl_prof.h): estimates, 1 call in 64 timed, verbose log
+             * only. tex is part of tri; direct (non-FIFO) commands are
+             * included too. */
+            Log_Line("PERF2",
+                     "gx split est us/frame: vtx=%u lit=%u mtx=%u tri=%u (tex+material=%u) lit normals=%u mtx cmds=%u "
+                     "bias=%u ticks",
+                     (unsigned)((now->estVtxTicks - gxSnap.estVtxTicks) / 268ull / n),
+                     (unsigned)((now->estLitTicks - gxSnap.estLitTicks) / 268ull / n),
+                     (unsigned)((now->estMtxTicks - gxSnap.estMtxTicks) / 268ull / n),
+                     (unsigned)((now->estTriTicks - gxSnap.estTriTicks) / 268ull / n),
+                     (unsigned)((now->estTexTicks - gxSnap.estTexTicks) / 268ull / n),
+                     (now->litNormals - gxSnap.litNormals) / n, (now->matrixCmds - gxSnap.matrixCmds) / n,
+                     (unsigned)PbW2_GxSampleBias);
+            /* GX fast-path use (grok/mega-perf-3, setting gx_fast): how
+             * much of the work above each output-identical shortcut took. */
+            Log_Line("PERF2",
+                     "gx fast per frame: packets=%u of sends=%u clip reuse=%u lit memo=%u/%u material memo=%u/%u "
+                     "vtx memo=%u/%u",
+                     (now->fastPackets - gxSnap.fastPackets) / n, (now->fifoCalls - gxSnap.fifoCalls) / n,
+                     (now->fastClipHits - gxSnap.fastClipHits) / n, (now->fastLitHits - gxSnap.fastLitHits) / n,
+                     (now->litNormals - gxSnap.litNormals) / n, (now->fastMatHits - gxSnap.fastMatHits) / n,
+                     (now->trisGpu - gxSnap.trisGpu) / n, (now->fastVtxHits - gxSnap.fastVtxHits) / n,
+                     (now->vertices - gxSnap.vertices) / n);
+            /* Command-level split of the FIFO time (grok/mega-perf-4):
+             * what is left after the three classes is the decoder and
+             * dispatch, and screen reuse counts triangle vertices served
+             * by the strip cache (gx_fast). */
+            Log_Line("PERF2",
+                     "gx cmd est us/frame: mtx=%u vtx=%u other=%u (fifo minus these = decode+dispatch) screen "
+                     "vertex reuse=%u (tris in=%u)",
+                     (unsigned)((now->estCmdMtxTicks - gxSnap.estCmdMtxTicks) / 268ull / n),
+                     (unsigned)((now->estCmdVtxTicks - gxSnap.estCmdVtxTicks) / 268ull / n),
+                     (unsigned)((now->estCmdOtherTicks - gxSnap.estCmdOtherTicks) / 268ull / n),
+                     (now->fastScreenHits - gxSnap.fastScreenHits) / n, (now->trisIn - gxSnap.trisIn) / n);
+        }
+        /* One autopsy line per window, only when the worst frame
+         * materially blew the frame budget: the cadence is two
+         * VBlank edges (33.3 ms), so 50 ms means the frame slipped a
+         * whole extra edge -- a visible hitch, not jitter. It names
+         * the dominant stage of THAT frame and, when the window had
+         * fills, the slowest fill's file. Diagnostics only. */
+        {
+            char slowPath[160];
+            u32 slowBlock = 0;
+            u32 slowUsec = PbW2_FsTakeSlowestFill(slowPath, sizeof slowPath, &slowBlock);
+            if (profile.worstTotal >= OS_MilliSecondsToTicks(50)) {
+                static const char *const stageNames[5] = { "update", "submit", "wait+irq", "transfers", "render" };
+                unsigned dom = 0;
+                for (unsigned i = 1; i < 5; ++i) {
+                    if (profile.worst[i] > profile.worst[dom]) dom = i;
+                }
+                if (fillCount) {
+                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); frame fills=%u fillms=%u; window fills=%u fillms=%u, slowest %s block %u (%u ms)",
+                             (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
+                             (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000),
+                             profile.worstFillCount, profile.worstFillUsec / 1000,
+                             fillCount, fillUsec / 1000, slowPath, slowBlock, slowUsec / 1000);
+                } else {
+                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); no FS fills this window (worst frame included)",
+                             (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
+                             (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000));
+                }
+            }
+            profile.worstTotal = 0;
+            profile.worstFillCount = 0;
+            profile.worstFillUsec = 0;
+        }
+        profile.update = profile.submit = profile.wait = profile.transfers = profile.render = 0;
+        profile.samples = 0;
+    }
+}
+#endif
+
+void main(void) {
+    SystemInit();
+    GFLAppInit();
+    OS_SetIrqFunction(OS_IE_H_BLANK, GFLAppIRQHBlank);
+    OS_SetIrqFunction(OS_IE_V_BLANK, GFLAppIRQVBlank);
+    OS_EnableIrqMask(OS_IE_V_BLANK | OS_IE_H_BLANK);
+    (void)OS_EnableIrq();
+    GX_HBlankIntr(TRUE);
+    GX_VBlankIntr(TRUE);
+    OS_EnableInterrupts();
+    GameInit();
+
+    while (TRUE) {
+        BOOL priority;
+#ifdef PBW2_N3DS
+        u64 phaseStart = OS_GetTick();
+        /* Exit-path breadcrumb (round 2): stamp each frame phase so
+         * a shutdown whose park times out can name where this thread
+         * was last seen. One atomic store per phase; the PERF2
+         * instrumentation below already pays more per frame. */
+        Pbw2_HostGamePhaseSet(PBW2_PHASE_UPDATE);
+#endif
+
+        Machine_ProcessExitRequest();
+        GFLAppUpdate();
+        GameUpdate();
+        GflUse_NoOpFrameHook();
+#ifdef PBW2_N3DS
+        u64 updateEnd = OS_GetTick();
+        Pbw2_HostGamePhaseSet(PBW2_PHASE_SUBMIT);
+        PbW2_G3RasterDeferSwap(true);
+#endif
+        GFL_G3DSysCheckSwapBuffers();
+#ifdef PBW2_N3DS
+        u64 swapEnd = OS_GetTick();
+#endif
+
+        // The ARM9 has the main memory first while it waits for the VBlank, and the sound thread waits with it
+        priority = IsMainMemoryPriorityFree();
+        if (priority) {
+            MI_SetMainMemoryPriority(MI_PROCESSOR_ARM9);
+        }
+        if (!OS_IsThreadTerminated(&g_GFLSndThread)) {
+            OS_SleepThreadDirect(&g_GFLSndThread, NULL);
+        }
+        OS_WaitIrq(TRUE, OS_IE_V_BLANK);
+#ifdef PBW2_N3DS
+        u64 waitEnd = OS_GetTick();
+#endif
+        GameUpdateVBlank();
+#ifdef PBW2_N3DS
+        u64 transferEnd = OS_GetTick();
+        Pbw2_HostGamePhaseSet(PBW2_PHASE_RENDER);
+        PbW2_G3RasterDeferSwap(false);
+        LogFramePhases(phaseStart, updateEnd, swapEnd, waitEnd, transferEnd, OS_GetTick());
+#endif
+        if (!OS_IsThreadTerminated(&g_GFLSndThread)) {
+            OS_WakeupThreadDirect(&g_GFLSndThread);
+        }
+        if (priority) {
+            MI_SetMainMemoryPriority(MI_PROCESSOR_ARM7);
+        }
+    }
+}
+
+void SetMainMemoryPriorityBlocked(BOOL blocked) {
+    g_MainMemoryPriorityBlocked = blocked;
+}
+
+// FALSE while the network, a sound stream or SetMainMemoryPriorityBlocked needs the ARM7 to keep its priority
+static BOOL IsMainMemoryPriorityFree(void) {
+    if (NetSystem_CountConnected() > 1) {
+        return FALSE;
+    }
+    if (GFL_NetIsInfrared()) {
+        return FALSE;
+    }
+    if (GFL_NetIsWifi()) {
+        return FALSE;
+    }
+    if (GFL_SndStreamCheckInit()) {
+        return FALSE;
+    }
+    if (g_MainMemoryPriorityBlocked == FALSE) {
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void GFLAppIRQHBlank(void) {
+    GFL_HBlankTCBUpdate();
+}
+
+static void GFLAppIRQVBlank(void) {
+    GFL_VBlankExecCallback();
+    OS_SetIrqCheckFlag(OS_IE_V_BLANK);
+    MI_WaitDma(3);
+}
+
+static void GameUpdateVBlank(void) {
+    SystemUpdateVBlank();
+    GFL_VBlankUpdate();
+}
+
+static void GameInit(void) {
+#ifdef PBW2_N3DS
+    Log_Line("game", "GameInit enter");
+#endif
+    GFL_OvlLoad(OVERLAY_ID(12));
+    GFL_OvlLoad(OVERLAY_ID(27));
+    GFL_TextRndInit(0);
+    g_MainMemoryPriorityBlocked = FALSE;
+    GFL_NetBoot(1, 0, 1, 12);
+    setupDownloadPlayConfig(12);
+    downloadPlayConfigForWifi();
+    GCTX_ProcMgrQueueProc(OVERLAY_NONE, &EVENT_TITLE_FUNCS, NULL);
+
+    SaveControl_Create(7);
+    Config_ApplyMsgLanguage(&getTrainerDataBlkAddress(SaveControl_GetInstance())->config);
+    saveMainSaveAreaAddress(SaveControl_GetInstance());
+    setImportantJABlockAddresses(SaveControl_GetInstance());
+
+    GFL_NetHeapInit();
+    GFL_NetErrInit(8);
+    GFL_DebugSetAssertFailCallback(AssertFailErrorDisp);
+    PML_SpeciesNamesResidentInit(0);
+    PML_PersonalInit(0);
+    GFL_SndInit();
+    PokeVoice_Init(1, getResIDFunc, getWaveInfoFunc);
+    setMonoSnd(&getTrainerDataBlkAddress(SaveControl_GetInstance())->config);
+#ifdef PBW2_N3DS
+    Log_Line("game", "GameInit setMonoSnd done");
+#endif
+    initKeyBlk();
+#ifdef PBW2_N3DS
+    Log_Line("game", "GameInit initKeyBlk done");
+#endif
+    GameBeaconSys_Create(1);
+#ifdef PBW2_N3DS
+    Log_Line("game", "GameInit GameBeaconSys_Create done");
+#endif
+    PassPower_Init();
+#ifdef PBW2_N3DS
+    Log_Line("game", "GameInit return");
+#endif
+}
+
+static void GameUpdate(void) {
+    BrightnessController_Update();
+    GFL_WipeMain();
+    GFL_NetErrUpdate();
+    GFL_SndUpdate();
+    PokeVoice_Update();
+    GameBeaconSys_Update();
+    PassPower_Update();
+}
+
+// Sets the sound's output from the options
+static void setMonoSnd(const Config *config) {
+    if (getSoundFlags(config) == 0) {
+        GFL_SndSetStereo(TRUE);
+    } else {
+        GFL_SndSetStereo(FALSE);
+    }
+}

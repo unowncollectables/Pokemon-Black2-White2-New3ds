@@ -1,0 +1,2355 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "g3_pica.h"
+
+#include "gc_atlas.h"
+
+#include "host.h"
+#include "log.h"
+#include "workers.h"
+
+#include <3ds.h>
+#include <citro3d.h>
+#include <string.h>
+
+enum { WIDTH = 256, HEIGHT = 192, LCD_WIDTH = 400, LCD_HEIGHT = 240, VERTICES = 24576, BATCHES = 1024 };
+/* 16 MiB (raised from 8, readback-perf lane): heavy field zones
+ * sustain ~280 uploads per 120-frame window, part streaming and
+ * part LRU thrash against the old budget. Textures allocate from
+ * the linear heap; the init log below prints the free headroom and
+ * the window line's failure counter must stay zero -- a TexInit
+ * failure is counted there, so the hardware log itself verdicts
+ * whether the heap sustains this budget. */
+enum { TEXTURE_CACHE_BYTES = 16 * 1024 * 1024 };
+/* Linear memory the texture cache leaves free for everyone else (see
+ * PbW2_PicaUpload). Same margin as the gpu_present budget gate. */
+enum { LINEAR_HEADROOM = 1024 * 1024 };
+
+extern const u8 _binary_g3_pass_shbin_start[], _binary_g3_pass_shbin_end[];
+
+typedef struct {
+    unsigned first, count;
+    int texture;
+    PicaAlphaTest test;
+    unsigned translucentId;
+    bool decal, writeDepth;
+} Batch;
+
+static DVLB_s *s_shader;
+static shaderProgram_s s_program;
+static C3D_RenderTarget *s_target;
+static unsigned s_renderWidth = WIDTH;
+static u16 *s_native;
+static u8 *s_centreAlpha, *s_nativeAlpha;
+static C3D_RenderTarget *s_wideTarget;
+static u32 *s_widePixels;
+/* Stereo pair-async: the right eye's own render target and readback
+ * buffer, so a stereo pair can be submitted as one command list and
+ * fenced once (see PbW2_PicaStagePairLeft). Either may be NULL if its
+ * allocation failed at init; the pair path then stays unavailable and
+ * stereo keeps the force-sync path. */
+static C3D_RenderTarget *s_targetRight;
+static u32 *s_pixelsRight;
+/* Wide pair-async (perf-round2): the right eye's wide target and
+ * readback buffer, the wide counterparts of the pair above (the mono
+ * wide target/readback, s_wideTarget/s_widePixels, serves the left
+ * eye). Lazily allocated by wide_pair_ready() on the first wide
+ * stereo frame; a failure retires the wide pair path for the boot
+ * and wide stereo keeps the force-sync path. */
+static C3D_RenderTarget *s_wideTargetRight;
+static u32 *s_widePixelsRight;
+static bool s_widePairUnavailable;
+
+/* The native frame's low colour bits (3 per channel), for the exact
+ * 3D-over-2D blend (PbW2_G3OverFine). NULL: not kept. */
+static u16 *s_nativeFine;
+void PbW2_PicaSetNativeFine(u16 *fine) {
+    s_nativeFine = fine;
+}
+
+void PbW2_PicaSetFrameWidth(unsigned width, u16 *native, u8 *centreAlpha, u8 *nativeAlpha) {
+    s_renderWidth = width;
+    s_native = native;
+    s_centreAlpha = centreAlpha;
+    s_nativeAlpha = nativeAlpha;
+}
+static PicaVertex *s_vertices;
+static u32 *s_pixels;
+static struct {
+    C3D_Tex texture;
+    PicaTextureKey key;
+    uint64_t frame;
+    unsigned bytes, alpha;
+} s_texture[PICA_TEXTURE_SLOTS];
+/* One-word pre-filter for the lookup scan: a slot whose tag
+ * differs cannot hold the key, so the 40-byte memcmp only runs
+ * on tag matches. The tag mixes every key field (including both
+ * content hashes), so collisions are rare and always resolved by
+ * the memcmp -- the tag never decides a hit, only a miss. */
+static u32 s_textureTag[PICA_TEXTURE_SLOTS];
+static u32 key_tag(const PicaTextureKey *key) {
+    u32 tag = key->param ^ key->palette ^ key->banks;
+    for (unsigned i = 0; i < 7; ++i) tag ^= key->revision[i];
+    return tag * 2654435761u | 1u;
+}
+static Batch s_batch[BATCHES];
+static unsigned s_vertexCount, s_batchCount, s_cacheBytes, s_uploads, s_hits;
+static unsigned s_invalidations;
+/* Perf splits for the [GPU] window line (readback-perf lane): the
+ * upload conversion time and bytes accumulate per upload; the
+ * readback fence vs invalidate+convert times accumulate per resolved
+ * or sync-finished frame. finish_stats drains all four each window. */
+static uint64_t s_uploadConvTicks;
+static unsigned s_uploadBytesWindow, s_uploadsWindow;
+static uint64_t s_fenceTicks, s_convertTicks, s_invalidateTicks;
+static unsigned s_splitCount;
+static unsigned s_evictionsWindow, s_uploadFailWindow, s_bulkWindow;
+static unsigned s_uploadHist[4];
+static unsigned s_alphaRef;
+static uint64_t s_frame;
+static bool s_ready;
+static void gc_pass_free(bool deleteTarget);
+static void gc_fenced(void);
+static void gc_abandon(void);
+struct GcFrame;
+static const struct GcFrame *gc_take_armed(bool native);
+static bool gc_emit(const struct GcFrame *frame);
+static C3D_RenderTarget *gc_held_target(void);
+static int gc_queued(void);
+static void gc_note_finish(void);
+static unsigned s_options;
+enum { PICA_ENABLED = 1u << 0, PICA_SKIP_EDGES = 1u << 1, PICA_ASYNC = 1u << 2 };
+
+/* Async readback state (Build 24): at most one frame is ever pending —
+ * the raster resolves it at the top of the next publish, before any
+ * upload or eviction, so the readback buffer is fenced before reuse
+ * exactly as the sync path's own fence guarantees. The pending frame's
+ * centre image converts into s_stage (never into the caller's result
+ * buffer: by resolve time that buffer may hold a CPU-rendered frame);
+ * its native image converts into the native buffer captured here. */
+typedef struct {
+    bool active;
+    /* A stereo pair queued as ONE pending unit: both eyes were drawn
+     * by a single command list under one fence, and both convert at
+     * this resolve, so the raster publishes them under one generation
+     * and the compositor can never pair a left from one frame with a
+     * right from another. pixelsRight/centreAlphaRight are the right
+     * eye's readback buffer and coverage plane; native is always NULL
+     * for a pair (the native frame is flat-only). */
+    bool pair;
+    u32 *pixels;
+    u32 *pixelsRight;
+    unsigned stride, height, outputWidth, renderWidth;
+    u16 *native;
+    u8 *centreAlpha, *nativeAlpha;
+    u8 *centreAlphaRight;
+    uint64_t queueTicks;
+    u16 *nativeFine;
+} PicaPending;
+
+static PicaPending s_pending;
+enum { GP_SETS = 3, GP_STAGE_W = 512, GP_SRC_W = 320, GP_SRC_H = 192, GP_FB_W = 240, GP_FB_H = 400 };
+enum { GP_FREE = 0, GP_FILLING, GP_STAGED, GP_QUEUED, GP_DONE };
+static struct {
+    int ready;   /* 1 once allocated (release-published), -1 retired */
+    int wanted;  /* set by the present thread to request allocation */
+    C3D_RenderTarget *target;
+    C3D_Tex texture;
+    bool textureInit;
+    int queued; /* set index in flight with the open/pending frame, -1 none */
+    struct {
+        int state;
+        uint32_t seq;
+        unsigned eyes;
+        bool sharp;
+        unsigned srcW;              /* 256 or 320 source columns */
+        unsigned rx, ry, rw, rh;    /* landscape destination rect */
+        PicaVertex *quad;           /* this set's 6 vertices (linear) */
+        u16 *stage[2];
+        u16 *out[2];
+    } set[GP_SETS];
+    unsigned emitted, fenced, dropped, idleFrames;
+} s_gp = { .queued = -1 };
+static void gp_fenced(void);
+static void gp_abandon(void);
+static void gp_ensure(void);
+static void gp_free_buffers(bool deleteTarget);
+static u16 s_stage[LCD_WIDTH * LCD_HEIGHT];
+/* LCD_WIDTH wide so a wide pair's right eye (outputWidth up to the
+ * 320-wide frame) fits; the 256-wide pair uses its first rows. */
+static u16 s_stageRight[LCD_WIDTH * HEIGHT];
+static bool s_resolvedPair;
+static bool s_forceSync;
+
+/* Pair staging: the left eye's batches sit in the shared vertex arena
+ * and batch table, unsubmitted, while the right eye's walk appends its
+ * own after them; PbW2_PicaFinishPairRight then submits both eyes in
+ * one command list. The record below is everything the combined
+ * submission and the later resolve need about the left eye. A fresh
+ * PbW2_PicaBegin abandons a staged pair (its arena contents are reset
+ * by that same call), which is what makes a failed right-eye walk
+ * safe to degrade from. */
+typedef struct {
+    bool staged;
+    unsigned batchSplit;
+    uint32_t clearColor;
+    float clearDepth;
+    uint16_t *result;
+    uint8_t *centreAlpha;
+    unsigned outputWidth, renderWidth;
+    uint64_t start;
+} PicaPairStage;
+
+static PicaPairStage s_pairStage;
+static bool s_pairForceNewBatch;
+static unsigned s_pairQueued;
+/* Last pair-path refusal (PBW2_PAIR_FAIL_*), for the raster's
+ * degrade line. Written at each refusal below; drained and read
+ * through PbW2_PicaPairFail. */
+static int s_pairFail;
+
+int PbW2_PicaPairFail(void) {
+    int reason = s_pairFail;
+    s_pairFail = PBW2_PAIR_FAIL_NONE;
+    return reason;
+}
+
+bool PbW2_PicaInit(void) {
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return false;
+    s_ready = true;
+    s_target = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    s_vertices = linearAlloc(sizeof(*s_vertices) * VERTICES);
+    s_pixels = linearAlloc(WIDTH * HEIGHT * sizeof(*s_pixels));
+    /* Pair-async buffers: optional — an allocation failure here only
+     * retires the pair path (PbW2_PicaPairReady), never the GPU path. */
+    s_pixelsRight = linearAlloc(WIDTH * HEIGHT * sizeof(*s_pixelsRight));
+    if (s_pixelsRight)
+        s_targetRight = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    s_shader = DVLB_ParseFile((u32 *)_binary_g3_pass_shbin_start,
+                              _binary_g3_pass_shbin_end - _binary_g3_pass_shbin_start);
+    if (!s_target || !s_vertices || !s_pixels || !s_shader) {
+        PbW2_PicaExit();
+        return false;
+    }
+    shaderProgramInit(&s_program);
+    shaderProgramSetVsh(&s_program, &s_shader->DVLE[0]);
+    Log_Line("GPU", "PICA init: linear free %u KiB, texture cache budget %u KiB",
+             (unsigned)(linearSpaceFree() / 1024), TEXTURE_CACHE_BYTES / 1024);
+    return true;
+}
+
+/* Refusal record (see g3_pica.h): the step that failed in the last
+ * PICA call, read and cleared by the raster after a refused frame. */
+static int s_refusal;
+static unsigned s_uploadFailTotal, s_linearEvictions;
+
+int PbW2_PicaTakeRefusal(void) {
+    int reason = s_refusal;
+    s_refusal = PBW2_GPU_REFUSE_NONE;
+    return reason;
+}
+
+void PbW2_PicaMemoryStats(unsigned *cacheKiB, unsigned *linearFreeKiB, unsigned *uploadFails,
+                          unsigned *linearEvictions) {
+    *cacheKiB = s_cacheBytes / 1024;
+    *linearFreeKiB = (unsigned)(linearSpaceFree() / 1024);
+    *uploadFails = s_uploadFailTotal;
+    *linearEvictions = s_linearEvictions;
+}
+
+static void evict(unsigned i) {
+    if (!s_texture[i].bytes) return;
+    ++s_evictionsWindow;
+    C3D_TexDelete(&s_texture[i].texture);
+    s_cacheBytes -= s_texture[i].bytes;
+    s_texture[i].bytes = 0;
+    /* Leave no stale record behind: the slot must not carry the evicted
+     * texture's key, frame stamp or alpha into its next life. */
+    memset(&s_texture[i].key, 0, sizeof s_texture[i].key);
+    s_textureTag[i] = 0;
+    s_texture[i].frame = 0;
+    s_texture[i].alpha = 0;
+}
+
+/* Zone transitions no longer drop the texture cache: since Build 30
+ * the key is content-bearing, so resident entries self-validate and
+ * stale ones age out via the LRU. See PbW2_PicaDropPending. (The
+ * evict-all PbW2_PicaInvalidate remains for any caller that truly
+ * needs a cold cache.) Hits/uploads stay cumulative so tester
+ * comparisons across entries still work; invalidations counts the
+ * full resets themselves. */
+static bool pica_async(void) {
+    return (__atomic_load_n(&s_options, __ATOMIC_RELAXED) & PICA_ASYNC) != 0;
+}
+
+bool PbW2_PicaAsyncEnabled(void) {
+    return pica_async();
+}
+
+bool PbW2_PicaPairReady(void) {
+    return s_targetRight && s_pixelsRight;
+}
+
+/* Waits until the pending frame's draw + transfer have completed (the
+ * same FrameBegin/End pair the sync path fences with: beginning a
+ * frame waits for its predecessor, including the transfer). Returns
+ * false when the fence could not be run, leaving the frame pending. */
+static bool fence_pending(void) {
+    if (!C3D_FrameBegin(0)) return false;
+    gp_fenced(); /* FrameBegin waited for every queued job: the GPU present set rode in it */
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    return true;
+}
+
+/* Drops the pending frame without converting it (zone transitions and
+ * shutdown): the fence still runs, so no later work can race the
+ * in-flight transfer or sample a texture being evicted. */
+static void drop_pending(void) {
+    if (!s_pending.active) return;
+    fence_pending();
+    s_pending.active = false;
+}
+
+void PbW2_PicaInvalidate(void) {
+    /* A pending async frame may still be sampling resident textures;
+     * fence it before any eviction (the playdoh lesson). */
+    drop_pending();
+    s_pairStage.staged = false;
+    for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) evict(i);
+    s_cacheBytes = 0;
+    ++s_invalidations;
+}
+
+/* Zone transitions (readback-perf lane): fence and drop any
+ * in-flight frame and abandon pair staging, but leave the texture
+ * cache resident. Since Build 30 the upload key is content-bearing
+ * (FNV-1a hashes of the texel and palette spans folded into the
+ * key), so after a transition a resident entry is only ever hit
+ * when the material's recomputed key -- bank mapping, revision
+ * stamps and both content hashes -- still matches, which is the
+ * same proof the hit test already trusts within a zone. Entries
+ * the new zone does not reference age out through the normal LRU.
+ * The pre-Build-30 evict-all existed because the key was then a
+ * write-order stamp that could not make that proof; it also forced
+ * a full re-upload of every texture shared between zones (field
+ * tilesets, actor sprites) on every crossing. */
+void PbW2_PicaDropPending(void) {
+    drop_pending();
+    s_pairStage.staged = false;
+}
+
+/* Exit-ladder step line for the GPU teardown: flushed to the card
+ * immediately, like Shutdown's milestones (the main loop's drip is
+ * gone by now). Run 25's log ended at "workers joined" with the
+ * whole of PbW2_PicaExit a black box behind it; these steps make the
+ * next hang name its exact stage. Exit path only — nothing here runs
+ * during play. */
+static void pica_exit_step(const char *what) {
+    Log_Line("3DS", "exit: %s", what);
+    Log_Flush();
+}
+
+void PbW2_PicaExit(void) {
+    if (!s_ready) return;
+    /* Round 3: the unparked shutdown state, decided once. A park was
+     * requested (so this is Shutdown, not the PicaInit failure path)
+     * and the game side never parked — in Run 26 (Build 44) it was
+     * still fenced inside its own C3D frame fence when the deadline
+     * expired, i.e. GSP event delivery is starved and the GX command
+     * queue can never drain. In that state two of the teardown steps
+     * below are waits on exactly that queue:
+     *   - C3D_RenderTargetDelete on a non-linked target (the port
+     *     never calls C3D_RenderTargetSetOutput, so all three of its
+     *     targets are non-linked) runs C3Di_WaitAndClearQueue(-1) =
+     *     gxCmdQueueWait(queue, -1) — no timeout. Run 26's log ends
+     *     right after "pica: texture cache evicted", i.e. inside the
+     *     first of these deletes.
+     *   - C3D_Fini's C3Di_RenderQueueExit opens with the same
+     *     WaitAndClearQueue(-1).
+     * (Both verified in the citro3d 1.7.1 source and in the shipped
+     * libcitro3d.a: mvn r2/r3 = -1 into gxCmdQueueWait.) On the
+     * unparked path those calls are skipped whole — process exit
+     * reclaims the targets and the GPU session anyway, and hanging
+     * the exit on a queue that cannot drain was the defect. Every
+     * other step (the frees: pure free()/linearFree chains, read in
+     * full) runs on both paths, and the parked path is step-for-step
+     * the round-2 teardown, just with finer step lines. */
+    bool parked = Pbw2_HostGameParkCount() > 0;
+    bool skipGpuWaits = Pbw2_HostGameParkRequested() && !parked;
+    if (s_pending.active) {
+        if (parked) {
+            /* The game side is parked, so nothing new can be queued
+             * behind the pending frame, and the park itself proves
+             * the frame's waits can still complete (the thread got
+             * out of them). Fence as before. */
+            pica_exit_step("pica: fencing pending frame (game side parked)");
+            drop_pending();
+            pica_exit_step("pica: pending frame fenced");
+        } else {
+            /* The fence is fence_pending's C3D_FrameBegin — a wait
+             * on GSP events (gxCmdQueueWait / gspWaitForAnyEvent in
+             * citro3d's render queue). An unparked game side at this
+             * point means the thread is stuck inside exactly that
+             * class of wait (Run 25: it never left gspWaitForVBlank),
+             * i.e. GSP event delivery is already starved — the fence
+             * would hang the exit on the same dead wait, and the
+             * ladder would end here with the process never exiting.
+             * The pending frame can never complete in that state;
+             * process teardown discards it either way. Drop it
+             * unfenced, say so on the card, and let the ladder run. */
+            pica_exit_step("pica: pending frame dropped UNFENCED (game side never parked; "
+                           "the fence waits on the same starved GSP events)");
+            s_pending.active = false;
+            gp_abandon();
+        }
+    }
+    for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) evict(i);
+    pica_exit_step("pica: texture cache evicted");
+    /* GPU present lane (grok/gpu-present): retire it first so no
+     * present can read a freed buffer, then free its buffers; its
+     * render target's delete is a queue wait like every other
+     * target's, so it obeys the same unparked-exit skip. */
+    if (__atomic_load_n(&s_gp.ready, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_store_n(&s_gp.ready, -1, __ATOMIC_RELEASE);
+        gp_free_buffers(!skipGpuWaits);
+        pica_exit_step(skipGpuWaits ? "pica: gpu present buffers freed, target delete SKIPPED"
+                                    : "pica: gpu present buffers freed, target deleted");
+    }
+    gc_pass_free(!skipGpuWaits);
+    if (s_shader) {
+        if (s_program.vertexShader) shaderProgramFree(&s_program);
+        DVLB_Free(s_shader);
+    }
+    pica_exit_step("pica: shader freed");
+    if (s_widePixels) linearFree(s_widePixels);
+    if (s_wideTarget && !skipGpuWaits) {
+        C3D_RenderTargetDelete(s_wideTarget);
+        pica_exit_step("pica: wide target deleted");
+    }
+    if (s_widePixelsRight) linearFree(s_widePixelsRight);
+    if (s_wideTargetRight && !skipGpuWaits) {
+        C3D_RenderTargetDelete(s_wideTargetRight);
+        pica_exit_step("pica: wide right target deleted");
+    }
+    if (s_pixelsRight) linearFree(s_pixelsRight);
+    if (s_targetRight && !skipGpuWaits) {
+        C3D_RenderTargetDelete(s_targetRight);
+        pica_exit_step("pica: right target deleted");
+    }
+    if (s_pixels) linearFree(s_pixels);
+    if (s_vertices) linearFree(s_vertices);
+    if (s_target && !skipGpuWaits) {
+        C3D_RenderTargetDelete(s_target);
+        pica_exit_step("pica: main target deleted");
+    }
+    if (skipGpuWaits) {
+        pica_exit_step("pica: render target deletes SKIPPED (game side never parked; "
+                       "C3D_RenderTargetDelete waits on the starved GX command queue — "
+                       "the OS reclaims the targets at process exit)");
+    } else {
+        pica_exit_step("pica: targets and shader freed");
+    }
+    if (skipGpuWaits) {
+        s_ready = false;
+        pica_exit_step("pica: C3D_Fini SKIPPED (C3Di_RenderQueueExit opens with the "
+                       "same queue wait; the OS reclaims the GPU at process exit)");
+    } else {
+        pica_exit_step("pica: C3D_Fini begin");
+        C3D_Fini();
+        s_ready = false;
+        pica_exit_step("pica: C3D_Fini done");
+    }
+}
+
+static bool s_initTried;
+
+void PbW2_PicaSetOptions(bool enabled, bool skipEdges) {
+    unsigned previous = __atomic_load_n(&s_options, __ATOMIC_RELAXED);
+    unsigned options = (enabled ? PICA_ENABLED : 0) | (skipEdges ? PICA_SKIP_EDGES : 0)
+                       | (previous & PICA_ASYNC);
+    __atomic_store_n(&s_options, options, __ATOMIC_RELAXED);
+    /* Turning the GPU off re-arms the one-shot setup: a failed first
+     * attempt used to latch for the whole session, so the toggle
+     * could never bring the GPU back after a transient setup miss. */
+    if (!enabled) s_initTried = false;
+}
+
+void PbW2_PicaSetAsync(bool async) {
+    unsigned previous = __atomic_load_n(&s_options, __ATOMIC_RELAXED);
+    unsigned options = async ? (previous | PICA_ASYNC) : (previous & ~PICA_ASYNC);
+    if (options == previous) return;
+    __atomic_store_n(&s_options, options, __ATOMIC_RELAXED);
+    Log_Line("GPU", "async readback %s (3D layer one publish late when on)", async ? "on" : "off");
+}
+
+bool PbW2_PicaSkipEdges(void) {
+    return (__atomic_load_n(&s_options, __ATOMIC_RELAXED) & PICA_SKIP_EDGES) != 0;
+}
+
+bool PbW2_PicaEnabled(void) {
+    if (!(__atomic_load_n(&s_options, __ATOMIC_RELAXED) & PICA_ENABLED)) return false;
+    if (!s_ready && !s_initTried) {
+        s_initTried = true;
+        if (!PbW2_PicaInit()) Log_Error("GPU", "PICA200 setup failed, using the CPU rasterizer");
+    }
+    return s_ready;
+}
+
+static void set_alpha_ref(unsigned alphaRef) {
+    /* A midpoint between consecutive GX alpha values tolerates either
+     * rounding direction in PICA's eight-bit alpha conversion. */
+    if (alphaRef == 0) s_alphaRef = 3;
+    else s_alphaRef = alphaRef == 31 ? 255 : ((2 * alphaRef + 1) * 255) / 62;
+}
+
+bool PbW2_PicaBegin(unsigned alphaRef) {
+    if (!PbW2_PicaEnabled()) {
+        s_refusal = PBW2_GPU_REFUSE_DISABLED;
+        return false;
+    }
+    gp_ensure();
+    ++s_frame;
+    s_batchCount = s_vertexCount = 0;
+    /* A fresh walk abandons any staged pair: the arena and batch
+     * table it pointed into are reset by this same call. */
+    s_pairStage.staged = false;
+    s_pairForceNewBatch = false;
+    set_alpha_ref(alphaRef);
+    return true;
+}
+
+static GPU_TEXTURE_WRAP_PARAM wrap(unsigned repeat, unsigned mirror) {
+    return repeat ? (mirror ? GPU_MIRRORED_REPEAT : GPU_REPEAT) : GPU_CLAMP_TO_EDGE;
+}
+
+static unsigned oldest_unreferenced(void) {
+    unsigned oldest = PICA_TEXTURE_SLOTS;
+    for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
+        if (s_texture[i].bytes && s_texture[i].frame != s_frame
+            && (oldest == PICA_TEXTURE_SLOTS || s_texture[i].frame < s_texture[oldest].frame)) oldest = i;
+    }
+    return oldest;
+}
+
+static int upload_fail(int reason) {
+    ++s_uploadFailWindow;
+    ++s_uploadFailTotal;
+    s_refusal = reason;
+    return -1;
+}
+
+int PbW2_PicaUpload(const PicaTexture *texture) {
+    unsigned width = texture->width, height = texture->height;
+    if (width > 1024 || height > 1024) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SIZE);
+    u32 tag = key_tag(&texture->key);
+    for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
+        if (s_texture[i].bytes && s_textureTag[i] == tag
+            && !memcmp(&s_texture[i].key, &texture->key, sizeof texture->key)) {
+            s_texture[i].frame = s_frame;
+            ++s_hits;
+            return i;
+        }
+    }
+    unsigned bytes = width * height * 4;
+    if (bytes > TEXTURE_CACHE_BYTES) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SIZE);
+    /* Choose the slot and prove the byte budget before evicting anything.
+     * A free slot is kept even when the cache is over budget -- the budget
+     * is then met by evicting other unreferenced slots, not by throwing
+     * the free slot away and evicting a live victim instead. And a failing
+     * upload must leave the resident set untouched: the old code evicted
+     * the chosen slot (then further LRU slots) before it could discover
+     * every remaining slot was pinned this frame, permanently thinning
+     * the cache on each failure -- a ratchet that guaranteed harder
+     * eviction work on every later zone entry. */
+    unsigned slot = 0;
+    while (slot < PICA_TEXTURE_SLOTS && s_texture[slot].bytes) ++slot;
+    if (slot == PICA_TEXTURE_SLOTS) {
+        slot = oldest_unreferenced();
+        if (slot == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SLOTS);
+    }
+    unsigned reclaimable = 0;
+    for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
+        if (s_texture[i].bytes && (i == slot || s_texture[i].frame != s_frame))
+            reclaimable += s_texture[i].bytes;
+    }
+    if (s_cacheBytes - reclaimable + bytes > TEXTURE_CACHE_BYTES) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET);
+
+    C3D_Tex *tex = &s_texture[slot].texture;
+    /* A victim is always fully evicted and re-initialised, never overwritten
+     * in place: the previous frame is not fenced on every publish path (the
+     * frame-reuse early return submits no Pica work at all), so the previous
+     * command list may still be sampling the victim's data. Overwriting it
+     * in place rendered flat single-colour materials while every host-side
+     * counter reported success (the "playdoh interiors" bug). Eviction is
+     * already the slow path; an alloc/free per eviction is acceptable. */
+    evict(slot);
+    while (s_cacheBytes + bytes > TEXTURE_CACHE_BYTES) {
+        unsigned oldest = oldest_unreferenced();
+        if (oldest == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET); /* Unreachable: the budget was proven above. */
+        evict(oldest);
+    }
+    /* Linear memory, not the byte budget, is the real limit (Run 28's
+     * lesson; Run 29 fell to software with the cache at 15.4 of 16 MiB).
+     * The budget counts only this cache, but the same linear heap also
+     * holds the present lane, the wide readback buffers, the vertex
+     * arena and the wave player's 512 KiB PCM buffers, and the cache's
+     * own churn fragments it. A C3D_TexInit that failed used to fail
+     * the frame with the cache still below budget, so nothing was ever
+     * evicted and every later frame failed the same way: the sticky
+     * software fallback. Now: keep LINEAR_HEADROOM free for the other
+     * linear users, and when the allocation still fails, evict the
+     * least recently used unreferenced textures one at a time and
+     * retry. The cache is content-keyed, so evicting changes no pixel,
+     * only how often a texture is re-uploaded. */
+    while (linearSpaceFree() < (size_t)bytes + LINEAR_HEADROOM) {
+        unsigned oldest = oldest_unreferenced();
+        if (oldest == PICA_TEXTURE_SLOTS) break;
+        evict(oldest);
+        ++s_linearEvictions;
+    }
+    while (!C3D_TexInit(tex, width, height, GPU_RGBA8)) {
+        unsigned oldest = oldest_unreferenced();
+        if (oldest == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_LINEAR);
+        evict(oldest);
+        ++s_linearEvictions;
+    }
+    s_cacheBytes += bytes;
+    u32 *tiles = tex->data;
+    unsigned alpha = 0;
+    uint64_t convStart = svcGetSystemTick();
+    bool converted = texture->bulk && texture->bulk(texture->source, tiles, &alpha);
+    if (!converted) {
+        /* Walk complete PICA tiles so writes stay within contiguous cache lines.
+         * PICA's origin is below the image while DS T starts at the top. */
+        for (unsigned y = height; y > 0; y -= 8) {
+            for (unsigned x = 0; x < width; x += 8) {
+                for (unsigned morton = 0; morton < 64; ++morton) {
+                    unsigned dx = (morton & 1) | ((morton >> 1) & 2) | ((morton >> 2) & 4);
+                    unsigned dy = ((morton >> 1) & 1) | ((morton >> 2) & 2) | ((morton >> 3) & 4);
+                    u32 rgba = texture->texel(texture->source, x + dx, y - 1 - dy);
+                    unsigned texelAlpha = rgba & 255;
+                    if (texelAlpha == 255) alpha |= PICA_TEX_ALPHA_OPAQUE;
+                    else if (texelAlpha) alpha |= PICA_TEX_ALPHA_FRACTIONAL;
+                    *tiles++ = rgba;
+                }
+            }
+        }
+    }
+    C3D_TexFlush(tex);
+    s_uploadConvTicks += svcGetSystemTick() - convStart;
+    s_uploadBytesWindow += bytes;
+    ++s_uploadsWindow;
+    if (converted) ++s_bulkWindow;
+    ++s_uploadHist[bytes < 16384 ? 0 : bytes < 65536 ? 1 : bytes < 262144 ? 2 : 3];
+    C3D_TexSetFilter(tex, GPU_NEAREST, GPU_NEAREST);
+    unsigned mode = texture->mode;
+    C3D_TexSetWrap(tex, wrap(mode & (1u << 16), mode & (1u << 18)), wrap(mode & (1u << 17), mode & (1u << 19)));
+    s_texture[slot].key = texture->key;
+    s_textureTag[slot] = tag;
+    s_texture[slot].frame = s_frame;
+    s_texture[slot].bytes = bytes;
+    s_texture[slot].alpha = alpha;
+    ++s_uploads;
+    return slot;
+}
+
+unsigned PbW2_PicaTextureAlpha(int texture) {
+    return texture < 0 ? PICA_TEX_ALPHA_OPAQUE : s_texture[texture].alpha;
+}
+
+bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest test,
+                      bool decal, unsigned translucentId, bool writeDepth) {
+    if (s_vertexCount + 3 > VERTICES) {
+        s_pairFail = PBW2_PAIR_FAIL_ARENA;
+        s_refusal = PBW2_GPU_REFUSE_ARENA;
+        return false;
+    }
+    Batch *batch = s_batchCount ? &s_batch[s_batchCount - 1] : NULL;
+    /* The right eye of a staged pair always opens a fresh batch, even
+     * when its first triangle's state matches the left eye's last
+     * batch: the batch table is split at the eye boundary when the
+     * pair is submitted, and a merged batch would straddle it. */
+    if (s_pairForceNewBatch) {
+        batch = NULL;
+        s_pairForceNewBatch = false;
+    }
+    if (!batch || batch->texture != texture || batch->test != test || batch->translucentId != translucentId
+        || batch->writeDepth != writeDepth || batch->decal != decal) {
+        if (s_batchCount == BATCHES) {
+            s_pairFail = PBW2_PAIR_FAIL_ARENA;
+            s_refusal = PBW2_GPU_REFUSE_ARENA;
+            return false;
+        }
+        batch = &s_batch[s_batchCount++];
+        *batch = (Batch){s_vertexCount, 0, texture, test, translucentId, decal, writeDepth};
+    }
+    for (unsigned i = 0; i < 3; ++i) s_vertices[s_vertexCount++] = vertex[i];
+    batch->count += 3;
+    return true;
+}
+
+/* Converts a fenced readback buffer into DS RGB5551 pixels. With a
+ * native destination the centre image is resampled from each native
+ * row in the same pass, while the row is still hot: the resample's
+ * source-row map ((10y+5)/8) rises by 1 or 2 per result row, so each
+ * native row feeds at most one centre row and no second pass over the
+ * native buffer is needed. Pixel output is identical to the old
+ * two-pass version. */
+typedef struct {
+    const u32 *pixels;
+    unsigned stride, height, outputWidth, renderWidth;
+    u16 *native, *centre;
+    u8 *centreAlpha, *nativeAlpha;
+    u16 *nativeFine;
+} ConvertJob;
+
+static int16_t s_rowMap[LCD_HEIGHT];
+
+/* Converts result rows [y0, y1). Rows are independent: each native row
+ * writes its own output rows and at most one centre row (s_rowMap is
+ * one-to-one), so any split of the range gives the same picture. */
+static void convert_rows(const ConvertJob *job, unsigned y0, unsigned y1) {
+    const u32 *pixels = job->pixels;
+    unsigned stride = job->stride, height = job->height, outputWidth = job->outputWidth;
+    unsigned renderWidth = job->renderWidth;
+    u16 *native = job->native, *centre = job->centre, *nativeFine = job->nativeFine;
+    u8 *centreAlpha = job->centreAlpha, *nativeAlpha = job->nativeAlpha;
+    u16 *output = native ? native : centre;
+    const int16_t *rowMap = s_rowMap;
+    /* Prefetch the next row before converting the current one. The render
+     * targets are exactly as tall as the longest viewport they serve. */
+    for (unsigned y = y0; y < y1; ++y) {
+        if (y + 1 < height) __builtin_prefetch(pixels + (y + 1) * stride, 0, 0);
+        const u32 *src = pixels + y * stride;
+        u8 *alpha = (native ? nativeAlpha : centreAlpha) + y * outputWidth;
+        u16 *dst = output + y * outputWidth;
+        u16 *fine = native && nativeFine ? nativeFine + y * outputWidth : NULL;
+        for (unsigned x = 0; x < outputWidth; x += 8) {
+            /* Stream ahead within the row: the readback was just
+             * invalidated, so every line comes from FCRAM. 8 pixels
+             * are one 32-byte line; ask for the line 256 bytes ahead
+             * (a hint only: the output is unchanged). */
+            __builtin_prefetch(src + x + 64, 0, 0);
+            for (unsigned j = 0; j < 8; ++j) {
+                u32 rgba = src[x + j];
+                alpha[x + j] = rgba & 255;
+                dst[x + j] = ((rgba >> 27) & 31) | ((rgba >> 14) & 0x3e0) | ((rgba >> 1) & 0x7c00)
+                             | ((rgba & 255) > 3 ? 0x8000 : 0);
+            }
+            if (fine) {
+                /* The three bits each channel loses above, kept for the
+                 * exact 3D-over-2D blend (PbW2_G3OverFine). */
+                for (unsigned j = 0; j < 8; ++j) {
+                    u32 rgba = src[x + j];
+                    fine[x + j] = (u16)(((rgba >> 24) & 7) | ((rgba >> 13) & 0x38) | ((rgba >> 2) & 0x1c0));
+                }
+            }
+        }
+        if (native) {
+            int centreRow = rowMap[y];
+            if (centreRow >= 0) {
+                /* Map DS pixel centers to the nearest native sample for legacy capture. */
+                u16 *dstRow = centre + centreRow * renderWidth;
+                for (unsigned x = 0; x < renderWidth; ++x) {
+                    unsigned nx = (10 * x + 5) / 8;
+                    dstRow[x] = dst[nx];
+                    centreAlpha[centreRow * renderWidth + x] = alpha[nx];
+                }
+            }
+        }
+    }
+}
+
+/* Readback split (grok/mega-perf-6; setting readback_split, SYSTEM
+ * tab, default OFF): the convert's upper half of the rows runs on a
+ * core-2 worker while the calling thread converts the lower half, and
+ * the call returns only when both halves are done. Same rows, same
+ * code, same output buffers: the picture is identical (test-g3
+ * "Readback split"). The 3D frame is not delayed: the convert still
+ * happens at the same point, in about half the time.
+ *
+ * Why not the whole convert off the game thread: the worker would
+ * need to know when the readback transfer has finished, and the only
+ * safe signal is citro3d's frame fence, which only the game thread
+ * may wait on (the libctru gx queue runs up to three commands at
+ * once, so a marker command queued after the transfer can finish
+ * first).
+ *
+ * Watchdog (the compose worker's rule): a job the worker has not
+ * claimed in 150 ms is taken back and converted inline, and the split
+ * is off for the rest of the boot. A claimed job is always waited for. */
+static bool s_splitEnabled, s_splitTried, s_splitDead;
+static Worker *s_splitWorker;
+static Handle s_splitKick, s_splitDone;
+static ConvertJob s_splitJob;
+static unsigned s_splitY0, s_splitY1;
+static int s_splitPosted;
+static unsigned s_splitFrames;
+
+static void split_worker_main(void *arg) {
+    Worker *worker = arg;
+    while (Worker_Run(worker)) {
+        if (R_FAILED(svcWaitSynchronization(s_splitKick, 50000000LL))) continue;
+        if (!__atomic_exchange_n(&s_splitPosted, 0, __ATOMIC_ACQUIRE)) continue;
+        convert_rows(&s_splitJob, s_splitY0, s_splitY1);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        svcSignalEvent(s_splitDone);
+    }
+}
+
+static bool split_ensure(void) {
+    if (s_splitWorker) return true;
+    if (s_splitTried) return false;
+    s_splitTried = true;
+    if (R_FAILED(svcCreateEvent(&s_splitKick, RESET_ONESHOT)) ||
+        R_FAILED(svcCreateEvent(&s_splitDone, RESET_ONESHOT))) {
+        Log_Line("GPU", "readback split: event create failed, convert stays on one thread");
+        return false;
+    }
+    /* Above the compose worker (0x30) on the same core: the game
+     * thread is waiting on this half. */
+    if (!Workers_Start("readback", split_worker_main, 0x2C, 2, &s_splitWorker)) {
+        Log_Line("GPU", "readback split: worker start failed, convert stays on one thread");
+        return false;
+    }
+    return true;
+}
+
+void PbW2_PicaSetReadbackSplit(bool enabled) {
+    if (enabled != s_splitEnabled)
+        Log_Line("GPU", "readback split worker: %s (setting readback_split, SYSTEM tab)", enabled ? "on" : "off");
+    s_splitEnabled = enabled;
+}
+
+unsigned PbW2_PicaSplitFrames(void) {
+    return s_splitFrames;
+}
+
+static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
+                          unsigned outputWidth, unsigned renderWidth,
+                          u16 *native, u16 *centre, u8 *centreAlpha, u8 *nativeAlpha, u16 *nativeFine) {
+    static bool rowMapReady;
+    if (native && !rowMapReady) {
+        for (unsigned y = 0; y < LCD_HEIGHT; ++y) s_rowMap[y] = -1;
+        for (unsigned y = 0; y < HEIGHT; ++y) s_rowMap[(10 * y + 5) / 8] = (int16_t)y;
+        rowMapReady = true;
+    }
+    ConvertJob job = {pixels, stride, height, outputWidth, renderWidth, native, centre, centreAlpha, nativeAlpha,
+                      nativeFine};
+    if (!s_splitEnabled || s_splitDead || height < 16 || !split_ensure()) {
+        convert_rows(&job, 0, height);
+        return;
+    }
+    unsigned mid = height / 2;
+    s_splitJob = job;
+    s_splitY0 = mid;
+    s_splitY1 = height;
+    svcClearEvent(s_splitDone);
+    __atomic_store_n(&s_splitPosted, 1, __ATOMIC_RELEASE);
+    svcSignalEvent(s_splitKick);
+    convert_rows(&job, 0, mid);
+    if (R_SUCCEEDED(svcWaitSynchronization(s_splitDone, 150000000LL))) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        ++s_splitFrames;
+        return;
+    }
+    if (__atomic_exchange_n(&s_splitPosted, 0, __ATOMIC_ACQUIRE)) {
+        s_splitDead = true;
+        Log_Line("GPU", "readback split worker unresponsive (150 ms): half converted inline, split off for this boot");
+        convert_rows(&job, mid, height);
+        return;
+    }
+    svcWaitSynchronization(s_splitDone, U64_MAX);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    ++s_splitFrames;
+}
+
+static void finish_stats(uint64_t ticks, uint64_t queueTicks, uint64_t resolveTicks) {
+    static bool reported;
+    static uint64_t totalTicks;
+    static unsigned sampleCount;
+    static uint64_t asyncQueueTicks, asyncResolveTicks;
+    static unsigned asyncCount;
+    totalTicks += ticks;
+    ++sampleCount;
+    if (queueTicks || resolveTicks) {
+        asyncQueueTicks += queueTicks;
+        asyncResolveTicks += resolveTicks;
+        ++asyncCount;
+    }
+    if (!reported) {
+        Log_Line("GPU", "first PICA200 frame (%u triangles, %u batches, %u uploads)", s_vertexCount / 3,
+                 s_batchCount, s_uploads);
+        reported = true;
+    }
+    if (s_frame == 2 || sampleCount == 120) {
+        unsigned averageUs = totalTicks * 1000000ull / ((uint64_t)sampleCount * SYSCLOCK_ARM11);
+        Log_Line("GPU", "texture cache: %u hits, %u uploads, %u invalidations, frame and readback avg %u us (%u frames)",
+                 s_hits, s_uploads, s_invalidations, averageUs, sampleCount);
+        if (asyncCount) {
+            Log_Line("GPU", "async readback: queue avg %u us, resolve avg %u us (%u frames)",
+                     (unsigned)(asyncQueueTicks * 1000000ull / ((uint64_t)asyncCount * SYSCLOCK_ARM11)),
+                     (unsigned)(asyncResolveTicks * 1000000ull / ((uint64_t)asyncCount * SYSCLOCK_ARM11)),
+                     asyncCount);
+            asyncQueueTicks = asyncResolveTicks = 0;
+            asyncCount = 0;
+        }
+        if (s_pairQueued) {
+            Log_Line("GPU", "stereo pair readback: %u pairs queued in window", s_pairQueued);
+            s_pairQueued = 0;
+        }
+        if (s_uploadsWindow || s_evictionsWindow || s_uploadFailWindow) {
+            Log_Line("GPU", "uploads this window: %u (%u KiB), conversion total %u us, bulk %u, evictions %u, failures %u, cache %u KiB, sizes <16K %u <64K %u <256K %u big %u",
+                     s_uploadsWindow, s_uploadBytesWindow / 1024,
+                     (unsigned)(s_uploadConvTicks * 1000000ull / SYSCLOCK_ARM11),
+                     s_bulkWindow, s_evictionsWindow, s_uploadFailWindow, s_cacheBytes / 1024,
+                     s_uploadHist[0], s_uploadHist[1], s_uploadHist[2], s_uploadHist[3]);
+            s_uploadConvTicks = 0;
+            s_uploadBytesWindow = 0;
+            s_uploadsWindow = 0;
+            s_bulkWindow = 0;
+            s_evictionsWindow = 0;
+            s_uploadFailWindow = 0;
+            s_uploadHist[0] = s_uploadHist[1] = s_uploadHist[2] = s_uploadHist[3] = 0;
+        }
+        if (s_splitCount) {
+            /* invalidate+convert stays the total for comparison with
+             * older logs; the bracket splits out the cache invalidate
+             * (a GSP call over the whole readback buffer). */
+            Log_Line("GPU", "readback split: fence avg %u us, invalidate+convert avg %u us (invalidate %u) (%u frames)",
+                     (unsigned)(s_fenceTicks * 1000000ull / ((uint64_t)s_splitCount * SYSCLOCK_ARM11)),
+                     (unsigned)(s_convertTicks * 1000000ull / ((uint64_t)s_splitCount * SYSCLOCK_ARM11)),
+                     (unsigned)(s_invalidateTicks * 1000000ull / ((uint64_t)s_splitCount * SYSCLOCK_ARM11)),
+                     s_splitCount);
+            s_fenceTicks = s_convertTicks = s_invalidateTicks = 0;
+            s_splitCount = 0;
+        }
+        totalTicks = 0;
+        sampleCount = 0;
+    }
+}
+
+void PbW2_PicaSetForceSync(bool force) {
+    s_forceSync = force;
+}
+
+bool PbW2_PicaAsyncPending(void) {
+    return s_pending.active;
+}
+
+const uint16_t *PbW2_PicaResolvedCentre(void) {
+    return s_stage;
+}
+
+bool PbW2_PicaResolvePending(void) {
+    if (!s_pending.active) return false;
+    uint64_t start = svcGetSystemTick();
+    if (!fence_pending()) return false; /* Still in flight; retry next publish. */
+    uint64_t fenceTicks = svcGetSystemTick() - start;
+    uint64_t invalidateStart = svcGetSystemTick();
+    GSPGPU_InvalidateDataCache(s_pending.pixels, s_pending.stride * s_pending.height * sizeof(*s_pending.pixels));
+    s_invalidateTicks += svcGetSystemTick() - invalidateStart;
+    convert_frame(s_pending.pixels, s_pending.stride, s_pending.height, s_pending.outputWidth,
+                  s_pending.renderWidth, s_pending.native, s_stage, s_pending.centreAlpha, s_pending.nativeAlpha,
+                  s_pending.nativeFine);
+    if (s_pending.pair) {
+        /* The right eye converts in the same resolve, from the same
+         * fence: the pair is never half-converted, so the raster can
+         * publish both eyes under one generation (see the pending
+         * record's comment). */
+        GSPGPU_InvalidateDataCache(s_pending.pixelsRight,
+                                   s_pending.stride * s_pending.height * sizeof(*s_pending.pixelsRight));
+        convert_frame(s_pending.pixelsRight, s_pending.stride, s_pending.height, s_pending.outputWidth,
+                      s_pending.renderWidth, NULL, s_stageRight, s_pending.centreAlphaRight, NULL, NULL);
+    }
+    s_resolvedPair = s_pending.pair;
+    uint64_t resolveTicks = svcGetSystemTick() - start;
+    s_fenceTicks += fenceTicks;
+    s_convertTicks += resolveTicks - fenceTicks;
+    ++s_splitCount;
+    uint64_t queueTicks = s_pending.queueTicks;
+    s_pending.active = false;
+    finish_stats(queueTicks + resolveTicks, queueTicks, resolveTicks);
+    return true;
+}
+
+bool PbW2_PicaResolvedPair(void) {
+    return s_resolvedPair;
+}
+
+const uint16_t *PbW2_PicaResolvedCentreRight(void) {
+    return s_stageRight;
+}
+
+/* Emits one eye's clear + batch draws into the open frame. All render
+ * state is (re)written per eye: a stereo pair submits both eyes in one
+ * command list, and the second eye's draws must not inherit the first
+ * eye's batch-state tracking. The batch range is [first, last) so the
+ * pair can split the shared batch table at the eye boundary. */
+static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
+                     unsigned viewportWidth, unsigned height, unsigned first, unsigned last) {
+    C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, (unsigned)(0xffffff * clearDepth));
+    C3D_FrameDrawOn(target);
+    C3D_SetViewport(0, 0, viewportWidth, height);
+    C3D_BindProgram(&s_program);
+    C3D_AttrInfo *attrs = C3D_GetAttrInfo();
+    AttrInfo_Init(attrs);
+    AttrInfo_AddLoader(attrs, 0, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(attrs, 1, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(attrs, 2, GPU_FLOAT, 4);
+    C3D_BufInfo *buffers = C3D_GetBufInfo();
+    BufInfo_Init(buffers);
+    BufInfo_Add(buffers, s_vertices, sizeof(*s_vertices), 3, 0x210);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthMap(true, -1.0f, 0.0f);
+    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+    for (unsigned i = 1; i < 6; ++i) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    const Batch *previous = NULL;
+    for (unsigned i = first; i < last; ++i) {
+        const Batch *batch = &s_batch[i];
+        if (!previous || batch->test != previous->test) {
+            switch (batch->test) {
+            case PICA_ALPHA_VISIBLE: C3D_AlphaTest(true, GPU_GREATER, s_alphaRef); break;
+            case PICA_ALPHA_OPAQUE: C3D_AlphaTest(true, GPU_EQUAL, 255); break;
+            }
+        }
+        bool textured = batch->texture >= 0;
+        if (textured && (!previous || batch->texture != previous->texture)) {
+            C3D_TexBind(0, &s_texture[batch->texture].texture);
+        }
+        if (!previous || textured != (previous->texture >= 0) || batch->decal != previous->decal) {
+            C3D_TexEnv *env = C3D_GetTexEnv(0);
+            C3D_TexEnvInit(env);
+            if (batch->decal) {
+                C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_TEXTURE0);
+                C3D_TexEnvOpRgb(env, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
+                C3D_TexEnvFunc(env, C3D_RGB, GPU_INTERPOLATE);
+                C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
+                C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+            } else if (textured) {
+                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_TEXTURE0, 0);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+            } else {
+                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+            }
+        }
+        bool blend = batch->translucentId != 0;
+        if (!previous || batch->translucentId != previous->translucentId) {
+            C3D_StencilTest(true, blend ? GPU_NOTEQUAL : GPU_ALWAYS, batch->translucentId, 0x7f, 0x7f);
+        }
+        if (!previous || blend != (previous->translucentId != 0)) {
+            if (blend) {
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+            } else {
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+            }
+        }
+        if (!previous || batch->writeDepth != previous->writeDepth) {
+            C3D_DepthTest(true, GPU_LEQUAL, batch->writeDepth ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
+        }
+        C3D_DrawArrays(GPU_TRIANGLES, batch->first, batch->count);
+        previous = batch;
+    }
+}
+
+/* The wide target + readback pair (left eye / mono), allocated on
+ * first use. Returns false when the allocation fails; the caller
+ * treats the frame as unrenderable on the GPU path, as before. */
+static bool ensure_wide(void) {
+    if (s_wideTarget) return true;
+    s_widePixels = linearAlloc(LCD_WIDTH * LCD_HEIGHT * sizeof(*s_widePixels));
+    if (!s_widePixels) return false;
+    s_wideTarget = C3D_RenderTargetCreate(LCD_WIDTH, LCD_HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!s_wideTarget) {
+        linearFree(s_widePixels);
+        s_widePixels = NULL;
+        return false;
+    }
+    return true;
+}
+
+/* The wide pair's right-eye target + readback. Budget audit: one
+ * 400x240 RGBA8 readback buffer (375 KiB linear — the init log's
+ * linear-free headroom is ~22 MiB) and one 400x240 colour+depth
+ * render target (~750 KiB of the 6 MiB VRAM, alongside the ~1.1 MiB
+ * of targets already resident). A failure is sticky for the boot:
+ * staging simply reports false and wide stereo degrades to the
+ * force-sync path, so the allocation can never take the GPU path
+ * down with it. */
+static bool wide_pair_ready(void) {
+    if (s_wideTargetRight && s_widePixelsRight) return true;
+    if (s_widePairUnavailable) return false;
+    s_widePixelsRight = linearAlloc(LCD_WIDTH * LCD_HEIGHT * sizeof(*s_widePixelsRight));
+    if (s_widePixelsRight)
+        s_wideTargetRight = C3D_RenderTargetCreate(LCD_WIDTH, LCD_HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!s_wideTargetRight || !s_widePixelsRight) {
+        if (s_widePixelsRight) {
+            linearFree(s_widePixelsRight);
+            s_widePixelsRight = NULL;
+        }
+        if (s_wideTargetRight) {
+            C3D_RenderTargetDelete(s_wideTargetRight);
+            s_wideTargetRight = NULL;
+        }
+        s_widePairUnavailable = true;
+        Log_Line("GPU", "stereo pair async: wide right-eye buffers unavailable; wide stereo stays force-sync");
+        return false;
+    }
+    return true;
+}
+
+/* ---- In-frame GPU present (grok/gpu-present, setting gpu_present) ----
+ *
+ * The present loop (core 0) composes the top screen on the CPU and, at
+ * the usual settings (wide_field + sharp_pixels), upscales the 320x192
+ * wide picture to the 400x240 LCD with a CPU loop - the [PRES2]
+ * leftdraw/rightdraw segments, ~5-6 ms per eye on hardware (Run 27).
+ * SoulSilver's GPU present (gpuscale.c) was rejected for B2W2 because
+ * the game thread owns citro3d: a core-0 present would have to take a
+ * mutex over the whole C3D context and inherit the game thread's
+ * ~13-15 ms render tail (grok-perf-catalogue.md).
+ *
+ * This lane transfers ownership instead of sharing it. The present
+ * thread never touches citro3d: it copies the composed 320x192
+ * picture into a linear staging buffer and publishes it (STAGED).
+ * The game thread, inside the C3D frame it opens anyway for the 3D
+ * layer (PbW2_PicaFinish / PbW2_PicaFinishPairRight), appends three
+ * GPU jobs per eye after its own readback transfer: a display
+ * transfer that tiles the staging picture into a 512x256 RGB565
+ * texture, one textured quad into a 240x400 RGB565 target (the LCD's
+ * rotated column-major layout), and a display transfer of that target
+ * into a linear output buffer laid out exactly like a top-screen
+ * framebuffer. The set is QUEUED; the frame's own fence (the async
+ * resolve at the next publish, or the sync fence) marks it DONE, and
+ * the present thread then copies the 192000-byte output into the
+ * framebuffer with one memcpy instead of running the scaler.
+ *
+ * Ordering: the GX command queue runs its entries strictly in order,
+ * so the texture transfer completes before the quad's command list
+ * and the quad before the output transfer. Cache: the present thread
+ * flushes each staging buffer before publishing; it invalidates each
+ * output before reading it; the quad's vertices are constant and
+ * flushed once. State: the quad overwrites only render state that
+ * emit_eye re-writes for every eye before its first draw (program,
+ * attributes, buffers, viewport, cull, tex env 0-5, alpha/stencil/
+ * depth tests, blend, texture unit 0), so the 3D layer's next frame is
+ * unaffected. Memory: all buffers are allocated here, on the game
+ * thread, the first time the present asks for the lane, from the
+ * linear heap - three sets of two eyes of staging (192 KiB) and output
+ * (187.5 KiB), one texture (256 KiB) and one colour-only target
+ * (187.5 KiB): 2.7 MiB, logged with the linear headroom left. Any
+ * failure retires the lane for the boot and the CPU path carries on.
+ * Teardown: PbW2_PicaExit frees the buffers and deletes the target
+ * under the same unparked-exit guard as every other render target. */
+
+static void gp_free_buffers(bool deleteTarget) {
+    for (unsigned i = 0; i < GP_SETS; ++i) {
+        for (unsigned e = 0; e < 2; ++e) {
+            if (s_gp.set[i].stage[e]) linearFree(s_gp.set[i].stage[e]);
+            if (s_gp.set[i].out[e]) linearFree(s_gp.set[i].out[e]);
+            s_gp.set[i].stage[e] = s_gp.set[i].out[e] = NULL;
+        }
+        if (s_gp.set[i].quad) linearFree(s_gp.set[i].quad);
+        s_gp.set[i].quad = NULL;
+    }
+    if (s_gp.textureInit) C3D_TexDelete(&s_gp.texture);
+    s_gp.textureInit = false;
+    if (s_gp.target && deleteTarget) C3D_RenderTargetDelete(s_gp.target);
+    s_gp.target = NULL;
+}
+
+/* Game thread, outside any frame (PbW2_PicaBegin). */
+static void gp_ensure(void) {
+    if (!__atomic_load_n(&s_gp.wanted, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&s_gp.ready, __ATOMIC_RELAXED) != 0) return;
+    unsigned before = (unsigned)(linearSpaceFree() / 1024);
+    /* Budget gate (grok/fix-gpu-present, Run 28). The lane must never
+     * take memory the 3D path is already counting on: the texture
+     * cache may grow to TEXTURE_CACHE_BYTES of linear memory, and the
+     * wide target/readback pair (left, and the right eye for stereo)
+     * is allocated lazily on first use. Run 28 allocated the lane
+     * with 16293 KiB of linear left against a 16384 KiB texture
+     * budget: once the cache filled, the wide readback and texture
+     * allocations failed and battles fell to the software rasterizer
+     * (GX swaps 0 GPU, ~5 fps) for the rest of the session. So the
+     * lane only allocates when, after it, the cache's unused budget,
+     * the not-yet-allocated wide buffers and a 1 MiB margin still fit
+     * in linear memory, and the not-yet-created wide targets plus a
+     * 512 KiB margin still fit in VRAM. Otherwise it is declined for
+     * the boot and the CPU path draws every top picture. */
+    {
+        enum { WIDE_READBACK = LCD_WIDTH * LCD_HEIGHT * 4, WIDE_TARGET_VRAM = LCD_WIDTH * LCD_HEIGHT * 8 };
+        size_t laneLinear = (size_t)GP_SETS * 2 * (GP_STAGE_W * GP_SRC_H + GP_FB_W * GP_FB_H) * sizeof(u16) +
+                            (size_t)GP_SETS * 6 * sizeof(PicaVertex) + 64 * 1024;
+        size_t laneVram = (size_t)GP_STAGE_W * 256 * sizeof(u16) + (size_t)GP_FB_W * GP_FB_H * sizeof(u16);
+        size_t texReserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
+        size_t wideLinear = (s_widePixels ? 0 : WIDE_READBACK) +
+                            (s_widePixelsRight || s_widePairUnavailable ? 0 : WIDE_READBACK);
+        size_t wideVram = (s_wideTarget ? 0 : WIDE_TARGET_VRAM) +
+                          (s_wideTargetRight || s_widePairUnavailable ? 0 : WIDE_TARGET_VRAM);
+        size_t linFree = linearSpaceFree(), vramFree = vramSpaceFree();
+        size_t linNeed = laneLinear + texReserve + wideLinear + 1024 * 1024;
+        size_t vramNeed = laneVram + wideVram + 512 * 1024;
+        if (linFree < linNeed || vramFree < vramNeed) {
+            __atomic_store_n(&s_gp.ready, -1, __ATOMIC_RELEASE);
+            Log_Line("PRES", "gpu present: declined, not enough memory beside the 3D path (linear free %u KiB, needs %u: "
+                             "lane %u + texture cache reserve %u + wide buffers %u + margin 1024; vram free %u KiB, needs %u); "
+                             "CPU present continues",
+                     (unsigned)(linFree / 1024), (unsigned)(linNeed / 1024), (unsigned)(laneLinear / 1024),
+                     (unsigned)(texReserve / 1024), (unsigned)(wideLinear / 1024), (unsigned)(vramFree / 1024),
+                     (unsigned)(vramNeed / 1024));
+            return;
+        }
+    }
+    bool ok = true;
+    for (unsigned i = 0; i < GP_SETS && ok; ++i) {
+        for (unsigned e = 0; e < 2 && ok; ++e) {
+            s_gp.set[i].stage[e] = linearAlloc(GP_STAGE_W * GP_SRC_H * sizeof(u16));
+            s_gp.set[i].out[e] = linearAlloc(GP_FB_W * GP_FB_H * sizeof(u16));
+            ok = s_gp.set[i].stage[e] && s_gp.set[i].out[e];
+        }
+    }
+    for (unsigned i = 0; i < GP_SETS && ok; ++i) {
+        s_gp.set[i].quad = linearAlloc(6 * sizeof(PicaVertex));
+        ok = s_gp.set[i].quad != NULL;
+    }
+    /* VRAM, not linear: only the GPU writes (tiling transfer) and reads it. */
+    if (ok) ok = s_gp.textureInit = C3D_TexInitVRAM(&s_gp.texture, GP_STAGE_W, 256, GPU_RGB565);
+    if (ok) {
+        s_gp.target = C3D_RenderTargetCreate(GP_FB_W, GP_FB_H, GPU_RB_RGB565, -1);
+        ok = s_gp.target != NULL;
+    }
+    if (!ok) {
+        gp_free_buffers(true);
+        __atomic_store_n(&s_gp.ready, -1, __ATOMIC_RELEASE);
+        Log_Line("PRES", "gpu present: allocation failed (linear free %u KiB); lane retired, CPU present continues",
+                 before);
+        return;
+    }
+    C3D_TexSetWrap(&s_gp.texture, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    for (unsigned i = 0; i < GP_SETS; ++i) s_gp.set[i].state = GP_FREE;
+    s_gp.queued = -1;
+    __atomic_store_n(&s_gp.ready, 1, __ATOMIC_RELEASE);
+    Log_Line("PRES", "gpu present: lane allocated (%u KiB linear; linear free %u KiB -> %u KiB; texture cache %u of %u KiB in use)",
+             before - (unsigned)(linearSpaceFree() / 1024), before, (unsigned)(linearSpaceFree() / 1024),
+             s_cacheBytes / 1024, TEXTURE_CACHE_BYTES / 1024);
+}
+
+/* One set's quad, in the pass shader's clip space. The target is the
+ * LCD's 240x400 rotated buffer and the output transfer flips
+ * vertically like the 3D readback, so landscape (X, Y) lands at clip
+ * (1 - 2Y/240, 1 - 2X/400). The texture holds the picture's 192 rows
+ * at t in [0, 0.75] (flipped by the tiling transfer: the top row is
+ * t = 0.75) and its srcW columns at s in [0, srcW/512]. The sampling
+ * point is nudged a sixty-fourth of a source texel right and down so
+ * that output pixel centres falling exactly on a texel edge (every
+ * fifth one at 320->400, 256->320 and 192->240) pick the same texel
+ * as the CPU scaler's nearest tables, (2x+1)*src/(2*dst) rounded
+ * down: the nearest-filter picture is meant to be the CPU sharp
+ * picture, pixel for pixel. */
+static void gp_build_quad(int set) {
+    const float ds = (1.0f / 64.0f) / GP_STAGE_W, dt = (1.0f / 64.0f) / 256.0f;
+    const float s0 = ds, s1 = (float)s_gp.set[set].srcW / GP_STAGE_W + ds;
+    /* The FLIP_VERT tiling transfer lands the 192 picture rows at the
+     * high-t end of the 256-row texture with the picture's top row at
+     * the low end: the top samples t = 64/256, the bottom t = 1. */
+    const float tTop = (float)(256 - GP_SRC_H) / 256.0f + dt, tBot = 1.0f + dt;
+    float x0 = (float)s_gp.set[set].rx, x1 = (float)(s_gp.set[set].rx + s_gp.set[set].rw);
+    float y0 = (float)s_gp.set[set].ry, y1 = (float)(s_gp.set[set].ry + s_gp.set[set].rh);
+    float cxTop = 1.0f - 2.0f * y0 / GP_FB_W, cxBot = 1.0f - 2.0f * y1 / GP_FB_W;
+    float cyL = 1.0f - 2.0f * x0 / GP_FB_H, cyR = 1.0f - 2.0f * x1 / GP_FB_H;
+    /* z sits inside the PICA clip volume, -w <= z <= 0: a positive z
+     * clipped the whole quad and the output was the clear colour (the
+     * black top screen whenever the lane was the one showing). The
+     * clip-y axis runs right-to-left on the LCD, so s runs s1 -> s0
+     * from cyL to cyR (checked against the CPU path in the emulator). */
+    PicaVertex tl = {cxTop, cyL, -0.5f, 1.0f, s1, tTop, 1, 1, 1, 1};
+    PicaVertex tr = {cxTop, cyR, -0.5f, 1.0f, s0, tTop, 1, 1, 1, 1};
+    PicaVertex bl = {cxBot, cyL, -0.5f, 1.0f, s1, tBot, 1, 1, 1, 1};
+    PicaVertex br = {cxBot, cyR, -0.5f, 1.0f, s0, tBot, 1, 1, 1, 1};
+    PicaVertex *q = s_gp.set[set].quad;
+    q[0] = tl; q[1] = tr; q[2] = bl;
+    q[3] = bl; q[4] = tr; q[5] = br;
+    GSPGPU_FlushDataCache(q, 6 * sizeof(PicaVertex));
+}
+
+/* Game thread, inside an open frame, after the 3D layer's readback
+ * transfer has been queued. Claims the newest STAGED set. */
+static void gp_emit(void) {
+    if (__atomic_load_n(&s_gp.ready, __ATOMIC_ACQUIRE) != 1 || s_gp.queued >= 0) return;
+    int best = -1;
+    uint32_t bestSeq = 0;
+    for (int i = 0; i < GP_SETS; ++i) {
+        if (__atomic_load_n(&s_gp.set[i].state, __ATOMIC_ACQUIRE) != GP_STAGED) continue;
+        uint32_t seq = s_gp.set[i].seq;
+        if (best < 0 || (int32_t)(seq - bestSeq) > 0) best = i, bestSeq = seq;
+    }
+    if (best < 0) return;
+    int expect = GP_STAGED;
+    if (!__atomic_compare_exchange_n(&s_gp.set[best].state, &expect, GP_QUEUED, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return; /* the present thread reclaimed it meanwhile */
+    unsigned eyes = s_gp.set[best].eyes;
+    gp_build_quad(best);
+    bool partial = s_gp.set[best].rx || s_gp.set[best].ry || s_gp.set[best].rw != GP_FB_H ||
+                   s_gp.set[best].rh != GP_FB_W;
+    GPU_TEXTURE_FILTER_PARAM filter = s_gp.set[best].sharp ? GPU_NEAREST : GPU_LINEAR;
+    C3D_TexSetFilter(&s_gp.texture, filter, filter);
+    const u32 tileFlags = GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_OUT_TILED(1)
+                          | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565)
+                          | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565);
+    const u32 outFlags = GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565)
+                         | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565);
+    for (unsigned e = 0; e < 2; ++e) {
+        if (!(eyes & (1u << e))) continue;
+        /* Everything queued so far (the 3D layer's command list and
+         * readback, or the previous eye's output transfer) is ahead
+         * of this texture transfer in the GX queue. */
+        GX_DisplayTransfer((u32 *)s_gp.set[best].stage[e], GX_BUFFER_DIM(GP_STAGE_W, GP_SRC_H),
+                           (u32 *)s_gp.texture.data, GX_BUFFER_DIM(GP_STAGE_W, GP_SRC_H), tileFlags);
+        /* A rect narrower than the LCD (the 256-wide centre at
+         * 320x240) leaves margins the CPU path clears to black. */
+        if (partial) C3D_RenderTargetClear(s_gp.target, C3D_CLEAR_COLOR, 0, 0);
+        C3D_FrameDrawOn(s_gp.target);
+        C3D_SetViewport(0, 0, GP_FB_W, GP_FB_H);
+        C3D_BindProgram(&s_program);
+        C3D_AttrInfo *attrs = C3D_GetAttrInfo();
+        AttrInfo_Init(attrs);
+        AttrInfo_AddLoader(attrs, 0, GPU_FLOAT, 4);
+        AttrInfo_AddLoader(attrs, 1, GPU_FLOAT, 2);
+        AttrInfo_AddLoader(attrs, 2, GPU_FLOAT, 4);
+        C3D_BufInfo *buffers = C3D_GetBufInfo();
+        BufInfo_Init(buffers);
+        BufInfo_Add(buffers, s_gp.set[best].quad, sizeof(PicaVertex), 3, 0x210);
+        C3D_CullFace(GPU_CULL_NONE);
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+        C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+        for (unsigned i = 1; i < 6; ++i) C3D_TexEnvInit(C3D_GetTexEnv(i));
+        C3D_TexEnv *env = C3D_GetTexEnv(0);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+        C3D_TexBind(0, &s_gp.texture);
+        C3D_DrawArrays(GPU_TRIANGLES, 0, 6);
+        C3D_FrameSplit(GX_CMDLIST_FLUSH);
+        GX_DisplayTransfer((u32 *)s_gp.target->frameBuf.colorBuf, GX_BUFFER_DIM(GP_FB_W, GP_FB_H),
+                           (u32 *)s_gp.set[best].out[e], GX_BUFFER_DIM(GP_FB_W, GP_FB_H), outFlags);
+    }
+    s_gp.queued = best;
+    ++s_gp.emitted;
+}
+
+/* Game thread: the frame the queued set rode in has been fenced. */
+static void gp_fenced(void) {
+    gc_fenced(); /* the GPU compositor's set rode in the same frame */
+    if (s_gp.queued < 0) return;
+    __atomic_store_n(&s_gp.set[s_gp.queued].state, GP_DONE, __ATOMIC_RELEASE);
+    s_gp.queued = -1;
+    ++s_gp.fenced;
+}
+
+/* Game thread: the frame was dropped without a fence (unparked exit
+ * only) - the set's output is not trustworthy. Never reused after. */
+static void gp_abandon(void) {
+    gc_abandon();
+    if (s_gp.queued < 0) return;
+    s_gp.queued = -1;
+    ++s_gp.dropped;
+}
+
+/* Game thread, between frames (OS_WaitIrq, just before its vblank
+ * wait): scenes with no 3D layer never open a C3D frame, so the lane
+ * gets its own tiny one here - and in 3D scenes it lets a set staged
+ * since the last 3D frame start without waiting for the next one.
+ * Never waits: C3D_FRAME_NONBLOCK returns at once if the GPU is still
+ * busy, and nothing runs while a 3D frame is pending (its resolve at
+ * the next publish is the fence that frame is owed) or a stereo pair
+ * is half staged. The NONBLOCK begin succeeding proves every earlier
+ * job finished, so it is also the fence for the previous idle set. */
+void PbW2_PicaPresentIdle(void) {
+    if (!s_ready) return;
+    gp_ensure();
+    bool lane = __atomic_load_n(&s_gp.ready, __ATOMIC_ACQUIRE) == 1;
+    if (s_pending.active || s_pairStage.staged) return;
+    bool staged = false;
+    for (int i = 0; lane && i < GP_SETS; ++i)
+        staged |= __atomic_load_n(&s_gp.set[i].state, __ATOMIC_ACQUIRE) == GP_STAGED;
+    /* A GPU-composed frame's set (mega-perf-5) is fenced here too, so
+     * the present can show it before the next 3D frame begins. */
+    if (!staged && s_gp.queued < 0 && gc_queued() < 0) return;
+    if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return;
+    gp_fenced();
+    if (lane) gp_emit();
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    ++s_gp.idleFrames;
+}
+
+bool PbW2_GpPresentAvailable(void) {
+    int ready = __atomic_load_n(&s_gp.ready, __ATOMIC_ACQUIRE);
+    if (ready == 0) __atomic_store_n(&s_gp.wanted, 1, __ATOMIC_RELEASE);
+    return ready == 1;
+}
+
+int PbW2_GpPresentBeginFill(uint32_t seq) {
+    if (__atomic_load_n(&s_gp.ready, __ATOMIC_ACQUIRE) != 1) return -1;
+    /* Never take the newest DONE set (it is what the screen shows
+     * until something newer is DONE). Prefer FREE, then the oldest
+     * STAGED (superseded before the game thread took it), then an
+     * older DONE. */
+    int newestDone = -1;
+    uint32_t newestSeq = 0;
+    for (int i = 0; i < GP_SETS; ++i) {
+        if (__atomic_load_n(&s_gp.set[i].state, __ATOMIC_ACQUIRE) == GP_DONE &&
+            (newestDone < 0 || (int32_t)(s_gp.set[i].seq - newestSeq) > 0))
+            newestDone = i, newestSeq = s_gp.set[i].seq;
+    }
+    static const int order[] = {GP_FREE, GP_STAGED, GP_DONE};
+    for (unsigned k = 0; k < 3; ++k) {
+        int pick = -1;
+        for (int i = 0; i < GP_SETS; ++i) {
+            if (i == newestDone) continue;
+            if (__atomic_load_n(&s_gp.set[i].state, __ATOMIC_ACQUIRE) != order[k]) continue;
+            if (pick < 0 || (int32_t)(s_gp.set[i].seq - s_gp.set[pick].seq) < 0) pick = i;
+        }
+        if (pick < 0) continue;
+        int expect = order[k];
+        if (__atomic_compare_exchange_n(&s_gp.set[pick].state, &expect, GP_FILLING, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            s_gp.set[pick].seq = seq;
+            s_gp.set[pick].eyes = 0;
+            return pick;
+        }
+    }
+    return -1;
+}
+
+void PbW2_GpPresentStage(int set, int eye, const uint16_t *src, unsigned srcW, unsigned rx, unsigned ry,
+                         unsigned rw, unsigned rh) {
+    if (set < 0 || set >= GP_SETS || eye < 0 || eye > 1 || srcW > GP_SRC_W) return;
+    if (rx + rw > GP_FB_H || ry + rh > GP_FB_W) return;
+    u16 *dst = s_gp.set[set].stage[eye];
+    s_gp.set[set].srcW = srcW;
+    s_gp.set[set].rx = rx, s_gp.set[set].ry = ry, s_gp.set[set].rw = rw, s_gp.set[set].rh = rh;
+    for (unsigned y = 0; y < GP_SRC_H; ++y) memcpy(dst + y * GP_STAGE_W, src + y * srcW, srcW * sizeof(u16));
+    GSPGPU_FlushDataCache(dst, GP_STAGE_W * GP_SRC_H * sizeof(u16));
+    s_gp.set[set].eyes |= 1u << eye;
+}
+
+void PbW2_GpPresentPublish(int set, bool sharp) {
+    if (set < 0 || set >= GP_SETS) return;
+    s_gp.set[set].sharp = sharp;
+    __atomic_store_n(&s_gp.set[set].state, s_gp.set[set].eyes ? GP_STAGED : GP_FREE, __ATOMIC_RELEASE);
+}
+
+int PbW2_GpPresentNewestDone(uint32_t *seq, unsigned *eyes, bool *sharp, unsigned *srcW) {
+    if (__atomic_load_n(&s_gp.ready, __ATOMIC_ACQUIRE) != 1) return -1;
+    int best = -1;
+    for (int i = 0; i < GP_SETS; ++i) {
+        if (__atomic_load_n(&s_gp.set[i].state, __ATOMIC_ACQUIRE) != GP_DONE) continue;
+        if (best < 0 || (int32_t)(s_gp.set[i].seq - s_gp.set[best].seq) > 0) best = i;
+    }
+    if (best >= 0) {
+        *seq = s_gp.set[best].seq;
+        *eyes = s_gp.set[best].eyes;
+        *sharp = s_gp.set[best].sharp;
+        *srcW = s_gp.set[best].srcW;
+    }
+    return best;
+}
+
+const uint16_t *PbW2_GpPresentOutput(int set, int eye) {
+    if (set < 0 || set >= GP_SETS || eye < 0 || eye > 1) return NULL;
+    u16 *out = s_gp.set[set].out[eye];
+    GSPGPU_InvalidateDataCache(out, GP_FB_W * GP_FB_H * sizeof(u16));
+    return out;
+}
+
+void PbW2_GpPresentCounters(unsigned *emitted, unsigned *fenced, unsigned *idleFrames) {
+    *idleFrames = __atomic_load_n(&s_gp.idleFrames, __ATOMIC_RELAXED);
+    *emitted = __atomic_load_n(&s_gp.emitted, __ATOMIC_RELAXED);
+    *fenced = __atomic_load_n(&s_gp.fenced, __ATOMIC_RELAXED);
+}
+
+bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
+    /* Exit park point (round 2): the fences below are C3D_FrameBegin
+     * waits on GSP events — the last place the game thread can be
+     * stopped before entering one. One atomic load during play. */
+    Pbw2_HostParkPoint();
+    u64 start = svcGetSystemTick();
+    /* GPU compositor stage 2 (setting gpu_compose = draw): a native
+     * frame the raster armed with a composed 2D frame is composed and
+     * presented on the GPU instead of being read back (see the stage-2
+     * notes at the end of this file). Taken first, so an early return
+     * below never leaves it armed; the first use allocates. */
+    const struct GcFrame *gcFrame = gc_take_armed(s_renderWidth > WIDTH && s_native != NULL);
+    if (!s_batchCount) {
+        s_refusal = PBW2_GPU_REFUSE_NO_BATCHES;
+        return false;
+    }
+    /* The ordinary DS viewport has its own smaller target. Wide capture
+     * uses a 320-wide viewport in the same allocation as native widescreen. */
+    bool wide = s_renderWidth > WIDTH;
+    if (wide && !ensure_wide()) {
+        s_refusal = PBW2_GPU_REFUSE_WIDE_ALLOC;
+        return false;
+    }
+    bool async = pica_async() && !s_forceSync;
+    s_forceSync = false;
+    /* Never queue over an unresolved frame. The raster resolves at the
+     * top of every publish, so this is only a safety net. */
+    if (async && s_pending.active && !PbW2_PicaResolvePending()) {
+        s_refusal = PBW2_GPU_REFUSE_PENDING;
+        return false;
+    }
+    if (!C3D_FrameBegin(0)) {
+        s_refusal = PBW2_GPU_REFUSE_FRAME_BEGIN;
+        return false;
+    }
+    gp_fenced();
+    C3D_RenderTarget *target = gcFrame ? gc_held_target() : wide ? s_wideTarget : s_target;
+    u32 *pixels = wide ? s_widePixels : s_pixels;
+    unsigned stride = wide ? LCD_WIDTH : WIDTH;
+    unsigned height = s_native ? LCD_HEIGHT : HEIGHT;
+    unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
+    GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
+    emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, 0, s_batchCount);
+    if (gcFrame && gc_emit(gcFrame)) {
+        /* No readback: the frame's picture is the composed set, DONE
+         * at the next fence; the raster publishes it as a GPU-composed
+         * frame (PbW2_PicaTakeGcFinish). */
+        gp_emit();
+        C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        gc_note_finish();
+        finish_stats(svcGetSystemTick() - start, 0, 0);
+        return true;
+    }
+    /* Wide non-native frames draw only HEIGHT of the wide target's
+     * LCD_HEIGHT rows; with the vertical flip the image occupies the
+     * last height rows of the full transfer block, and convert_frame
+     * only ever reads those rows. Transfer just them: the source
+     * offset is a whole number of tile rows (the framebuffer's tile
+     * row is stride*8 pixels, so (targetHeight-height)*stride lands
+     * exactly on a tile boundary) and the flip is relative to the
+     * transferred block, so the output rows are identical to the
+     * first height rows of the full transfer -- 48 fewer rows of GPU
+     * copy and FCRAM writes on every wide field frame. Pixel-identical
+     * in the emulator A/B (readback-perf.md); the hardware log's
+     * readback split shows the fence saving. */
+    u32 *srcBuf = (u32 *)target->frameBuf.colorBuf;
+    u32 dims = GX_BUFFER_DIM(stride, targetHeight);
+    if (wide && targetHeight > height) {
+        srcBuf += (targetHeight - height) * stride;
+        dims = GX_BUFFER_DIM(stride, height);
+    }
+    u32 flags = GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)
+                | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8);
+    /* Vertex and texture writes are flushed where they are made. Flush
+     * only the command list here, then enqueue the readback after it. */
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer(srcBuf, dims, pixels, dims, flags);
+    gp_emit();
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    unsigned outputWidth = s_native ? LCD_WIDTH : s_renderWidth;
+    if (async) {
+        /* Queue only: the fence + convert run at the next publish's
+         * resolve, after a full frame of game update has given the GPU
+         * time to finish. The draw + transfer wait leaves the game
+         * thread's serial path — that is the entire saving. */
+        s_pending = (PicaPending){true, false, pixels, NULL, stride, height, outputWidth, s_renderWidth,
+                                  s_native, s_centreAlpha, s_nativeAlpha, NULL, svcGetSystemTick() - start};
+        s_pending.nativeFine = s_native ? s_nativeFine : NULL;
+        return true;
+    }
+    /* Beginning the next frame waits for its predecessor, including the transfer. */
+    uint64_t fenceStart = svcGetSystemTick();
+    if (!C3D_FrameBegin(0)) {
+        s_refusal = PBW2_GPU_REFUSE_FRAME_BEGIN;
+        return false;
+    }
+    gp_fenced();
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    uint64_t fenceTicks = svcGetSystemTick() - fenceStart;
+    uint64_t invalidateStart = svcGetSystemTick();
+    GSPGPU_InvalidateDataCache(pixels, stride * height * sizeof(*pixels));
+    s_invalidateTicks += svcGetSystemTick() - invalidateStart;
+    convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result, s_centreAlpha, s_nativeAlpha,
+                  s_native ? s_nativeFine : NULL);
+    s_fenceTicks += fenceTicks;
+    s_convertTicks += svcGetSystemTick() - fenceStart - fenceTicks;
+    ++s_splitCount;
+    finish_stats(svcGetSystemTick() - start, 0, 0);
+    return true;
+}
+
+/* Stereo pair-async: the left eye's finish becomes a stage, not a
+ * submission. Nothing is drawn yet — the batches and vertices stay
+ * in the shared arena and the right eye's walk appends after them.
+ * Returns false when the pair cannot be staged (no batches, pair
+ * buffers missing, async revoked, or a previous frame still in
+ * flight and unresolvable); the caller then degrades to the
+ * force-sync stereo path, and the next PbW2_PicaBegin abandons the
+ * arena state staged here. Wide frames (renderWidth > WIDTH: the
+ * 320-wide battles and field under wide_field) stage against the
+ * wide targets; their right-eye buffers are allocated here, on
+ * first use, so every failure still happens before any GPU
+ * submission. The native frame never stages: it is flat-only. */
+bool PbW2_PicaStagePairLeft(uint32_t clearColor, float clearDepth, uint16_t *result) {
+    if (s_pairStage.staged) {
+        s_pairFail = PBW2_PAIR_FAIL_STAGED;
+        return false;
+    }
+    if (!s_batchCount) {
+        s_pairFail = PBW2_PAIR_FAIL_NO_BATCHES;
+        return false;
+    }
+    if (s_native) {
+        s_pairFail = PBW2_PAIR_FAIL_NATIVE;
+        return false;
+    }
+    if (s_renderWidth > WIDTH) {
+        if (s_renderWidth > LCD_WIDTH) {
+            s_pairFail = PBW2_PAIR_FAIL_NO_PAIRBUF;
+            return false;
+        }
+        if (!ensure_wide() || !wide_pair_ready()) {
+            s_pairFail = PBW2_PAIR_FAIL_WIDE_ALLOC;
+            return false;
+        }
+    } else {
+        if (s_renderWidth != WIDTH) {
+            s_pairFail = PBW2_PAIR_FAIL_NO_PAIRBUF;
+            return false;
+        }
+        if (!s_targetRight || !s_pixelsRight) {
+            s_pairFail = PBW2_PAIR_FAIL_NO_PAIRBUF;
+            return false;
+        }
+    }
+    if (!pica_async() || s_forceSync) {
+        s_pairFail = PBW2_PAIR_FAIL_ASYNC_OFF;
+        return false;
+    }
+    /* Same safety net as PbW2_PicaFinish: never stage over an
+     * unresolved frame. The raster resolves at the top of every
+     * publish, so this only fires on a fence failure there. */
+    if (s_pending.active && !PbW2_PicaResolvePending()) {
+        s_pairFail = PBW2_PAIR_FAIL_PENDING;
+        return false;
+    }
+    s_pairFail = PBW2_PAIR_FAIL_NONE;
+    s_pairStage = (PicaPairStage){true, s_batchCount, clearColor, clearDepth, result,
+                                  s_centreAlpha, s_renderWidth, s_renderWidth, svcGetSystemTick()};
+    return true;
+}
+
+/* The right eye's begin: continues the staged pair's arena and batch
+ * table instead of resetting them (and does not advance the texture
+ * cache's frame stamp — both eyes are one game frame). The first
+ * triangle submitted after this call always opens a fresh batch. */
+bool PbW2_PicaBeginPairRight(unsigned alphaRef) {
+    if (!s_pairStage.staged) {
+        s_pairFail = PBW2_PAIR_FAIL_NOT_STAGED;
+        return false;
+    }
+    if (!PbW2_PicaEnabled()) return false;
+    set_alpha_ref(alphaRef);
+    s_pairForceNewBatch = true;
+    return true;
+}
+
+/* Submits the staged pair as ONE command list — left eye into its
+ * target and readback buffer, right eye into its own, one FrameEnd —
+ * and queues the pair as a single pending unit (or, if async was
+ * revoked between the eyes, fences and converts both eyes on the
+ * spot, exactly as two sync finishes would have). Every failure
+ * return happens before any GPU submission, so the caller can safely
+ * degrade to re-rendering both eyes on the force-sync path. */
+bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *result) {
+    /* Exit park point (round 2): same reasoning as PbW2_PicaFinish —
+     * the stereo pair's finish enters the same C3D fences. */
+    Pbw2_HostParkPoint();
+    if (!s_pairStage.staged) {
+        s_pairFail = PBW2_PAIR_FAIL_NOT_STAGED;
+        return false;
+    }
+    uint64_t start = s_pairStage.start;
+    bool async = pica_async() && !s_forceSync;
+    s_forceSync = false;
+    if (async && s_pending.active && !PbW2_PicaResolvePending()) {
+        s_pairFail = PBW2_PAIR_FAIL_PENDING;
+        s_pairStage.staged = false;
+        return false;
+    }
+    if (!C3D_FrameBegin(0)) {
+        s_pairFail = PBW2_PAIR_FAIL_FRAME_BEGIN;
+        s_pairStage.staged = false;
+        return false;
+    }
+    gp_fenced();
+    GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
+    /* Wide pairs draw into the wide targets (LCD_HEIGHT tall, of
+     * which only HEIGHT rows are drawn) and transfer just the drawn
+     * rows, with the same tile-row trim as PbW2_PicaFinish's wide
+     * path; WIDTH pairs use the 256-wide targets as before. */
+    bool wide = s_pairStage.renderWidth > WIDTH;
+    unsigned stride = wide ? LCD_WIDTH : WIDTH;
+    C3D_RenderTarget *targetL = wide ? s_wideTarget : s_target;
+    C3D_RenderTarget *targetR = wide ? s_wideTargetRight : s_targetRight;
+    u32 *pixelsL = wide ? s_widePixels : s_pixels;
+    u32 *pixelsR = wide ? s_widePixelsRight : s_pixelsRight;
+    u32 *srcL = (u32 *)targetL->frameBuf.colorBuf;
+    u32 *srcR = (u32 *)targetR->frameBuf.colorBuf;
+    if (wide) {
+        srcL += (LCD_HEIGHT - HEIGHT) * LCD_WIDTH;
+        srcR += (LCD_HEIGHT - HEIGHT) * LCD_WIDTH;
+    }
+    u32 dims = GX_BUFFER_DIM(stride, HEIGHT);
+    u32 flags = GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8)
+                | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8);
+    emit_eye(targetL, s_pairStage.clearColor, s_pairStage.clearDepth,
+             s_pairStage.renderWidth, HEIGHT, 0, s_pairStage.batchSplit);
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer(srcL, dims, pixelsL, dims, flags);
+    emit_eye(targetR, clearColor, clearDepth, s_renderWidth, HEIGHT,
+             s_pairStage.batchSplit, s_batchCount);
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer(srcR, dims, pixelsR, dims, flags);
+    gp_emit();
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    if (async) {
+        /* Queue only: one fence at the next publish's resolve covers
+         * both eyes' draws and transfers, and both converts run
+         * there — the pair reaches the screen one publish late,
+         * together, or not at all. */
+        s_pending = (PicaPending){true, true, pixelsL, pixelsR, stride, HEIGHT,
+                                  s_pairStage.outputWidth, s_pairStage.renderWidth, NULL,
+                                  s_pairStage.centreAlpha, NULL, s_centreAlpha,
+                                  svcGetSystemTick() - start};
+        s_pairStage.staged = false;
+        ++s_pairQueued;
+        static bool pairReported;
+        if (!pairReported) {
+            pairReported = true;
+            Log_Line("GPU", "stereo pair async engaged: both eyes in one submission, one fence");
+        }
+        if (wide) {
+            static bool widePairReported;
+            if (!widePairReported) {
+                widePairReported = true;
+                Log_Line("GPU", "stereo pair async engaged (wide): %u-wide eyes queued as one pending pair",
+                         s_pairStage.renderWidth);
+            }
+        }
+        return true;
+    }
+    /* Beginning the next frame waits for its predecessor, including the transfers. */
+    if (!C3D_FrameBegin(0)) {
+        s_pairFail = PBW2_PAIR_FAIL_FRAME_BEGIN;
+        s_pairStage.staged = false;
+        return false;
+    }
+    gp_fenced();
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    GSPGPU_InvalidateDataCache(pixelsL, stride * HEIGHT * sizeof(*pixelsL));
+    convert_frame(pixelsL, stride, HEIGHT, s_pairStage.outputWidth, s_pairStage.renderWidth,
+                  NULL, s_pairStage.result, s_pairStage.centreAlpha, NULL, NULL);
+    GSPGPU_InvalidateDataCache(pixelsR, stride * HEIGHT * sizeof(*pixelsR));
+    convert_frame(pixelsR, stride, HEIGHT, s_renderWidth, s_renderWidth,
+                  NULL, result, s_centreAlpha, NULL, NULL);
+    s_pairStage.staged = false;
+    finish_stats(svcGetSystemTick() - start, 0, 0);
+    return true;
+}
+
+/* ---- GPU compositor (grok/mega-perf-4 stage 1, grok/mega-perf-5 stage 2) ----
+ *
+ * Draws the DS 2D layers the way SoulSilver's gpucomp.c does: decoded
+ * 8x8 tiles in one atlas texture and one textured quad per visible
+ * tile cell (gc_atlas.c builds both), over the backdrop, with texel 0
+ * discarded by the alpha test. The atlas holds the compose path's
+ * RGB565 values expanded by bit replication into RGBA8, the texture
+ * environment replaces and blending is off, so a truncating RGBA8 ->
+ * RGB565 conversion undoes the replication exactly.
+ *
+ * Stage 1 (PbW2_PicaGcCompose): a 256x192 test pass, read back and
+ * compared against compose_text_bg (test-g3).
+ *
+ * Stage 2 (PbW2_PicaArmGc + PbW2_PicaFinish): a native wide field
+ * frame (400x240 3D layer) composed and presented without the CPU.
+ * Inside the game thread's own C3D frame:
+ *   1. The 3D layer renders into a 512x256 RGBA8 VRAM texture (a render
+ *      target made from it, with its own depth/stencil) through a
+ *      400x240 viewport instead of into the wide target - the 3D layer
+ *      as a texture, no readback. (A GX_TextureCopy of the wide target
+ *      was tried first: Azahar scrambles it, so it cannot be verified
+ *      off hardware; render-to-texture is the standard citro3d path.)
+ *   2. Into a 240x400 RGBA8 target (the LCD's rotated layout, as the
+ *      gpu_present lane): clear to the backdrop; the quads behind BG0,
+ *      scaled 5/4 into the 320x240 centre; the 3D texture 1:1 over the
+ *      whole 400x240 (alpha test > 3, premultiplied "over" blend); the
+ *      quads in front. The 40-pixel margins get only the backdrop and
+ *      the 3D layer, like compose_engine's native loop.
+ *   3. A display transfer of that target into a linear RGB5A1 output
+ *      laid out like a top framebuffer. RGB5A1 keeps the five bits per
+ *      channel the CPU path keeps (it converts the 3D layer RGBA8 ->
+ *      RGB555 -> RGB565 with green's low bit clear); the present
+ *      thread widens it to RGB565 while copying it to the framebuffer
+ *      (PbW2_GcAcquire / Present), which is the whole present cost.
+ * The frame skips the 3D readback transfer and its CPU conversion
+ * (Run 32: ~5 ms of "invalidate+convert" per native frame on the game
+ * thread), and the present skips the CPU compose of the main engine
+ * and its native-frame loop.
+ *
+ * Exactness: quad edges sit 1/16 pixel before the 5/4-scaled DS edges,
+ * so no pixel centre lies on an edge (scaled edges fall on quarter
+ * pixels) and each output pixel is covered by the quad of the DS pixel
+ * (8x+4)/10 maps it to - the CPU loop's nearest map. Texture
+ * coordinates sample 0.1 DS pixel past that point, so a pixel centre
+ * that maps exactly onto a texel edge (every fifth one) picks the CPU
+ * map's texel with 0.1 texel of margin. The 3D texture is sampled 1:1
+ * at texel centres. Partial 3D alpha (4..254: translucent polygons)
+ * is blended by the GPU in 8 bits per channel where the CPU path
+ * blends in RGB565 (PbW2_G3Over): those pixels can differ by a level;
+ * test-g3 measures it separately ("blending stage").
+ *
+ * Ownership: the game thread does all of the above; the present thread
+ * only reads finished outputs. Three output sets: the game thread
+ * writes a set that is neither queued, nor the newest finished one,
+ * nor the one the present is reading (a Dekker handshake on
+ * reading/state). A set is DONE when the frame it rode in is fenced
+ * (gp_fenced at the next C3D_FrameBegin, or the idle frame).
+ *
+ * State: the pass overwrites only render state emit_eye re-writes per
+ * eye (as gp_emit), plus the scissor, which it disables again. Memory,
+ * allocated on first use behind a budget gate like gpu_present's:
+ * atlas 256 KiB + vertices ~384 KiB + three outputs 562.5 KiB linear,
+ * 3D texture 512 KiB + its depth 512 KiB + target 375 KiB VRAM. */
+enum {
+    GC_PASS_QUADS = GC_FRAME_QUADS + 1, /* + the 3D layer's quad */
+    GC_ATLAS_DIM = 256,
+    GCR_SETS = 3,
+    GCR_FB_W = 240,
+    GCR_FB_H = 400,
+    GC_HELD_W = 512,
+    GC_HELD_H = 256,
+};
+enum { GCR_FREE = 0, GCR_QUEUED, GCR_DONE };
+static struct {
+    bool init, failed;
+    C3D_Tex atlas;
+    float *verts; /* x, y, s, t per vertex, six per quad */
+    /* stage 1 test pass only */
+    C3D_RenderTarget *target;
+    u32 *pixels;
+} s_gc;
+
+static struct {
+    int ready; /* 0 not tried, 1 allocated, -1 declined or failed (game thread) */
+    C3D_Tex held;               /* the 3D layer: a native gc frame renders into it */
+    bool heldInit;
+    C3D_RenderTarget *heldTarget; /* held as a render target (+ its depth/stencil) */
+    C3D_RenderTarget *target;
+    int claimed;                /* set chosen when the frame was taken, -1 none */
+    struct {
+        u16 *out;
+        int state;
+        uint32_t seq;
+        u16 bright; /* the frame's MASTER_BRIGHT, for the present */
+    } set[GCR_SETS];
+    int queued;  /* set riding in the open or last unfenced frame */
+    int reading; /* set the present thread is reading */
+    uint32_t seq;
+    const GcFrame *armed;
+    bool lastFinishGc;
+    unsigned emitted, fenced, recomposed, refused;
+} s_gcr = { .queued = -1, .reading = -1, .claimed = -1 };
+
+static C3D_RenderTarget *gc_held_target(void) {
+    return s_gcr.heldTarget;
+}
+
+static int gc_queued(void) {
+    return s_gcr.queued;
+}
+
+static void gc_note_finish(void) {
+    s_gcr.lastFinishGc = true;
+}
+
+static void gc_fenced(void) {
+    if (s_gcr.queued < 0) return;
+    __atomic_store_n(&s_gcr.set[s_gcr.queued].state, GCR_DONE, __ATOMIC_RELEASE);
+    s_gcr.queued = -1;
+    ++s_gcr.fenced;
+}
+
+static void gc_abandon(void) {
+    if (s_gcr.queued < 0) return;
+    __atomic_store_n(&s_gcr.set[s_gcr.queued].state, GCR_FREE, __ATOMIC_RELEASE);
+    s_gcr.queued = -1;
+}
+
+static void gc_core_free(void) {
+    if (!s_gc.init) return;
+    C3D_TexDelete(&s_gc.atlas);
+    if (s_gc.verts) linearFree(s_gc.verts);
+    s_gc.verts = NULL;
+    s_gc.init = false;
+}
+
+static void gc_pass_free(bool deleteTarget) {
+    if (s_gc.target && deleteTarget) C3D_RenderTargetDelete(s_gc.target);
+    s_gc.target = NULL;
+    if (s_gc.pixels) linearFree(s_gc.pixels);
+    s_gc.pixels = NULL;
+    for (unsigned i = 0; i < GCR_SETS; ++i) {
+        if (s_gcr.set[i].out) linearFree(s_gcr.set[i].out);
+        s_gcr.set[i].out = NULL;
+    }
+    if (s_gcr.heldTarget && deleteTarget) C3D_RenderTargetDelete(s_gcr.heldTarget);
+    s_gcr.heldTarget = NULL;
+    if (s_gcr.heldInit) C3D_TexDelete(&s_gcr.held);
+    s_gcr.heldInit = false;
+    if (s_gcr.target && deleteTarget) C3D_RenderTargetDelete(s_gcr.target);
+    s_gcr.target = NULL;
+    s_gcr.queued = -1;
+    if (s_gcr.ready == 1) s_gcr.ready = 0;
+    gc_core_free();
+}
+
+/* The atlas and vertex buffer, shared by both stages. */
+static bool gc_core_init(void) {
+    if (s_gc.init) return true;
+    if (s_gc.failed || !s_ready) return false;
+    s_gc.verts = linearAlloc(GC_PASS_QUADS * 6 * 4 * sizeof(float));
+    if (s_gc.verts && C3D_TexInit(&s_gc.atlas, GC_ATLAS_DIM, GC_ATLAS_DIM, GPU_RGBA8)) {
+        C3D_TexSetFilter(&s_gc.atlas, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&s_gc.atlas, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        s_gc.init = true;
+        return true;
+    }
+    /* C3D_TexDelete on a failed init is not safe: free by hand. */
+    if (s_gc.verts) linearFree(s_gc.verts);
+    s_gc.verts = NULL;
+    s_gc.failed = true;
+    Log_Line("GPUC", "compose pass: allocation failed (linear free %u KiB)", (unsigned)(linearSpaceFree() / 1024));
+    return false;
+}
+
+static bool gc_pass_init(void) {
+    if (!gc_core_init()) return false;
+    if (s_gc.target) return true;
+    s_gc.pixels = linearAlloc(WIDTH * HEIGHT * sizeof(u32));
+    if (s_gc.pixels) s_gc.target = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, -1);
+    if (!s_gc.target) {
+        if (s_gc.pixels) linearFree(s_gc.pixels);
+        s_gc.pixels = NULL;
+        Log_Line("GPUC", "compose test pass: allocation failed");
+        return false;
+    }
+    return true;
+}
+
+static u32 gc_rgba(u16 c, bool opaque) {
+    unsigned r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+    return ((r << 3 | r >> 2) << 24) | ((g << 2 | g >> 4) << 16) | ((b << 3 | b >> 2) << 8) | (opaque ? 255u : 0u);
+}
+
+/* Atlas slot s is the 8x8 texel block (s % 32, s / 32) in DS texel
+ * order (t = row / 256, rows downward), stored in the tile layout
+ * PbW2_PicaUpload's walk writes: block rows from the bottom, Morton
+ * order inside a block, each block row flipped. */
+static void gc_fill_atlas(const GcAtlas *atlas) {
+    static u8 s_morton[64];
+    if (!s_morton[1]) {
+        for (unsigned m = 0; m < 64; ++m) {
+            unsigned dx = (m & 1) | ((m >> 1) & 2) | ((m >> 2) & 4);
+            unsigned dy = ((m >> 1) & 1) | ((m >> 2) & 2) | ((m >> 3) & 4);
+            s_morton[m] = (u8)((7 - dy) * 8 + dx);
+        }
+    }
+    u32 *data = s_gc.atlas.data;
+    for (unsigned slot = 0; slot < atlas->used; ++slot) {
+        const GcTile *tile = &atlas->tiles[slot];
+        unsigned bx = slot % (GC_ATLAS_DIM / 8), by = slot / (GC_ATLAS_DIM / 8);
+        u32 *block = data + ((GC_ATLAS_DIM / 8 - 1 - by) * (GC_ATLAS_DIM / 8) + bx) * 64;
+        for (unsigned m = 0; m < 64; ++m) {
+            unsigned i = s_morton[m];
+            block[m] = gc_rgba(tile->texel[i], (tile->opaque >> i) & 1);
+        }
+    }
+    /* Slot rows fill the texture from its end (block row 31 first). */
+    if (atlas->used) {
+        unsigned rows = (atlas->used + 31) / 32;
+        size_t first = (size_t)(GC_ATLAS_DIM / 8 - rows) * (GC_ATLAS_DIM / 8) * 64;
+        GSPGPU_FlushDataCache(data + first, (size_t)rows * (GC_ATLAS_DIM / 8) * 64 * sizeof(u32));
+    }
+}
+
+static void gc_quad_uv(const GcQuad *quad, float *u0, float *u1, float *t0, float *t1) {
+    const float inv = 1.0f / GC_ATLAS_DIM;
+    unsigned slot = quad->slot;
+    *u0 = (float)((slot % 32) * 8 + (quad->hflip ? 8 : 0)) * inv;
+    *u1 = (float)((slot % 32) * 8 + (quad->hflip ? 0 : 8)) * inv;
+    *t0 = (float)((slot / 32) * 8 + (quad->vflip ? 8 : 0)) * inv;
+    *t1 = (float)((slot / 32) * 8 + (quad->vflip ? 0 : 8)) * inv;
+}
+
+static void gc_bind_pass_state(void) {
+    C3D_BindProgram(&s_program);
+    C3D_AttrInfo *attrs = C3D_GetAttrInfo();
+    AttrInfo_Init(attrs);
+    AttrInfo_AddLoader(attrs, 0, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(attrs, 1, GPU_FLOAT, 2);
+    AttrInfo_AddFixed(attrs, 2);
+    C3D_FixedAttribSet(2, 1.0f, 1.0f, 1.0f, 1.0f);
+    C3D_BufInfo *buffers = C3D_GetBufInfo();
+    BufInfo_Init(buffers);
+    BufInfo_Add(buffers, s_gc.verts, 4 * sizeof(float), 2, 0x10);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    for (unsigned i = 1; i < 6; ++i) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+}
+
+bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned count, uint16_t backdrop,
+                        uint16_t *out) {
+    if (count > GC_PASS_QUADS || atlas->used > (GC_ATLAS_DIM / 8) * (GC_ATLAS_DIM / 8)) return false;
+    if (s_pending.active || s_pairStage.staged) return false;
+    if (!gc_pass_init()) return false;
+    gc_fill_atlas(atlas);
+    float *v = s_gc.verts;
+    for (unsigned q = 0; q < count; ++q) {
+        const GcQuad *quad = &quads[q];
+        float u0, u1, t0, t1;
+        gc_quad_uv(quad, &u0, &u1, &t0, &t1);
+        /* Clip space as the 3D layer's: x / 128 - 1, y / 96 - 1 (DS
+         * rows downward; the flipped readback restores the order). */
+        float x0 = quad->x / 128.0f - 1.0f, x1 = (quad->x + 8) / 128.0f - 1.0f;
+        float y0 = quad->y / 96.0f - 1.0f, y1 = (quad->y + 8) / 96.0f - 1.0f;
+        const float corner[6][4] = {
+            {x0, y0, u0, t0}, {x1, y0, u1, t0}, {x0, y1, u0, t1},
+            {x0, y1, u0, t1}, {x1, y0, u1, t0}, {x1, y1, u1, t1},
+        };
+        memcpy(v, corner, sizeof corner);
+        v += 24;
+    }
+    GSPGPU_FlushDataCache(s_gc.verts, count * 6 * 4 * sizeof(float));
+    if (!C3D_FrameBegin(0)) return false;
+    gp_fenced();
+    u32 clear = gc_rgba(backdrop, true);
+    C3D_RenderTargetClear(s_gc.target, C3D_CLEAR_COLOR, clear, 0);
+    C3D_FrameDrawOn(s_gc.target);
+    C3D_SetViewport(0, 0, WIDTH, HEIGHT);
+    gc_bind_pass_state();
+    C3D_TexBind(0, &s_gc.atlas);
+    if (count) C3D_DrawArrays(GPU_TRIANGLES, 0, count * 6);
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    u32 dims = GX_BUFFER_DIM(WIDTH, HEIGHT);
+    GX_DisplayTransfer((u32 *)s_gc.target->frameBuf.colorBuf, dims, s_gc.pixels, dims,
+                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8));
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    /* The next frame's begin waits for this one, transfer included. */
+    if (!C3D_FrameBegin(0)) return false;
+    gp_fenced();
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    GSPGPU_InvalidateDataCache(s_gc.pixels, WIDTH * HEIGHT * sizeof(u32));
+    for (unsigned i = 0; i < WIDTH * HEIGHT; ++i) {
+        u32 p = s_gc.pixels[i];
+        out[i] = (u16)(((p >> 27) << 11) | (((p >> 18) & 63) << 5) | ((p >> 11) & 31));
+    }
+    return true;
+}
+
+/* ---- Stage 2 ---- */
+
+/* Game thread, outside any frame. Budget gate as gp_ensure's: the
+ * texture cache's unused budget, the wide buffers not yet allocated
+ * and a 1 MiB margin must still fit in linear memory after the lane,
+ * and the wide targets not yet created plus 512 KiB in VRAM. */
+static bool gcr_ensure(void) {
+    if (s_gcr.ready) return s_gcr.ready == 1;
+    enum { WIDE_READBACK = LCD_WIDTH * LCD_HEIGHT * 4, WIDE_TARGET_VRAM = LCD_WIDTH * LCD_HEIGHT * 8 };
+    size_t laneLinear = (size_t)GCR_SETS * GCR_FB_W * GCR_FB_H * sizeof(u16) +
+                        (s_gc.init ? 0 : (size_t)GC_ATLAS_DIM * GC_ATLAS_DIM * 4 + (size_t)GC_PASS_QUADS * 96) +
+                        64 * 1024;
+    size_t laneVram = (size_t)GC_HELD_W * GC_HELD_H * 8 + (size_t)GCR_FB_W * GCR_FB_H * 4;
+    size_t texReserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
+    size_t wideLinear = (s_widePixels ? 0 : WIDE_READBACK) +
+                        (s_widePixelsRight || s_widePairUnavailable ? 0 : WIDE_READBACK);
+    size_t wideVram = (s_wideTarget ? 0 : WIDE_TARGET_VRAM) +
+                      (s_wideTargetRight || s_widePairUnavailable ? 0 : WIDE_TARGET_VRAM);
+    size_t linFree = linearSpaceFree(), vramFree = vramSpaceFree();
+    size_t linNeed = laneLinear + texReserve + wideLinear + 1024 * 1024;
+    size_t vramNeed = laneVram + wideVram + 512 * 1024;
+    if (linFree < linNeed || vramFree < vramNeed) {
+        s_gcr.ready = -1;
+        Log_Line("GPUC", "draw: declined, not enough memory beside the 3D path (linear free %u KiB, needs %u; "
+                         "vram free %u KiB, needs %u); the CPU compositor carries on",
+                 (unsigned)(linFree / 1024), (unsigned)(linNeed / 1024), (unsigned)(vramFree / 1024),
+                 (unsigned)(vramNeed / 1024));
+        return false;
+    }
+    unsigned before = (unsigned)(linFree / 1024);
+    bool ok = gc_core_init();
+    for (unsigned i = 0; i < GCR_SETS && ok; ++i) {
+        s_gcr.set[i].out = linearAlloc(GCR_FB_W * GCR_FB_H * sizeof(u16));
+        s_gcr.set[i].state = GCR_FREE;
+        ok = s_gcr.set[i].out != NULL;
+    }
+    if (ok) ok = s_gcr.heldInit = C3D_TexInitVRAM(&s_gcr.held, GC_HELD_W, GC_HELD_H, GPU_RGBA8);
+    if (ok) {
+        s_gcr.heldTarget = C3D_RenderTargetCreateFromTex(&s_gcr.held, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+        ok = s_gcr.heldTarget != NULL;
+    }
+    if (ok) {
+        s_gcr.target = C3D_RenderTargetCreate(GCR_FB_W, GCR_FB_H, GPU_RB_RGBA8, -1);
+        ok = s_gcr.target != NULL;
+    }
+    if (!ok) {
+        for (unsigned i = 0; i < GCR_SETS; ++i) {
+            if (s_gcr.set[i].out) linearFree(s_gcr.set[i].out);
+            s_gcr.set[i].out = NULL;
+        }
+        if (s_gcr.target) C3D_RenderTargetDelete(s_gcr.target);
+        s_gcr.target = NULL;
+        if (s_gcr.heldTarget) C3D_RenderTargetDelete(s_gcr.heldTarget);
+        s_gcr.heldTarget = NULL;
+        if (s_gcr.heldInit) C3D_TexDelete(&s_gcr.held);
+        s_gcr.heldInit = false;
+        s_gcr.ready = -1;
+        Log_Line("GPUC", "draw: allocation failed (linear free %u KiB); the CPU compositor carries on", before);
+        return false;
+    }
+    C3D_TexSetFilter(&s_gcr.held, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&s_gcr.held, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    s_gcr.queued = -1;
+    __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
+    s_gcr.ready = 1;
+    Log_Line("GPUC", "draw: buffers allocated (linear free %u KiB -> %u KiB, vram free %u KiB)", before,
+             (unsigned)(linearSpaceFree() / 1024), (unsigned)(vramSpaceFree() / 1024));
+    return true;
+}
+
+static int gcr_newest_done(void) {
+    int best = -1;
+    for (int i = 0; i < GCR_SETS; ++i) {
+        if (__atomic_load_n(&s_gcr.set[i].state, __ATOMIC_ACQUIRE) != GCR_DONE) continue;
+        if (best < 0 || (int32_t)(s_gcr.set[i].seq - s_gcr.set[best].seq) > 0) best = i;
+    }
+    return best;
+}
+
+/* Game thread: a set to write - not queued, not the newest finished
+ * one (it stays showable), not the one the present is reading. */
+static int gcr_claim(void) {
+    int newest = gcr_newest_done();
+    for (int i = 0; i < GCR_SETS; ++i) {
+        if (i == newest || i == s_gcr.queued) continue;
+        __atomic_store_n(&s_gcr.set[i].state, GCR_FREE, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&s_gcr.reading, __ATOMIC_SEQ_CST) == i) continue;
+        return i;
+    }
+    return -1;
+}
+
+/* Landscape (X, Y) on the 400x240 LCD -> the rotated target's clip
+ * space: clip (1 - 2Y/240, 2X/400 - 1), so the output transfer lands
+ * landscape column X at framebuffer column X (test-g3 checks it). */
+static inline void gc_clip(float x, float y, float *cx, float *cy) {
+    *cx = 1.0f - 2.0f * y / GCR_FB_W;
+    *cy = 2.0f * x / GCR_FB_H - 1.0f;
+}
+
+/* The frame's vertices: its quads scaled into the native centre, then
+ * the 3D layer's quad. */
+static void gc_build_vertices(const GcFrame *frame) {
+    float *v = s_gc.verts;
+    const float scale = 1.25f, edge = 1.0f / 16.0f, bias = 0.1f / GC_ATLAS_DIM;
+    for (unsigned q = 0; q < frame->count; ++q) {
+        const GcQuad *quad = &frame->quads[q];
+        float u0, u1, t0, t1;
+        gc_quad_uv(quad, &u0, &u1, &t0, &t1);
+        /* The sampling point runs 0.1 DS pixel ahead along each axis
+         * in DS order; for a flipped quad that is backwards in s or t. */
+        float du = quad->hflip ? -bias : bias, dt = quad->vflip ? -bias : bias;
+        /* Corners at the scaled DS edges minus 1/16 pixel; the texture
+         * coordinate there is the DS position at that point (+0.1):
+         * -1/16 pixel is -0.05 DS pixel, so the corner samples the
+         * tile edge + 0.05 DS pixel along the quad's direction. */
+        float shift = (edge / scale) / GC_ATLAS_DIM;
+        float su = quad->hflip ? shift : -shift, st = quad->vflip ? shift : -shift;
+        float X0 = 40.0f + scale * quad->x - edge, X1 = X0 + 8.0f * scale;
+        float Y0 = scale * quad->y - edge, Y1 = Y0 + 8.0f * scale;
+        float a0 = u0 + su + du, a1 = u1 + su + du, b0 = t0 + st + dt, b1 = t1 + st + dt;
+        float c[4][2];
+        gc_clip(X0, Y0, &c[0][0], &c[0][1]);
+        gc_clip(X1, Y0, &c[1][0], &c[1][1]);
+        gc_clip(X0, Y1, &c[2][0], &c[2][1]);
+        gc_clip(X1, Y1, &c[3][0], &c[3][1]);
+        const float corner[6][4] = {
+            {c[0][0], c[0][1], a0, b0}, {c[1][0], c[1][1], a1, b0}, {c[2][0], c[2][1], a0, b1},
+            {c[2][0], c[2][1], a0, b1}, {c[1][0], c[1][1], a1, b0}, {c[3][0], c[3][1], a1, b1},
+        };
+        memcpy(v, corner, sizeof corner);
+        v += 24;
+    }
+    /* The 3D layer: rendered into the held texture with a 400x240
+     * viewport at the window origin, so it fills t in [0, 240/256]
+     * (memory starts at high t; window row y is texture row y);
+     * native row Y is window row Y (test-g3 checks it). */
+    {
+        float c[4][2];
+        gc_clip(0.0f, 0.0f, &c[0][0], &c[0][1]);
+        gc_clip(400.0f, 0.0f, &c[1][0], &c[1][1]);
+        gc_clip(0.0f, 240.0f, &c[2][0], &c[2][1]);
+        gc_clip(400.0f, 240.0f, &c[3][0], &c[3][1]);
+        const float s1 = 400.0f / GC_HELD_W;
+        const float tTop = 0.0f, tBot = (float)LCD_HEIGHT / GC_HELD_H;
+        const float corner[6][4] = {
+            {c[0][0], c[0][1], 0.0f, tTop}, {c[1][0], c[1][1], s1, tTop}, {c[2][0], c[2][1], 0.0f, tBot},
+            {c[2][0], c[2][1], 0.0f, tBot}, {c[1][0], c[1][1], s1, tTop}, {c[3][0], c[3][1], s1, tBot},
+        };
+        memcpy(v, corner, sizeof corner);
+    }
+    GSPGPU_FlushDataCache(s_gc.verts, (frame->count + 1) * 6 * 4 * sizeof(float));
+}
+
+/* Inside an open frame, after the 3D layer is in the held texture
+ * (emit_eye drew this frame's layer there, or a reused 3D frame
+ * re-composes over the last one). Queues the set claimed when the
+ * frame was taken (or claims one). */
+static bool gc_emit(const GcFrame *frame) {
+    int set = s_gcr.claimed >= 0 ? s_gcr.claimed : gcr_claim();
+    s_gcr.claimed = -1;
+    if (set < 0) return false;
+    s_gcr.set[set].bright = frame->bright;
+    gc_fill_atlas(&frame->atlas);
+    gc_build_vertices(frame);
+    C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_COLOR, gc_rgba(frame->backdrop, true), 0);
+    C3D_FrameDrawOn(s_gcr.target);
+    C3D_SetViewport(0, 0, GCR_FB_W, GCR_FB_H);
+    gc_bind_pass_state();
+    /* The DS picture occupies the 320 centre columns: landscape X in
+     * [40, 360) is target row 399 - X, rows [40, 360). */
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+    C3D_TexBind(0, &s_gc.atlas);
+    if (frame->backCount) C3D_DrawArrays(GPU_TRIANGLES, 0, frame->backCount * 6);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_TexBind(0, &s_gcr.held);
+    /* compose_engine: a 3D pixel shows when its alpha is above 3 (the
+     * readback's validity bit), "over" the layers behind it with its
+     * premultiplied colour. */
+    C3D_AlphaTest(true, GPU_GREATER, 3);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, 6);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    if (frame->count > frame->backCount) {
+        C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+        C3D_TexBind(0, &s_gc.atlas);
+        C3D_DrawArrays(GPU_TRIANGLES, frame->backCount * 6, (frame->count - frame->backCount) * 6);
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    }
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer((u32 *)s_gcr.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
+                       (u32 *)s_gcr.set[set].out, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
+                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
+    s_gcr.set[set].seq = ++s_gcr.seq;
+    __atomic_store_n(&s_gcr.set[set].state, GCR_QUEUED, __ATOMIC_RELEASE);
+    s_gcr.queued = set;
+    ++s_gcr.emitted;
+    return true;
+}
+
+void PbW2_PicaArmGc(const GcFrame *frame) {
+    s_gcr.armed = frame;
+}
+
+bool PbW2_PicaTakeGcFinish(void) {
+    bool gc = s_gcr.lastFinishGc;
+    s_gcr.lastFinishGc = false;
+    return gc;
+}
+
+/* PbW2_PicaFinish's stage-2 decision, before its FrameBegin: the armed
+ * frame is taken only for a native frame with the lane allocated and
+ * no set already riding an unfenced frame. */
+static const GcFrame *gc_take_armed(bool native) {
+    const GcFrame *frame = s_gcr.armed;
+    s_gcr.armed = NULL;
+    if (!frame || !native) return NULL;
+    if (!gcr_ensure()) {
+        ++s_gcr.refused;
+        return NULL;
+    }
+    /* The set is chosen now: once the 3D layer is drawn into the held
+     * texture, the frame has no readback to fall back on. */
+    s_gcr.claimed = gcr_claim();
+    if (s_gcr.claimed < 0) {
+        ++s_gcr.refused;
+        return NULL;
+    }
+    return frame;
+}
+
+bool PbW2_PicaGcRecompose(const GcFrame *frame) {
+    if (s_gcr.ready != 1 || s_pending.active || s_pairStage.staged) return false;
+    if (!C3D_FrameBegin(0)) return false;
+    gp_fenced();
+    bool ok = gc_emit(frame);
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    if (ok) ++s_gcr.recomposed;
+    return ok;
+}
+
+int PbW2_GcNewestDone(uint32_t *seq) {
+    if (__atomic_load_n(&s_gcr.ready, __ATOMIC_ACQUIRE) != 1) return -1;
+    int set = gcr_newest_done();
+    if (set >= 0) *seq = s_gcr.set[set].seq;
+    return set;
+}
+
+const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
+    if (set < 0 || set >= GCR_SETS) return NULL;
+    __atomic_store_n(&s_gcr.reading, set, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_gcr.set[set].state, __ATOMIC_SEQ_CST) != GCR_DONE || s_gcr.set[set].seq != seq) {
+        __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    GSPGPU_InvalidateDataCache(s_gcr.set[set].out, GCR_FB_W * GCR_FB_H * sizeof(u16));
+    return s_gcr.set[set].out;
+}
+
+uint16_t PbW2_GcBright(int set) {
+    return set >= 0 && set < GCR_SETS ? s_gcr.set[set].bright : 0;
+}
+
+void PbW2_GcRelease(void) {
+    __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
+}
+
+void PbW2_GcCounters(unsigned *emitted, unsigned *fenced, unsigned *recomposed, unsigned *refused) {
+    *emitted = s_gcr.emitted;
+    *fenced = s_gcr.fenced;
+    *recomposed = s_gcr.recomposed;
+    *refused = s_gcr.refused;
+}
+
+#ifdef PBW2_G3_SELFCHECK
+/* test-g3 failure evidence: the held 3D texture and the 3D target. */
+void PbW2_GcDebugBuffers(const void **held, const void **target3d) {
+    *held = s_gcr.heldInit ? s_gcr.held.data : NULL;
+    *target3d = s_wideTarget ? s_wideTarget->frameBuf.colorBuf : NULL;
+}
+#endif
