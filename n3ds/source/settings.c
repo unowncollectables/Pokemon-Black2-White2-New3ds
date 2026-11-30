@@ -219,6 +219,9 @@ static const RowDef s_debugRows[] = {
     { "Config store", NULL, NULL, 0, ROW_READONLY, ROW_SPECIAL_NONE, "The file that stores the game port preferences." },
     { "Config file reads", NULL, NULL, 0, ROW_READONLY, ROW_SPECIAL_NONE, "Count the times the config store has read its file." },
     { "Display flags", NULL, NULL, 0, ROW_READONLY, ROW_SPECIAL_NONE, "Show the display bit mask currently in use." },
+    /* grok/present-tiled-scaler: appended last so readonly_value's
+     * row indices (4, 5) are untouched. */
+    { "Tiled sharp scaler", "present_tiled", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster sharp-pixel upscale, same picture. Off uses the old per-column loop." },
 };
 
 static const RowDef *tab_def(unsigned tab, unsigned *count) {
