@@ -692,6 +692,11 @@ static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
         u8 *alpha = (native ? nativeAlpha : centreAlpha) + y * outputWidth;
         u16 *dst = output + y * outputWidth;
         for (unsigned x = 0; x < outputWidth; x += 8) {
+            /* Stream ahead within the row: the readback was just
+             * invalidated, so every line comes from FCRAM. 8 pixels
+             * are one 32-byte line; ask for the line 256 bytes ahead
+             * (a hint only: the output is unchanged). */
+            __builtin_prefetch(src + x + 64, 0, 0);
             for (unsigned j = 0; j < 8; ++j) {
                 u32 rgba = src[x + j];
                 alpha[x + j] = rgba & 255;

@@ -24,6 +24,7 @@
 
 #ifdef PBW2_N3DS
 #include "fs_prefetch.h"
+#include "btl_prof.h"
 #include "g3_raster.h"
 #include "host.h"
 #include "log.h"
@@ -78,8 +79,10 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
      * the frame that just ended. */
     u32 frameFillCount = 0, frameFillUsec = 0;
     PbW2_FsTakeFrameFillStats(&frameFillCount, &frameFillUsec);
+    static PbW2_G3ProfCounters gxSnap;
     if (!profile.samples) {
         profile.start = start;
+        gxSnap = PbW2_G3Prof;
     }
     profile.update += updateEnd - start;
     profile.submit += swapEnd - updateEnd;
@@ -112,6 +115,19 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                  (unsigned)(OS_TicksToMicroSeconds(profile.transfers) / profile.samples),
                  (unsigned)(OS_TicksToMicroSeconds(profile.render) / profile.samples),
                  fillCount, fillUsec / 1000);
+        /* GX share of the same window (grok/field-perf): the time
+         * inside the 3D FIFO decoder (part of update=) and the
+         * geometry it produced, per main-loop frame. The field had no
+         * split of update= at all. Counter reads only. */
+        {
+            const PbW2_G3ProfCounters *now = &PbW2_G3Prof;
+            unsigned n = profile.samples;
+            Log_Line("PERF2", "gx per frame: fifo us=%u sends=%u words=%u vtx=%u tris in=%u gpu=%u cpu=%u",
+                     (unsigned)((now->fifoTicks - gxSnap.fifoTicks) / 268ull / n), /* ARM11 ticks, ~268/us */
+                     (now->fifoCalls - gxSnap.fifoCalls) / n, (now->fifoWords - gxSnap.fifoWords) / n,
+                     (now->vertices - gxSnap.vertices) / n, (now->trisIn - gxSnap.trisIn) / n,
+                     (now->trisGpu - gxSnap.trisGpu) / n, (now->trisCpu - gxSnap.trisCpu) / n);
+        }
         /* One autopsy line per window, only when the worst frame
          * materially blew the frame budget: the cadence is two
          * VBlank edges (33.3 ms), so 50 ms means the frame slipped a
