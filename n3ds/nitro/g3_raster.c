@@ -12,6 +12,7 @@
 #endif
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 enum { WIDTH = 256, HEIGHT = 192, PIXELS = WIDTH * HEIGHT, WIDE_WIDTH = 320, MAX_PIXELS = WIDE_WIDTH * HEIGHT };
@@ -1667,6 +1668,22 @@ static float repeat_shift(float a, float b, float c, float period) {
     return min < 0.0f ? ceilf(-min / period) * period : 0.0f;
 }
 
+/* Refused-frame reason for the [GPU] refusal log (g3_pica.h codes).
+ * Content refusals are named here; PICA-side failures take the code
+ * the PICA call recorded, falling back to the given default. */
+static int s_refuseReason;
+
+static bool refuse(int reason) {
+    s_refuseReason = reason;
+    return false;
+}
+
+static bool refuse_pica(int fallback) {
+    int reason = PbW2_PicaTakeRefusal();
+    s_refuseReason = reason != PBW2_GPU_REFUSE_NONE ? reason : fallback;
+    return false;
+}
+
 /* One eye's PICA render of the current batch into target (a drawing
  * buffer's colour array). The batch holds the reference (unshifted)
  * geometry; the right eye adds each vertex's stored parallax shift
@@ -1679,7 +1696,8 @@ static float repeat_shift(float a, float b, float c, float period) {
  * eye, whose finish submits the staged pair as one pending unit. */
 static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *textures, bool wBuffer,
                                  float depthScale, float clearDepth, bool trace, int pairRole) {
-    if (pairRole == 2 ? !PbW2_PicaBeginPairRight(s_alphaRef) : !PbW2_PicaBegin(s_alphaRef)) return false;
+    if (pairRole == 2 ? !PbW2_PicaBeginPairRight(s_alphaRef) : !PbW2_PicaBegin(s_alphaRef))
+        return refuse_pica(pairRole ? PBW2_GPU_REFUSE_PAIR : PBW2_GPU_REFUSE_DISABLED);
     int gpuSlots[GPU_TEXTURES_MAX];
     float invWidth[GPU_TEXTURES_MAX], invHeight[GPU_TEXTURES_MAX];
     unsigned formats = 0, textured = 0, blank = 0;
@@ -1692,7 +1710,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         if (tex->format) {
             PicaTexture image = {tex->width, tex->height, tex->param, tex, gpu_texel, textures[i], gpu_bulk_convert};
             gpuSlots[i] = PbW2_PicaUpload(&image);
-            if (gpuSlots[i] < 0) return false;
+            if (gpuSlots[i] < 0) return refuse_pica(PBW2_GPU_REFUSE_UPLOAD_LINEAR);
             if (trace) {
                 formats |= 1u << tex->format;
                 ++textured;
@@ -1744,15 +1762,16 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         if (textured_decal(tex, polygon)) {
             /* PICA interpolation agrees at the endpoints. Fractional GX decals
              * need the software path for their fixed-point color rounding. */
-            if (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL) return false;
+            if (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL) return refuse(PBW2_GPU_REFUSE_DECAL_FRACTIONAL);
             if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, true, alpha < 31 ? translucentId : 0,
-                                   alpha == 31 || translucentDepth)) return false;
+                                   alpha == 31 || translucentDepth)) return refuse_pica(PBW2_GPU_REFUSE_ARENA);
             continue;
         }
         if (!textureAlpha) continue;
         /* GX truncates the product in five bits. An active alpha test
          * needs the software result if both factors can be fractional. */
-        if (s_alphaTest && alpha < 31 && (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL)) return false;
+        if (s_alphaTest && alpha < 31 && (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL))
+            return refuse(PBW2_GPU_REFUSE_ALPHATEST_FRACTIONAL);
         bool blend = alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL);
         if (alpha == 31 &&
             textureAlpha == (PICA_TEX_ALPHA_OPAQUE | PICA_TEX_ALPHA_FRACTIONAL)) {
@@ -1760,10 +1779,11 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
              * full-alpha pixels and resets their stencil even if they drew
              * in the first pass. */
             if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, false, translucentId, translucentDepth)
-                || !PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_OPAQUE, false, 0, true)) return false;
+                || !PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_OPAQUE, false, 0, true))
+                return refuse_pica(PBW2_GPU_REFUSE_ARENA);
         } else if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, false, blend ? translucentId : 0,
                                      !blend || translucentDepth)) {
-            return false;
+            return refuse_pica(PBW2_GPU_REFUSE_ARENA);
         }
     }
     u32 clear = s_clearColor;
@@ -1798,9 +1818,9 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
                  s_sceneSwaps + 1, s_gpuCount, textured, s_gpuMaterialCount, blank, formats, s_width,
                  s_nativeFrame ? " native" : "");
     }
-    if (pairRole == 1) return PbW2_PicaStagePairLeft(color, clearDepth, target);
-    if (pairRole == 2) return PbW2_PicaFinishPairRight(color, clearDepth, target);
-    return PbW2_PicaFinish(color, clearDepth, target);
+    if (pairRole == 1) return PbW2_PicaStagePairLeft(color, clearDepth, target) || refuse(PBW2_GPU_REFUSE_PAIR);
+    if (pairRole == 2) return PbW2_PicaFinishPairRight(color, clearDepth, target) || refuse(PBW2_GPU_REFUSE_PAIR);
+    return PbW2_PicaFinish(color, clearDepth, target) || refuse_pica(PBW2_GPU_REFUSE_FRAME_BEGIN);
 }
 
 /* Log names for the pair-async refusal codes (g3_pica.h), indexed
@@ -1816,6 +1836,8 @@ static const char *pair_fail_name(int reason) {
 }
 
 static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
+    s_refuseReason = PBW2_GPU_REFUSE_NONE;
+    (void)PbW2_PicaTakeRefusal(); /* drain a stale record */
     if (!s_gpuCount) return false;
     PicaTextureKey textures[GPU_TEXTURES_MAX] = {0};
     /* Stereo frames render both eyes at DS resolution into the two
@@ -1847,7 +1869,8 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
             /* Outside a queued VBlank swap, keep submission-time inputs. */
             for (unsigned bank = 0; bank < 7; ++bank) {
                 if ((tex->key.banks & (4u << (4 * bank))) &&
-                    tex->key.revision[bank] != PbW2_VramBankRevision(bank)) return false;
+                    tex->key.revision[bank] != PbW2_VramBankRevision(bank))
+                    return refuse(PBW2_GPU_REFUSE_VRAM_CHANGED);
             }
         }
         textures[i] = texture_cache_key(tex, i);
@@ -2323,6 +2346,74 @@ static u16 lit_color(const s16 xyz[3], const MtxFx44 *matrix) {
     return color;
 }
 
+#ifdef PBW2_GPU_GEOMETRY
+/* Always-on refusal diagnostics (grok/battle-fallback-fix). The old
+ * "software geometry fallback" line fires once per boot and names no
+ * reason, and the PICA upload/eviction window line only prints on GPU
+ * frames, so a session that fell to software for good went silent.
+ * Each reason's first refusal is logged with the frame's state; while
+ * refusals continue, a summary of the counts is logged at most every
+ * four seconds (and once more when GPU frames resume). */
+static void log_refusal_summary(bool resumed);
+static unsigned s_refuseCounts[PBW2_GPU_REFUSE_COUNT], s_refuseWindowTotal, s_refuseSeen;
+static u64 s_refuseWindowStart;
+#define REFUSE_TICKS_PER_SECOND 268111856ull /* ARM11 system tick, as report_geometry_rate */
+extern u64 svcGetSystemTick(void);
+
+static const char *refuse_name(int reason) {
+    static const char *const names[PBW2_GPU_REFUSE_COUNT] = {
+        "unknown", "upload-size", "upload-slots", "upload-budget", "upload-linear",
+        "no-batches", "wide-alloc", "pending-fence", "frame-begin", "pica-disabled",
+        "arena", "decal-fractional", "alphatest-fractional", "vram-changed", "stereo-pair",
+    };
+    if (reason < 0 || reason >= PBW2_GPU_REFUSE_COUNT) reason = 0;
+    return names[reason];
+}
+
+static void note_refusal(int reason) {
+    if (reason < 0 || reason >= PBW2_GPU_REFUSE_COUNT) reason = PBW2_GPU_REFUSE_NONE;
+    ++s_refuseCounts[reason];
+    ++s_refuseWindowTotal;
+    u64 now = svcGetSystemTick();
+    if (!s_refuseWindowStart) s_refuseWindowStart = now;
+    if (!(s_refuseSeen & (1u << reason))) {
+        s_refuseSeen |= 1u << reason;
+        unsigned cacheKiB, linearKiB, uploadFails, linearEvictions;
+        PbW2_PicaMemoryStats(&cacheKiB, &linearKiB, &uploadFails, &linearEvictions);
+        Log_Line("GPU", "gpu frame refused: %s (first time; capture=%d alphaTest=%d width=%u tris=%u materials=%u; "
+                        "texture cache %u KiB, linear free %u KiB, upload fails %u, linear-retry evictions %u); "
+                        "this frame draws in software, the next frame retries the GPU",
+                 refuse_name(reason), s_frameCapture ? 1 : 0, s_alphaTest ? 1 : 0, s_width, s_gpuCount,
+                 s_gpuMaterialCount, cacheKiB, linearKiB, uploadFails, linearEvictions);
+    }
+    if (now - s_refuseWindowStart >= REFUSE_TICKS_PER_SECOND * 4) log_refusal_summary(false);
+}
+
+static void log_refusal_summary(bool resumed) {
+    if (!s_refuseWindowTotal) return;
+    char counts[256];
+    size_t used = 0;
+    counts[0] = 0;
+    for (int i = 0; i < PBW2_GPU_REFUSE_COUNT && used < sizeof counts; ++i) {
+        if (!s_refuseCounts[i]) continue;
+        int n = snprintf(counts + used, sizeof counts - used, "%s%s=%u", used ? " " : "", refuse_name(i),
+                         s_refuseCounts[i]);
+        if (n < 0) break;
+        used += (size_t)n;
+    }
+    unsigned cacheKiB, linearKiB, uploadFails, linearEvictions;
+    PbW2_PicaMemoryStats(&cacheKiB, &linearKiB, &uploadFails, &linearEvictions);
+    Log_Line("GPU", "gpu frame refusals: %u in %u ms (%s); texture cache %u KiB, linear free %u KiB, "
+                    "upload fails %u, linear-retry evictions %u%s",
+             s_refuseWindowTotal,
+             (unsigned)((svcGetSystemTick() - s_refuseWindowStart) * 1000ull / REFUSE_TICKS_PER_SECOND), counts,
+             cacheKiB, linearKiB, uploadFails, linearEvictions, resumed ? "; GPU frames resumed" : "");
+    memset(s_refuseCounts, 0, sizeof s_refuseCounts);
+    s_refuseWindowTotal = 0;
+    s_refuseWindowStart = 0;
+}
+#endif
+
 static void publish_swap(u32 flags, bool afterVBlank) {
 #ifndef PBW2_GPU_GEOMETRY
     (void)flags;
@@ -2371,10 +2462,14 @@ static void publish_swap(u32 flags, bool afterVBlank) {
         unlock_display();
     }
     if (s_gpuFrame && !render_with_pica(flags, afterVBlank)) {
-        if (s_gpuCount) report_gpu_fallback(GPU_FALLBACK_BATCH, "batch requires software rendering");
+        if (s_gpuCount) {
+            report_gpu_fallback(GPU_FALLBACK_BATCH, "batch requires software rendering");
+            note_refusal(s_refuseReason);
+        }
         s_wBuffer = (flags & (GX_BUFFERMODE_W << 1)) != 0;
         replay_on_cpu();
     }
+    if (s_gpuFrame && s_refuseWindowTotal) log_refusal_summary(true);
     if (!s_gpuFrame) {
 #endif
         apply_edge_colors();

@@ -128,6 +128,38 @@ enum {
     PBW2_PAIR_FAIL_COUNT
 };
 int PbW2_PicaPairFail(void);
+
+/* Why the GPU path refused a whole frame (grok/battle-fallback-fix).
+ * Run 28 and Run 29 both fell to the software rasterizer for the rest
+ * of the battle (fallback 0x20, ~5 fps) with no reason logged. The
+ * PICA side records the step that failed in its last call; the raster
+ * adds its own content refusals and logs the counts ([GPU] gpu frame
+ * refused / refusals). Codes are stable log vocabulary. */
+enum {
+    PBW2_GPU_REFUSE_NONE = 0,
+    PBW2_GPU_REFUSE_UPLOAD_SIZE,      /* texture wider/taller than 1024 or over the whole budget */
+    PBW2_GPU_REFUSE_UPLOAD_SLOTS,     /* every cache slot referenced this frame */
+    PBW2_GPU_REFUSE_UPLOAD_BUDGET,    /* this frame's textures alone exceed the cache budget */
+    PBW2_GPU_REFUSE_UPLOAD_LINEAR,    /* C3D_TexInit: no linear memory even after evicting */
+    PBW2_GPU_REFUSE_NO_BATCHES,       /* nothing visible reached the GPU batch list */
+    PBW2_GPU_REFUSE_WIDE_ALLOC,       /* wide target/readback allocation failed */
+    PBW2_GPU_REFUSE_PENDING,          /* previous async frame's fence did not complete */
+    PBW2_GPU_REFUSE_FRAME_BEGIN,      /* C3D_FrameBegin refused */
+    PBW2_GPU_REFUSE_DISABLED,         /* PICA not ready */
+    PBW2_GPU_REFUSE_ARENA,            /* vertex/batch arena full */
+    PBW2_GPU_REFUSE_DECAL_FRACTIONAL, /* textured decal with fractional texel alpha */
+    PBW2_GPU_REFUSE_ALPHATEST_FRACTIONAL, /* alpha test + translucent polygon + fractional texel alpha */
+    PBW2_GPU_REFUSE_VRAM_CHANGED,     /* texture VRAM changed between submission and an immediate swap */
+    PBW2_GPU_REFUSE_PAIR,             /* stereo pair stage/finish (other) */
+    PBW2_GPU_REFUSE_COUNT
+};
+/* Returns and clears the PICA side's last refusal code. */
+int PbW2_PicaTakeRefusal(void);
+/* Texture cache size, linear heap free space, cumulative upload
+ * failures and the number of extra evictions the linear-memory retry
+ * made (all for the refusal log line). */
+void PbW2_PicaMemoryStats(unsigned *cacheKiB, unsigned *linearFreeKiB, unsigned *uploadFails,
+                          unsigned *linearEvictions);
 bool PbW2_PicaResolvedPair(void);
 const uint16_t *PbW2_PicaResolvedCentreRight(void);
 /* Forces the next PbW2_PicaFinish to run synchronously (DS capture
