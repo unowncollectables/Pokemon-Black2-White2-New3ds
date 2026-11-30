@@ -102,6 +102,27 @@ static u32 reg32(const u8 *regs, unsigned off) {
     return v;
 }
 
+/* Alpha blending the GPU pass draws (grok/mega-perf-9): one BG among
+ * BG1..BG3 as the only shown first target, not itself a second target,
+ * and BG0 (the 3D layer) not a first target. (OBJs as a first target
+ * change nothing: compose_engine blends only semi-transparent OBJs,
+ * which classify keeps on the CPU.) Then every blended pixel is that layer's over the
+ * raw colour beneath it, exactly compose_engine's rule; the stencil
+ * pass reproduces it. Returns the first-target BG (1..3), 0 when the
+ * effect changes nothing (no shown first target, or no second target),
+ * -1 when the GPU pass cannot draw it. */
+static int alpha_plan(u32 dc, u16 bldcnt) {
+    if ((bldcnt & REG_G2_BLDCNT_EFFECT_MASK) != REG_G2_BLDCNT_EFFECT_ALPHA) return 0;
+    unsigned first = bldcnt & 0x3f, second = (bldcnt >> 8) & 0x3f;
+    if (!first || !second) return 0; /* compose_engine's layerAlpha is off */
+    if (first & 0x01) return -1;
+    unsigned shown = first & 0x0e & ((dc >> 8) & 15);
+    if (!shown) return 0;
+    if (shown & (shown - 1)) return -1;
+    if (shown & second) return -1;
+    return shown == 2 ? 1 : shown == 4 ? 2 : 3;
+}
+
 static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d) {
     unsigned vetoes = 0;
     u32 dc = reg32(regs, 0);
@@ -125,8 +146,9 @@ static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d
     unsigned effect = bldcnt & REG_G2_BLDCNT_EFFECT_MASK;
     bool brightnessActs = (effect == REG_G2_BLDCNT_EFFECT_INCREASE || effect == REG_G2_BLDCNT_EFFECT_DECREASE) &&
                           (bldcnt & 0x3f) && (reg16(regs, 0x54) & 31);
-    bool alphaActs = effect == REG_G2_BLDCNT_EFFECT_ALPHA &&
-                     (((bldcnt & 0x3f) && (bldcnt & 0x3f00)) || (bldcnt & 0x0101));
+    /* Alpha: since mega-perf-9 the GPU pass blends one first-target BG
+     * over second targets (alpha_plan); the rest stays on the CPU. */
+    bool alphaActs = alpha_plan(dc, bldcnt) < 0;
     if (brightnessActs || alphaActs) vetoes |= 1u << VETO_EFFECT;
     u16 bright = reg16(regs, 0x6c);
     if ((bright & 0xc000) && (bright & 31)) vetoes |= 1u << VETO_MASTER_BRIGHT;
@@ -209,10 +231,11 @@ static bool s_presentAllowed, s_presentSharpText;
 
 enum {
     WHY_LEVEL, WHY_PRESENT, WHY_BLANK, WHY_ROUTE, WHY_NO3D, WHY_SUBSET, WHY_NOT_TEXT, WHY_FULL, WHY_TEXT,
-    WHY_COUNT,
+    WHY_BLEND, WHY_COUNT,
 };
 static const char *const kWhyNames[WHY_COUNT] = {
     "level", "present", "blank", "bottom-lcd", "no-3d", "subset", "non-text-bg", "atlas-full", "sharp-text",
+    "blend-unavailable",
 };
 static struct {
     unsigned asked, built, why[WHY_COUNT];
@@ -284,6 +307,20 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     GcAtlas *atlas = &frame->atlas;
     PbW2_GcAtlasReset(atlas);
     frame->count = frame->backCount = 0;
+    u16 bldcnt = reg16(regs, 0x50);
+    int blendBg = alpha_plan(dc, bldcnt);
+    if (blendBg > 0 && !PbW2_PicaGcCanBlend()) return build_fail(WHY_BLEND);
+    unsigned second = (bldcnt >> 8) & 0x3f;
+    frame->blend = blendBg > 0;
+    frame->runCount = 0;
+    if (frame->blend) {
+        u16 alpha = reg16(regs, 0x52);
+        unsigned eva = alpha & 31, evb = (alpha >> 8) & 31;
+        frame->eva = (u8)(eva > 16 ? 16 : eva);
+        frame->evb = (u8)(evb > 16 ? 16 : evb);
+        frame->backdropSecond = (second >> 5) & 1;
+        frame->bg0Second = second & 1;
+    }
     static GcObjScene objects;
     bool haveObjs = oam && PbW2_ComposeObjSource(regs, 0, &objects);
     for (int pri = 3; pri >= 0; --pri) {
@@ -299,12 +336,26 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
             int n = PbW2_GcBuildTextBg(&layer, atlas, frame->quads + frame->count, GC_FRAME_QUADS - frame->count);
             if (n < 0) return build_fail(WHY_FULL);
             if (atlas->text) return build_fail(WHY_TEXT);
+            if (n && frame->runCount < sizeof frame->runs / sizeof frame->runs[0]) {
+                frame->runs[frame->runCount].start = (u16)frame->count;
+                frame->runs[frame->runCount].count = (u16)n;
+                frame->runs[frame->runCount].second = (second >> bg) & 1;
+                frame->runs[frame->runCount].first = bg == blendBg;
+                ++frame->runCount;
+            }
             frame->count += (unsigned)n;
         }
         if (haveObjs) {
             int n = PbW2_GcBuildObjs(&objects, (unsigned)pri, atlas, frame->quads + frame->count,
                                      GC_FRAME_QUADS - frame->count);
             if (n < 0) return build_fail(WHY_FULL);
+            if (n && frame->runCount < sizeof frame->runs / sizeof frame->runs[0]) {
+                frame->runs[frame->runCount].start = (u16)frame->count;
+                frame->runs[frame->runCount].count = (u16)n;
+                frame->runs[frame->runCount].second = (second >> 4) & 1;
+                frame->runs[frame->runCount].first = 0;
+                ++frame->runCount;
+            }
             frame->count += (unsigned)n;
         }
     }

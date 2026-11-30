@@ -458,6 +458,32 @@ The run boots with `gpu_compose` 0 and `readback_split` 0. Both are switched on 
 - Sharp text stays native under a no-op armed effect. A glyph the effect blends onto the backdrop loses its native stamp and has the DS blend colour.
 - **Mutation:** restoring the old `bg0Alpha` term fails the check ("0x1b44 dropped the native top").
 
+## Mega-perf-9: GPU 2D alpha blends, exit crash fix (grok/mega-perf-9)
+
+### Run 35 crash.dmp (battery fell out mid-run)
+- Luma3DS ARM11 dump, process "Black 2": **data abort** (type 3), DFSR 0x805 (translation fault, write), fault address `0x0800b454` = sp - 4 (sp `0x0800b458`).
+- PC `0x00668dd0` = libctru `syncArbitrateAddress` (`push {lr}`, the first stack write); LR `0x00670628` = libctru `gspEventThreadMain` (`gspgpu.c:395`). The 96 code bytes in the dump match the 8a14530b38 ELF exactly.
+- **Real code path, not random power-loss corruption.** The unparked exit path (game thread never parked: HOME/power/shutdown while the GSP is starved) skips `gfxExit` to avoid its vblank wait, which also skipped `gspExit`. libctru's GSP event thread kept running while `__libctru_exit` released the heap its stack lives in; the next GSP interrupt woke it on unmapped memory. The battery dropping out most likely started the system shutdown that took this exit path (the logger had already closed, so the log ends "clean").
+- **Fix:** that path now calls `gspExit()` (it wakes the event thread with its own signal and joins it; no vblank or GX wait), bracketed by exit milestones. `gfxExit` stays skipped.
+
+### GPU compositor DRAW: real 2D alpha blends
+- **Gate (`alpha_plan`):** the alpha blends DRAW takes:
+  - Exactly one shown first-target BG among BG1-BG3, not also a second target.
+  - BG0 (3D) not a first target.
+  - This covers battle 0x3d42 (BG1 over BG0/BG2/BG3/OBJ/backdrop) and field 0x1b44 (BG2) / 0x1148 (BG3).
+  - Anything else still vetoes. Alpha with no shown first target or no second target is a no-op, as before.
+- **GPU pass:** per-layer runs carry "is a second target". The stencil (the held 3D target's depth/stencil buffer, borrowed after the 3D layer is done, cleared to the backdrop's flag) holds "top pixel is a second target":
+  - The first-target layer draws twice: over stencil 1 with `src*eva/16 + dst*evb/16` (constant blend factors), marking those pixels (INCR); then over stencil 0 plainly.
+  - Frames without an alpha blend use the old pass unchanged.
+- **CPU native top made to match:**
+  - A first-target BG pixel drawn straight over the 3D layer's level is now re-blended per native pixel over the native-resolution 3D (or over what was behind it where the native 3D is clear).
+  - Before, it copied the DS-resolution blend. The DS 256x192 composite is unchanged.
+- **Proof (test-g3 "GPU compose alpha blend vs CPU", Azahar):**
+  - 20 frames, including the literal 0x3d42: random second-target sets (incl. 3D, OBJ, backdrop), random EVA/EVB, BG1 in front of or behind the 3D layer, opaque and translucent 3D.
+  - All GPU-composed. 521,324 blended pixels; 194,827 differ by rounding, max 1 level. Every non-blended pixel is identical.
+  - All earlier GPU-compose checks still pass, and so does "Armed alpha keeps native top and sharp text".
+- **Not done this cycle:** window / OBJ-window clipped passes (windows still veto); brightness effects (BLDY>0; the field's 0x0081 has BG0 as the target, so it stays CPU anyway); further battle decode/vertex wins.
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.

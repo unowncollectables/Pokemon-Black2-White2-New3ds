@@ -263,6 +263,19 @@ static void Shutdown(void) {
          * Log_Close. */
         ExitMilestone("gfxExit SKIPPED (game side never parked; it waits on the "
                       "same starved vblank — OS reclaims GSP at process exit)");
+        /* Run 35 crash dump (Luma ARM11 data abort, PC in libctru's
+         * syncArbitrateAddress called from gspEventThreadMain, fault
+         * address = sp - 4 inside an unmapped page): skipping gfxExit
+         * also skipped gspExit, so libctru's GSP event thread stayed
+         * alive while __libctru_exit released the heap its stack lives
+         * in; the next GSP interrupt woke it on freed memory. Stop it
+         * here. gspExit wakes the thread with its own event signal (no
+         * vblank or GX wait) and joins it, then unmaps the shared
+         * memory and releases the session; bracketed so a hang would
+         * show in the log. gfxExit (and its vblank wait) stays skipped. */
+        ExitMilestone("gsp event thread stop begin");
+        gspExit();
+        ExitMilestone("gsp down (event thread joined before the heap is released)");
     }
     Log_Close();
     if (gameParked) gfxExit();
