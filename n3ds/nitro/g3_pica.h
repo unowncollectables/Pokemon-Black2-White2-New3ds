@@ -223,6 +223,9 @@ bool PbW2_PicaGcRecompose(const struct GcFrame *frame);
  * picture is 240x400 RGB5A1 in top-framebuffer layout. */
 int PbW2_GcNewestDone(uint32_t *seq);
 const uint16_t *PbW2_GcAcquire(int set, uint32_t seq);
+/* The MASTER_BRIGHT value the set's frame was built with (read after a
+ * successful acquire). */
+uint16_t PbW2_GcBright(int set);
 void PbW2_GcRelease(void);
 void PbW2_GcCounters(unsigned *emitted, unsigned *fenced, unsigned *recomposed, unsigned *refused);
 

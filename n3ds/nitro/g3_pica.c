@@ -1856,6 +1856,7 @@ static struct {
         u16 *out;
         int state;
         uint32_t seq;
+        u16 bright; /* the frame's MASTER_BRIGHT, for the present */
     } set[GCR_SETS];
     int queued;  /* set riding in the open or last unfenced frame */
     int reading; /* set the present thread is reading */
@@ -2231,6 +2232,7 @@ static bool gc_emit(const GcFrame *frame) {
     int set = s_gcr.claimed >= 0 ? s_gcr.claimed : gcr_claim();
     s_gcr.claimed = -1;
     if (set < 0) return false;
+    s_gcr.set[set].bright = frame->bright;
     gc_fill_atlas(&frame->atlas);
     gc_build_vertices(frame);
     C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_COLOR, gc_rgba(frame->backdrop, true), 0);
@@ -2327,6 +2329,10 @@ const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
     }
     GSPGPU_InvalidateDataCache(s_gcr.set[set].out, GCR_FB_W * GCR_FB_H * sizeof(u16));
     return s_gcr.set[set].out;
+}
+
+uint16_t PbW2_GcBright(int set) {
+    return set >= 0 && set < GCR_SETS ? s_gcr.set[set].bright : 0;
 }
 
 void PbW2_GcRelease(void) {

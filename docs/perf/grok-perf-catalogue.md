@@ -350,6 +350,25 @@ Run 33 (#46, DRAW on) showed DRAW never engaged in the field: 100% of the overla
 
 **Proof run (test-g3, Azahar):** see the PR. `PICA texture eviction re-init` FAIL is pre-existing on main.
 
+## Mega-perf-7: GPU compositor effects + master brightness, wide edge screens (grok/mega-perf-7)
+
+Run 33's census (overlay 80, main engine) names the DRAW vetoes after the translucent gate: mostly `effect` with BLDCNT 0x0081 or 0x0088 and BLDY 0, then 0x1b44 / 0x1148 (alpha), `bright` (fades), `window` / `obj-window`.
+
+**1. No-op colour effects compose on the GPU (exact).** `classify` (gpu_compose.c) now vetoes an effect only when `compose_engine` acts on it: brightness up/down with a non-zero BLDY factor (its `layerBrightness` / `bg0Brightness` terms), alpha with both target sets (`layerAlpha`) or with BG0 in either set (`bg0Alpha`). Anything else composes exactly as with no effect on the CPU, so the GPU picture needs nothing more. This covers the field's steady state (0x0081 / 0x0088 with BLDY 0: `effect=240` windows in Run 33). The census line counts the same way now.
+
+**2. Master brightness in DRAW (exact).** The frame records MASTER_BRIGHT (`GcFrame.bright`, carried by its output set); the present converts the GPU picture to RGB565 as before and then applies compose's own `apply_master_bright` (exported as `PbW2_MasterBright565`) to all 400x240 pixels, as compose applies it to the native top. Fades no longer drop DRAW frames back to the CPU.
+
+**Proof (test-g3 `GPU compose effects and master brightness vs CPU`, Azahar):** 24 random native frames, each with a random no-op effect (brighten/darken with BLDY 0 and random targets incl. BG0, alpha without a second set, alpha without a first set) and a random MASTER_BRIGHT (all four modes, factor 0-19, 13 of them active); half with translucent 3D. All 24 are GPU-composed and **equal the CPU native top in all 400x240 pixels**; in each state an acting effect (BG1 brightened, BLDY 1-16) is kept on the CPU (24/24).
+
+**Not handled, and why:**
+- *Alpha effects touching BG0* (0x1148: BG3 over BG0+OBJ; 0x1b44: BG2 over BG0/1/3/OBJ): the CPU compositor itself builds no native frame then (`bg0Alpha` turns the native handoff off), so there is no native picture for DRAW to equal; they need the native path to learn the effect first.
+- *Brightness effects with BLDY > 0 on layers other than BG0*: compose applies `apply_layer_brightness` to the 256-wide picture **after** the native top was built from it, so today's native top shows those layers unbrightened (a CPU-side gap worth fixing on its own). DRAW keeps such frames on the CPU rather than copy that.
+- *Windows / OBJ windows*: per-region layer masks; a scissor-per-region pass is possible (the 5:4 column map is monotonic, so region edges map to exact target columns) but not in this build.
+
+**3. Wide edge screens (`wide_field` on only).** `wide_layout.c` gives the default edge-extension table (each row's edge column repeats into the 32-px strips; the centre is untouched) to the screens Run 33's survey measured as uniform at both edges in every row of 60 frames: overlay 33 top and bottom, overlay 80 bottom, 162 bottom, 264 bottom (all with the main engine on top). Non-uniform screens (301 both, 74 bottom 29/37 rows, 162 top, 264 top) keep the centred picture: they need authored layout tables and their content is not established. With wide off, `apply_wide_layouts` returns before any table is looked at (unchanged). test-g3 `Wide edge layouts`: the five screens get the table and their 320x192 output equals the edge-extension reference; six other screens get none.
+
+**Battle decode/dispatch:** no exact cut is identifiable from Run 33's estimate alone (decode+dispatch is fifo minus the sampled classes, ~2,970 us in battle); left for a per-stage hardware split.
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.

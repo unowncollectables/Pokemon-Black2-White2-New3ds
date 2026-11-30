@@ -1055,6 +1055,15 @@ const u16 *PbW2_NativeTop(void) {
 
 static const u16 *s_gcTop;
 static u32 s_gcTopSeq;
+static u16 s_gcTopBright;
+
+u16 PbW2_ComposeGcTopBright(void) {
+    return s_gcTop ? s_gcTopBright : 0;
+}
+
+void PbW2_MasterBright565(u16 *fb, unsigned pixels, u16 reg) {
+    apply_master_bright(fb, pixels, reg);
+}
 
 const u16 *PbW2_ComposeGcTop(u32 *seq) {
     if (s_gcTop && seq) *seq = s_gcTopSeq;
@@ -1084,6 +1093,7 @@ static bool take_gc_top(void) {
         if (pic) {
             s_gcTop = pic;
             s_gcTopSeq = seq;
+            s_gcTopBright = PbW2_GcBright(set);
             return true;
         }
     }

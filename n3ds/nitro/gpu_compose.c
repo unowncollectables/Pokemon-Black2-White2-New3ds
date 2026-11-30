@@ -114,9 +114,20 @@ static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d
     if ((bgmode >= 1 && (bgOn & 8)) || (bgmode >= 2 && (bgOn & 4)) || bgmode == 6) vetoes |= 1u << VETO_BG_MODE;
     if (dc & 0x40000000u) vetoes |= 1u << VETO_EXT_PALETTE;
     if (dc & 0xe000u) vetoes |= 1u << VETO_WINDOW;
+    /* A colour effect vetoes only when compose_engine would act on it
+     * (grok/mega-perf-7). Its terms: brightness up/down needs a
+     * non-zero BLDY factor (layerBrightness / bg0Brightness); alpha
+     * acts on the layers when it has first and second targets
+     * (layerAlpha) and on the 3D layer when BG0 is either target
+     * (bg0Alpha). Anything else composes exactly as with no effect -
+     * the field's usual BLDCNT 0x0081 / 0x0088 with BLDY 0 included. */
     u16 bldcnt = reg16(regs, 0x50);
     unsigned effect = bldcnt & REG_G2_BLDCNT_EFFECT_MASK;
-    if (effect && (bldcnt & 0x3f)) vetoes |= 1u << VETO_EFFECT;
+    bool brightnessActs = (effect == REG_G2_BLDCNT_EFFECT_INCREASE || effect == REG_G2_BLDCNT_EFFECT_DECREASE) &&
+                          (bldcnt & 0x3f) && (reg16(regs, 0x54) & 31);
+    bool alphaActs = effect == REG_G2_BLDCNT_EFFECT_ALPHA &&
+                     (((bldcnt & 0x3f) && (bldcnt & 0x3f00)) || (bldcnt & 0x0101));
+    if (brightnessActs || alphaActs) vetoes |= 1u << VETO_EFFECT;
     u16 bright = reg16(regs, 0x6c);
     if ((bright & 0xc000) && (bright & 31)) vetoes |= 1u << VETO_MASTER_BRIGHT;
     if (reg16(regs, 0x4c)) {
@@ -265,7 +276,9 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     if (!(reg16(pbw2_io, 0x304) & 0x8000u)) return build_fail(WHY_ROUTE);
     const u16 *oam = (dc & 0x1000u) ? (const u16 *)PbW2_VramMap((void *)HW_OAM) : NULL;
     bool has3d;
-    if (classify(regs, 0, oam, &has3d)) return build_fail(WHY_SUBSET);
+    /* Master brightness is applied to the finished GPU picture by the
+     * present, with compose's own function (PbW2_MasterBright565). */
+    if (classify(regs, 0, oam, &has3d) & ~(1u << VETO_MASTER_BRIGHT)) return build_fail(WHY_SUBSET);
     if (!has3d) return build_fail(WHY_NO3D);
     bool sharpText = __atomic_load_n(&s_presentSharpText, __ATOMIC_RELAXED);
     GcAtlas *atlas = &frame->atlas;
@@ -298,6 +311,7 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     const u16 *palette = (const u16 *)PbW2_VramMap((void *)HW_BG_PLTT);
     u16 c = palette[0];
     frame->backdrop = (u16)(((c & 31) << 11) | (((c >> 5) & 31) << 6) | ((c >> 10) & 31));
+    frame->bright = reg16(regs, 0x6c);
     s_draw.buildTicks += svcGetSystemTick() - start;
     ++s_draw.built;
     draw_window();
