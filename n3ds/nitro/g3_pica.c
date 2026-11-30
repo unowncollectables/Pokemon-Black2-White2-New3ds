@@ -17,6 +17,9 @@ enum { WIDTH = 256, HEIGHT = 192, LCD_WIDTH = 400, LCD_HEIGHT = 240, VERTICES = 
  * failure is counted there, so the hardware log itself verdicts
  * whether the heap sustains this budget. */
 enum { TEXTURE_CACHE_BYTES = 16 * 1024 * 1024 };
+/* Linear memory the texture cache leaves free for everyone else (see
+ * PbW2_PicaUpload). Same margin as the gpu_present budget gate. */
+enum { LINEAR_HEADROOM = 1024 * 1024 };
 
 extern const u8 _binary_g3_pass_shbin_start[], _binary_g3_pass_shbin_end[];
 
@@ -87,7 +90,7 @@ static unsigned s_invalidations;
  * or sync-finished frame. finish_stats drains all four each window. */
 static uint64_t s_uploadConvTicks;
 static unsigned s_uploadBytesWindow, s_uploadsWindow;
-static uint64_t s_fenceTicks, s_convertTicks;
+static uint64_t s_fenceTicks, s_convertTicks, s_invalidateTicks;
 static unsigned s_splitCount;
 static unsigned s_evictionsWindow, s_uploadFailWindow, s_bulkWindow;
 static unsigned s_uploadHist[4];
@@ -212,6 +215,25 @@ bool PbW2_PicaInit(void) {
     Log_Line("GPU", "PICA init: linear free %u KiB, texture cache budget %u KiB",
              (unsigned)(linearSpaceFree() / 1024), TEXTURE_CACHE_BYTES / 1024);
     return true;
+}
+
+/* Refusal record (see g3_pica.h): the step that failed in the last
+ * PICA call, read and cleared by the raster after a refused frame. */
+static int s_refusal;
+static unsigned s_uploadFailTotal, s_linearEvictions;
+
+int PbW2_PicaTakeRefusal(void) {
+    int reason = s_refusal;
+    s_refusal = PBW2_GPU_REFUSE_NONE;
+    return reason;
+}
+
+void PbW2_PicaMemoryStats(unsigned *cacheKiB, unsigned *linearFreeKiB, unsigned *uploadFails,
+                          unsigned *linearEvictions) {
+    *cacheKiB = s_cacheBytes / 1024;
+    *linearFreeKiB = (unsigned)(linearSpaceFree() / 1024);
+    *uploadFails = s_uploadFailTotal;
+    *linearEvictions = s_linearEvictions;
 }
 
 static void evict(unsigned i) {
@@ -459,7 +481,10 @@ static void set_alpha_ref(unsigned alphaRef) {
 }
 
 bool PbW2_PicaBegin(unsigned alphaRef) {
-    if (!PbW2_PicaEnabled()) return false;
+    if (!PbW2_PicaEnabled()) {
+        s_refusal = PBW2_GPU_REFUSE_DISABLED;
+        return false;
+    }
     gp_ensure();
     ++s_frame;
     s_batchCount = s_vertexCount = 0;
@@ -484,9 +509,16 @@ static unsigned oldest_unreferenced(void) {
     return oldest;
 }
 
+static int upload_fail(int reason) {
+    ++s_uploadFailWindow;
+    ++s_uploadFailTotal;
+    s_refusal = reason;
+    return -1;
+}
+
 int PbW2_PicaUpload(const PicaTexture *texture) {
     unsigned width = texture->width, height = texture->height;
-    if (width > 1024 || height > 1024) { ++s_uploadFailWindow; return -1; }
+    if (width > 1024 || height > 1024) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SIZE);
     u32 tag = key_tag(&texture->key);
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
         if (s_texture[i].bytes && s_textureTag[i] == tag
@@ -497,7 +529,7 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
         }
     }
     unsigned bytes = width * height * 4;
-    if (bytes > TEXTURE_CACHE_BYTES) { ++s_uploadFailWindow; return -1; }
+    if (bytes > TEXTURE_CACHE_BYTES) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SIZE);
     /* Choose the slot and prove the byte budget before evicting anything.
      * A free slot is kept even when the cache is over budget -- the budget
      * is then met by evicting other unreferenced slots, not by throwing
@@ -511,14 +543,14 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     while (slot < PICA_TEXTURE_SLOTS && s_texture[slot].bytes) ++slot;
     if (slot == PICA_TEXTURE_SLOTS) {
         slot = oldest_unreferenced();
-        if (slot == PICA_TEXTURE_SLOTS) { ++s_uploadFailWindow; return -1; }
+        if (slot == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SLOTS);
     }
     unsigned reclaimable = 0;
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
         if (s_texture[i].bytes && (i == slot || s_texture[i].frame != s_frame))
             reclaimable += s_texture[i].bytes;
     }
-    if (s_cacheBytes - reclaimable + bytes > TEXTURE_CACHE_BYTES) { ++s_uploadFailWindow; return -1; }
+    if (s_cacheBytes - reclaimable + bytes > TEXTURE_CACHE_BYTES) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET);
 
     C3D_Tex *tex = &s_texture[slot].texture;
     /* A victim is always fully evicted and re-initialised, never overwritten
@@ -531,10 +563,34 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     evict(slot);
     while (s_cacheBytes + bytes > TEXTURE_CACHE_BYTES) {
         unsigned oldest = oldest_unreferenced();
-        if (oldest == PICA_TEXTURE_SLOTS) { ++s_uploadFailWindow; return -1; } /* Unreachable: the budget was proven above. */
+        if (oldest == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET); /* Unreachable: the budget was proven above. */
         evict(oldest);
     }
-    if (!C3D_TexInit(tex, width, height, GPU_RGBA8)) { ++s_uploadFailWindow; return -1; }
+    /* Linear memory, not the byte budget, is the real limit (Run 28's
+     * lesson; Run 29 fell to software with the cache at 15.4 of 16 MiB).
+     * The budget counts only this cache, but the same linear heap also
+     * holds the present lane, the wide readback buffers, the vertex
+     * arena and the wave player's 512 KiB PCM buffers, and the cache's
+     * own churn fragments it. A C3D_TexInit that failed used to fail
+     * the frame with the cache still below budget, so nothing was ever
+     * evicted and every later frame failed the same way: the sticky
+     * software fallback. Now: keep LINEAR_HEADROOM free for the other
+     * linear users, and when the allocation still fails, evict the
+     * least recently used unreferenced textures one at a time and
+     * retry. The cache is content-keyed, so evicting changes no pixel,
+     * only how often a texture is re-uploaded. */
+    while (linearSpaceFree() < (size_t)bytes + LINEAR_HEADROOM) {
+        unsigned oldest = oldest_unreferenced();
+        if (oldest == PICA_TEXTURE_SLOTS) break;
+        evict(oldest);
+        ++s_linearEvictions;
+    }
+    while (!C3D_TexInit(tex, width, height, GPU_RGBA8)) {
+        unsigned oldest = oldest_unreferenced();
+        if (oldest == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_LINEAR);
+        evict(oldest);
+        ++s_linearEvictions;
+    }
     s_cacheBytes += bytes;
     u32 *tiles = tex->data;
     unsigned alpha = 0;
@@ -583,6 +639,7 @@ bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest te
                       bool decal, unsigned translucentId, bool writeDepth) {
     if (s_vertexCount + 3 > VERTICES) {
         s_pairFail = PBW2_PAIR_FAIL_ARENA;
+        s_refusal = PBW2_GPU_REFUSE_ARENA;
         return false;
     }
     Batch *batch = s_batchCount ? &s_batch[s_batchCount - 1] : NULL;
@@ -598,6 +655,7 @@ bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest te
         || batch->writeDepth != writeDepth || batch->decal != decal) {
         if (s_batchCount == BATCHES) {
             s_pairFail = PBW2_PAIR_FAIL_ARENA;
+            s_refusal = PBW2_GPU_REFUSE_ARENA;
             return false;
         }
         batch = &s_batch[s_batchCount++];
@@ -705,11 +763,15 @@ static void finish_stats(uint64_t ticks, uint64_t queueTicks, uint64_t resolveTi
             s_uploadHist[0] = s_uploadHist[1] = s_uploadHist[2] = s_uploadHist[3] = 0;
         }
         if (s_splitCount) {
-            Log_Line("GPU", "readback split: fence avg %u us, invalidate+convert avg %u us (%u frames)",
+            /* invalidate+convert stays the total for comparison with
+             * older logs; the bracket splits out the cache invalidate
+             * (a GSP call over the whole readback buffer). */
+            Log_Line("GPU", "readback split: fence avg %u us, invalidate+convert avg %u us (invalidate %u) (%u frames)",
                      (unsigned)(s_fenceTicks * 1000000ull / ((uint64_t)s_splitCount * SYSCLOCK_ARM11)),
                      (unsigned)(s_convertTicks * 1000000ull / ((uint64_t)s_splitCount * SYSCLOCK_ARM11)),
+                     (unsigned)(s_invalidateTicks * 1000000ull / ((uint64_t)s_splitCount * SYSCLOCK_ARM11)),
                      s_splitCount);
-            s_fenceTicks = s_convertTicks = 0;
+            s_fenceTicks = s_convertTicks = s_invalidateTicks = 0;
             s_splitCount = 0;
         }
         totalTicks = 0;
@@ -734,7 +796,9 @@ bool PbW2_PicaResolvePending(void) {
     uint64_t start = svcGetSystemTick();
     if (!fence_pending()) return false; /* Still in flight; retry next publish. */
     uint64_t fenceTicks = svcGetSystemTick() - start;
+    uint64_t invalidateStart = svcGetSystemTick();
     GSPGPU_InvalidateDataCache(s_pending.pixels, s_pending.stride * s_pending.height * sizeof(*s_pending.pixels));
+    s_invalidateTicks += svcGetSystemTick() - invalidateStart;
     convert_frame(s_pending.pixels, s_pending.stride, s_pending.height, s_pending.outputWidth,
                   s_pending.renderWidth, s_pending.native, s_stage, s_pending.centreAlpha, s_pending.nativeAlpha);
     if (s_pending.pair) {
@@ -1260,17 +1324,29 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
      * stopped before entering one. One atomic load during play. */
     Pbw2_HostParkPoint();
     u64 start = svcGetSystemTick();
-    if (!s_batchCount) return false;
+    if (!s_batchCount) {
+        s_refusal = PBW2_GPU_REFUSE_NO_BATCHES;
+        return false;
+    }
     /* The ordinary DS viewport has its own smaller target. Wide capture
      * uses a 320-wide viewport in the same allocation as native widescreen. */
     bool wide = s_renderWidth > WIDTH;
-    if (wide && !ensure_wide()) return false;
+    if (wide && !ensure_wide()) {
+        s_refusal = PBW2_GPU_REFUSE_WIDE_ALLOC;
+        return false;
+    }
     bool async = pica_async() && !s_forceSync;
     s_forceSync = false;
     /* Never queue over an unresolved frame. The raster resolves at the
      * top of every publish, so this is only a safety net. */
-    if (async && s_pending.active && !PbW2_PicaResolvePending()) return false;
-    if (!C3D_FrameBegin(0)) return false;
+    if (async && s_pending.active && !PbW2_PicaResolvePending()) {
+        s_refusal = PBW2_GPU_REFUSE_PENDING;
+        return false;
+    }
+    if (!C3D_FrameBegin(0)) {
+        s_refusal = PBW2_GPU_REFUSE_FRAME_BEGIN;
+        return false;
+    }
     gp_fenced();
     C3D_RenderTarget *target = wide ? s_wideTarget : s_target;
     u32 *pixels = wide ? s_widePixels : s_pixels;
@@ -1317,11 +1393,16 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     }
     /* Beginning the next frame waits for its predecessor, including the transfer. */
     uint64_t fenceStart = svcGetSystemTick();
-    if (!C3D_FrameBegin(0)) return false;
+    if (!C3D_FrameBegin(0)) {
+        s_refusal = PBW2_GPU_REFUSE_FRAME_BEGIN;
+        return false;
+    }
     gp_fenced();
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     uint64_t fenceTicks = svcGetSystemTick() - fenceStart;
+    uint64_t invalidateStart = svcGetSystemTick();
     GSPGPU_InvalidateDataCache(pixels, stride * height * sizeof(*pixels));
+    s_invalidateTicks += svcGetSystemTick() - invalidateStart;
     convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result, s_centreAlpha, s_nativeAlpha);
     s_fenceTicks += fenceTicks;
     s_convertTicks += svcGetSystemTick() - fenceStart - fenceTicks;
