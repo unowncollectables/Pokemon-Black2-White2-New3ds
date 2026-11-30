@@ -114,10 +114,11 @@ static void root_path(void) {
 
 /* Content cache: NitroFS files are immutable at runtime, so their
  * bytes can be cached forever. 256 blocks of 32 KB (8 MB of the New
- * 3DS's 256 MB) with LRU eviction and one block of readahead -
- * archive-style access re-reads headers and directories constantly,
- * and every one of those reads used to hit the SD card. All users
- * hold s_cacheLock, like the handle cache. */
+ * 3DS's 256 MB) with LRU eviction - archive-style access re-reads
+ * headers and directories constantly, and every one of those reads
+ * used to hit the SD card. Misses are filled by adaptive runs in
+ * one card read (block_fill_run, below). All users hold
+ * s_cacheLock, like the handle cache. */
 enum { BLOCK_BYTES = 32 * 1024, BLOCK_COUNT = 256 };
 /* Set on a block the prefetch worker staged and the game thread
  * adopted; cleared (and counted) on the first real hit, which is
@@ -271,16 +272,155 @@ static bool block_present(const char *path, uint32_t block) {
     return false;
 }
 
-static ContentBlock *block_get(CachedFile *entry, const char *path, uint32_t block) {
+/* Adaptive run readahead (ss-perf-mining; the policy is SoulSilver's
+ * romcache3ds.c fill(), soulsilver3ds/platform/romcache3ds.c in the
+ * SoulSilver port, adapted to this (path, block) cache): a miss is
+ * filled not as one 32 KiB block but as a RUN of blocks in ONE
+ * fseek+fread. The run starts at 1 block; a miss landing exactly
+ * where the previous run ended (the signature of a sequential
+ * stream: NARC member loads, LZ streams, the sound bank) doubles
+ * it, up to RA_MAX_BLOCKS; any other miss restarts it at 1, so
+ * random access never pays for speculation. The caller's own
+ * remaining need is always covered up to the cap, and the run stops
+ * at the first block already resident. Run 27's convicted spikes
+ * (34 fills / 236 ms inside one battle frame) become ~6 card reads
+ * under this policy, and the stream's following frames hit cache.
+ * This supersedes the inline half of the perf-round-3 readahead for
+ * streaming reads; the deferred want below still extends a stream
+ * that pauses between reads. fs_readahead=0 in config.txt restores
+ * the exact pre-existing single-fill behaviour. */
+enum { RA_MAX_BLOCKS = 16 }; /* 16 x 32 KiB = 512 KiB per card read */
+static uint8_t *s_raBuf;     /* RA_MAX_BLOCKS * BLOCK_BYTES scratch */
+static int s_raCfg = -1;
+static char s_raSeqPath[160];
+static uint32_t s_raSeqEnd; /* first block the last run did NOT cover */
+static uint32_t s_raRunLen; /* blocks the last run installed */
+static bool s_raSeqValid;
+
+static bool ra_enabled(void) {
+    if (s_raCfg < 0) {
+        s_raCfg = PbW2_ConfigGetBool("fs_readahead", true) ? 1 : 0;
+        Log_Line("FS", "fs_readahead=%d (adaptive run fills: up to %u blocks / %u KiB in one card read)",
+                 s_raCfg, RA_MAX_BLOCKS, RA_MAX_BLOCKS * BLOCK_BYTES / 1024);
+    }
+    return s_raCfg != 0;
+}
+
+static uint8_t *ra_buf(void) {
+    if (!s_raBuf) {
+        s_raBuf = malloc((size_t)RA_MAX_BLOCKS * BLOCK_BYTES);
+        if (!s_raBuf) {
+            /* Fail-soft: no scratch, no runs; single fills forever,
+             * exactly the old path. */
+            s_raCfg = 0;
+            Log_Line("FS", "fs_readahead: run buffer allocation failed; single fills");
+        }
+    }
+    return s_raBuf;
+}
+
+/* Fill a run of blocks starting at `block` in one card read and
+ * install them all; returns the slot for `block` itself, or NULL
+ * when that block cannot be filled (the caller falls back to fread,
+ * as with block_fill). *filledOut, when given, receives the number
+ * of blocks installed. */
+static ContentBlock *block_fill_run(CachedFile *entry, const char *path, uint32_t block,
+                                    uint32_t needBlocks, uint32_t *filledOut) {
+    if (filledOut) *filledOut = 0;
+    uint8_t *buf = ra_enabled() ? ra_buf() : NULL;
+    if (!buf) {
+        ContentBlock *slot = block_fill(entry, path, block);
+        if (slot && filledOut) *filledOut = 1;
+        return slot;
+    }
+    uint64_t start = (uint64_t)block * BLOCK_BYTES;
+    if (entry->length < 0 || start >= (uint64_t)entry->length) return NULL;
+    uint32_t maxBlock = (uint32_t)(((uint64_t)entry->length + BLOCK_BYTES - 1) / BLOCK_BYTES);
+    uint32_t run = 1;
+    if (s_raSeqValid && s_raRunLen && block == s_raSeqEnd && strcmp(s_raSeqPath, path) == 0) {
+        run = s_raRunLen * 2;
+        if (run > RA_MAX_BLOCKS) run = RA_MAX_BLOCKS;
+    }
+    if (needBlocks > run) run = needBlocks;
+    if (run > RA_MAX_BLOCKS) run = RA_MAX_BLOCKS;
+    if (run > maxBlock - block) run = maxBlock - block;
+    /* Stop at the first block already resident: re-reading it would
+     * waste the card and evict colder blocks for nothing. */
+    uint32_t k = 0;
+    while (k < run && !block_present(path, block + k)) ++k;
+    if (!k) return NULL; /* unreachable: `block` itself just missed */
+    size_t want = (size_t)k * BLOCK_BYTES;
+    if (start + want > (uint64_t)entry->length) want = (size_t)(entry->length - start);
+    uint64_t fillStart = svcGetSystemTick();
+    if (fseek(entry->fp, (long)start, SEEK_SET) != 0) {
+        s_raSeqValid = false;
+        return NULL;
+    }
+    clearerr(entry->fp);
+    size_t got = fread(buf, 1, want, entry->fp);
+    uint64_t fillTicks = svcGetSystemTick() - fillStart;
+    if (!got || ferror(entry->fp)) {
+        s_raSeqValid = false;
+        return NULL;
+    }
+    uint32_t whole = (uint32_t)(got / BLOCK_BYTES);
+    if ((got % BLOCK_BYTES) && start + got >= (uint64_t)entry->length) ++whole; /* short EOF tail block */
+    if (!whole) {
+        s_raSeqValid = false;
+        return NULL;
+    }
+    if (whole > k) whole = k;
+    /* One card read installed `whole` blocks; the fill instruments
+     * count blocks and the read's ticks, exactly as if the slowest
+     * single fill were this fread (it is one). */
+    s_fillTicks += fillTicks;
+    s_fillCount += whole;
+    s_fillTicksFrame += fillTicks;
+    s_fillCountFrame += whole;
+    if (fillTicks > s_slowTicks) {
+        s_slowTicks = fillTicks;
+        s_slowBlock = block;
+        snprintf(s_slowPath, sizeof s_slowPath, "%s", path);
+    }
+    ContentBlock *first = NULL;
+    for (uint32_t i = 0; i < whole; ++i) {
+        ContentBlock *slot = block_victim();
+        uint64_t bstart = (uint64_t)(block + i) * BLOCK_BYTES;
+        size_t bytes = BLOCK_BYTES;
+        if (bstart + bytes > (uint64_t)entry->length) bytes = (size_t)(entry->length - bstart);
+        memcpy(slot->data, buf + (size_t)i * BLOCK_BYTES, bytes);
+        snprintf(slot->path, sizeof slot->path, "%s", path);
+        slot->block = block + i;
+        slot->bytes = (uint32_t)bytes;
+        slot->flags = 0;
+        slot->used = ++s_blockUse;
+        if (!i) first = slot;
+        pf_learn(path, block + i, (uint32_t)entry->length);
+    }
+    uint32_t fillsBefore = s_blockFills;
+    s_blockFills += whole;
+    if (s_blockFills / 1024 != fillsBefore / 1024)
+        Log_Line("FS", "content cache: %u hits, %u fills", s_blockHits, s_blockFills);
+    snprintf(s_raSeqPath, sizeof s_raSeqPath, "%s", path);
+    s_raSeqEnd = block + whole;
+    s_raRunLen = whole;
+    s_raSeqValid = true;
+    if (filledOut) *filledOut = whole;
+    return first;
+}
+
+static ContentBlock *block_get(CachedFile *entry, const char *path, uint32_t block, uint32_t needBlocks) {
     ContentBlock *found = block_find(path, block);
     if (found) return found;
-    found = block_fill(entry, path, block);
+    uint32_t filled = 0;
+    found = block_fill_run(entry, path, block, needBlocks, &filled);
     if (found) {
         /* Record the sequential readahead as a want instead of
          * filling it inline (see s_raPending's comment): the next
-         * cached read on this file services it at its head. */
+         * cached read on this file services it at its head. The
+         * want now points past the whole run just installed. */
         snprintf(s_raPath, sizeof s_raPath, "%s", path);
-        s_raBlock = block + 1;
+        s_raBlock = block + (filled ? filled : 1);
         s_raPending = true;
     }
     return found;
@@ -289,7 +429,10 @@ static ContentBlock *block_get(CachedFile *entry, const char *path, uint32_t blo
 /* ------------------------------------------------------------------ */
 /* Zone prefetch (design: prefetch-audit.md SS2; mining find #4).     */
 /* Platinum's learned stage/adopt design (romcache3ds.c in the        */
-/* 3ds-platinum port), adapted to this cache:                         */
+/* 3ds-platinum port), adapted to this cache. ss-perf-mining added     */
+/* SoulSilver romcache's two later refinements: the battle             */
+/* pseudo-zone (miss ring filed at battle start, served first) and     */
+/* the worker's resident-block skip + persistent handle.               */
 /*                                                                    */
 /* - LEARN: fills during the first 4 s after a zone note are         */
 /*   recorded as (file, block-range) sets per zone, with an MRU       */
@@ -328,6 +471,15 @@ enum {
     PF_SAVE_MS = 10000,
     PF_PERSIST_MS = 60000,
 };
+
+/* Battle pseudo-zone (ss-perf-mining; SoulSilver romcache3ds.c's
+ * BZ): zone id PF_ZONES-1 is reserved — never a real field zone
+ * (Gen 5 zone ids stay far below it) — and holds the block ranges
+ * battles stream, filed from the always-on miss ring at battle
+ * start so the worker can fetch them during field idle time ahead
+ * of the NEXT encounter. It persists in prefetch.bin like any
+ * other zone and is served first by the worker. */
+enum { PF_BATTLE_ZONE = PF_ZONES - 1, PF_RING = 64, PF_BATTLE_WINDOW_MS = 3000 };
 
 typedef struct {
     uint16_t file;
@@ -370,6 +522,20 @@ static volatile uint64_t s_lastFsTick;   /* last FS_OpenFile/FS_ReadFile tick */
 static volatile bool s_pfDirty;          /* learned table changed since persist */
 static uint32_t s_pfFetched, s_pfAdopted, s_pfUsed;
 static unsigned s_pfLearnedBlocks; /* blocks learned in the zone being left */
+/* Miss ring (guarded by s_pfLock): every fill while the feature is
+ * on, learn window or not — the battle pseudo-zone's raw material.
+ * SoulSilver keeps the identical always-on ring. */
+static struct {
+    uint16_t file;
+    uint32_t block;
+    uint64_t tick;
+} s_pfRing[PF_RING];
+static unsigned s_pfRingN;
+static bool s_pfWasBattle; /* game thread: last filed battle state */
+/* The worker's one private SD handle, kept across staging steps
+ * (SoulSilver's worker keeps its FILE* too). Worker-only. */
+static FILE *s_pfFp;
+static char s_pfFpPath[PF_PATH_LEN];
 /* Attempted-this-entry list, so a bad or already-staged block cannot
  * spin the worker. Guarded by s_pfLock, like the tables. */
 static uint16_t s_pfPickedFile[PF_BUDGET];
@@ -396,45 +562,88 @@ static int pf_file_index(const char *path, uint32_t size, bool create) {
     return (int)s_pfFileCount++;
 }
 
+/* s_pfLock held. Platinum's merge rules: extend on adjacency,
+ * record a block already inside a range as learned-nothing, else
+ * append, else drop. Returns true when the zone's set grew. */
+static bool pf_range_add(PfZone *rec, int file, uint32_t block) {
+    if (block > 0xffff) return false;
+    for (unsigned i = 0; i < rec->nRanges; ++i) {
+        PfRange *r = &rec->ranges[i];
+        if (r->file != (uint16_t)file) continue;
+        if ((uint32_t)r->start + r->count == block) {
+            if (r->count < 0xffff) ++r->count;
+            return true;
+        }
+        if ((uint32_t)r->start == block + 1) {
+            --r->start;
+            if (r->count < 0xffff) ++r->count;
+            return true;
+        }
+        if (block >= r->start && block < (uint32_t)r->start + r->count) return false;
+    }
+    if (rec->nRanges >= PF_RANGES) return false;
+    PfRange *r = &rec->ranges[rec->nRanges++];
+    r->file = (uint16_t)file;
+    r->start = (uint16_t)block;
+    r->count = 1;
+    return true;
+}
+
 static void pf_learn(const char *path, uint32_t block, uint32_t fileSize) {
-    if (!s_pfOn || block > 0xffff || svcGetSystemTick() >= s_pfLearnUntil) return;
-    int zone = s_pfZone;
-    if (zone < 0 || zone >= PF_ZONES) return;
+    if (!s_pfOn || block > 0xffff) return;
     __lock_acquire(s_pfLock);
     int file = pf_file_index(path, fileSize, true);
     if (file >= 0) {
-        PfZone *rec = &s_pfZones[zone];
-        /* Platinum's merge rules: extend on adjacency, record a block
-         * already inside a range as learned-nothing, else append,
-         * else drop. */
-        bool grew = false, known = false;
-        for (unsigned i = 0; i < rec->nRanges && !known; ++i) {
-            PfRange *r = &rec->ranges[i];
-            if (r->file != (uint16_t)file) continue;
-            if ((uint32_t)r->start + r->count == block) {
-                if (r->count < 0xffff) ++r->count;
-                grew = known = true;
-            } else if ((uint32_t)r->start == block + 1) {
-                --r->start;
-                if (r->count < 0xffff) ++r->count;
-                grew = known = true;
-            } else if (block >= r->start && block < (uint32_t)r->start + r->count) {
-                known = true;
-            }
-        }
-        if (!known && rec->nRanges < PF_RANGES) {
-            PfRange *r = &rec->ranges[rec->nRanges++];
-            r->file = (uint16_t)file;
-            r->start = (uint16_t)block;
-            r->count = 1;
-            grew = true;
-        }
-        if (grew) {
+        /* The miss ring is fed by EVERY fill, learn window or not:
+         * it is the battle pseudo-zone's raw material. (This also
+         * means path-table entries are now created outside the
+         * learn window; the table is capped and a full table simply
+         * stops learning, as before.) */
+        unsigned ri = s_pfRingN++ % PF_RING;
+        s_pfRing[ri].file = (uint16_t)file;
+        s_pfRing[ri].block = block;
+        s_pfRing[ri].tick = svcGetSystemTick();
+        int zone = s_pfZone;
+        if (zone >= 0 && zone < PF_ZONES && zone != PF_BATTLE_ZONE &&
+            svcGetSystemTick() < s_pfLearnUntil &&
+            pf_range_add(&s_pfZones[zone], file, block)) {
             ++s_pfLearnedBlocks;
             s_pfDirty = true;
         }
     }
     __lock_release(s_pfLock);
+}
+
+/* Game thread (from PbW2_FsPrefetchAdopt, which runs at every
+ * FS_ReadFile head and on the field-frame cadence): on the rising
+ * edge of the battle bracket, file the last PF_BATTLE_WINDOW_MS of
+ * fills under the battle pseudo-zone — those are the blocks the
+ * battle that just started had to stream (its intro loads land
+ * inside the window) — so the worker keeps them resident for the
+ * next encounter. SoulSilver files the identical ring at the
+ * identical moment (battleLearn in romcache3ds.c). */
+extern bool PbW2_G3RasterInBattle(void);
+static void pf_battle_file(void) {
+    bool inBattle = PbW2_G3RasterInBattle();
+    if (inBattle == s_pfWasBattle) return;
+    s_pfWasBattle = inBattle;
+    if (!inBattle) return;
+    uint64_t now = svcGetSystemTick();
+    uint64_t window = pf_ticks(PF_BATTLE_WINDOW_MS);
+    unsigned filed = 0, ranges;
+    __lock_acquire(s_pfLock);
+    unsigned n = s_pfRingN < PF_RING ? s_pfRingN : PF_RING;
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned idx = (s_pfRingN - 1 - i) % PF_RING;
+        if (now - s_pfRing[idx].tick > window) continue;
+        if (pf_range_add(&s_pfZones[PF_BATTLE_ZONE], s_pfRing[idx].file, s_pfRing[idx].block)) {
+            ++filed;
+            s_pfDirty = true;
+        }
+    }
+    ranges = s_pfZones[PF_BATTLE_ZONE].nRanges;
+    __lock_release(s_pfLock);
+    Log_Line("FS", "prefetch battle start: %u recent fills filed, battle zone %u ranges", filed, ranges);
 }
 
 static void pf_note_used(ContentBlock *slot) {
@@ -461,7 +670,7 @@ static void pf_neigh_add(PfZone *rec, uint16_t zone) {
 }
 
 void PbW2_PrefetchNoteZone(int zone) {
-    if (!s_pfOn || zone < 0 || zone >= PF_ZONES || zone == s_pfZone) return;
+    if (!s_pfOn || zone < 0 || zone >= PF_ZONES || zone == PF_BATTLE_ZONE || zone == s_pfZone) return;
     int prev = s_pfZone;
     unsigned learnedPrev = s_pfLearnedBlocks;
     s_pfZone = zone;
@@ -481,7 +690,10 @@ void PbW2_PrefetchNoteZone(int zone) {
 }
 
 /* Presence check without block_find's LRU/hit side effects, for the
- * adopt path. s_cacheLock held. */
+ * adopt path (s_cacheLock held) and for the prefetch worker's
+ * advisory skip in pf_pick_from_zone (lock-free: s_blocks is
+ * game-thread-owned, a torn answer only wastes or skips one stage,
+ * and the adopt path re-checks authoritatively). */
 static ContentBlock *block_peek(const char *path, uint32_t block) {
     for (unsigned i = 0; i < BLOCK_COUNT; ++i) {
         if (s_blocks[i].bytes && s_blocks[i].block == block && strcmp(s_blocks[i].path, path) == 0)
@@ -492,6 +704,7 @@ static ContentBlock *block_peek(const char *path, uint32_t block) {
 
 void PbW2_FsPrefetchAdopt(void) {
     if (!s_pfOn) return;
+    pf_battle_file();
     bool any = false;
     for (unsigned i = 0; i < PF_SLOTS; ++i) any = any || s_pfSlots[i].state == PF_SLOT_READY;
     if (!any) return; /* the common call costs one volatile scan */
@@ -546,9 +759,46 @@ static bool pf_picked(uint16_t file, uint32_t block) {
     return false;
 }
 
-/* One staging step: pick the first not-yet-attempted neighbour block
- * and read it into a free staging slot with a private handle.
- * Returns true when a read was attempted (the caller sleeps less). */
+/* s_pfLock held. First stageable block of one zone's learned set:
+ * not attempted this entry, not already in staging, and — the test
+ * SoulSilver's worker makes (slotOf[b] < 0) that this port was
+ * missing — not already resident in the content cache. Run 25's
+ * fetched=14 / adopted=0 / used=0 was the missing test: every
+ * staged block was already resident (shared archives are learned
+ * under many zones), so adopt discarded each one on arrival. */
+static bool pf_pick_from_zone(PfZone *z, uint16_t *fileOut, uint32_t *blockOut) {
+    for (unsigned r = 0; r < z->nRanges; ++r) {
+        PfRange *range = &z->ranges[r];
+        for (uint32_t b = 0; b < range->count; ++b) {
+            uint32_t blk = (uint32_t)range->start + b;
+            if (pf_picked(range->file, blk)) continue;
+            /* Advisory skip of blocks already in staging (the
+             * slot metas are adopt-touched too; adopt's peek is
+             * the authoritative check). */
+            bool staged = false;
+            for (unsigned s = 0; s < PF_SLOTS; ++s) {
+                if (s_pfSlots[s].state != PF_SLOT_EMPTY && s_pfSlots[s].file == range->file &&
+                    s_pfSlots[s].block == blk) {
+                    staged = true;
+                    break;
+                }
+            }
+            if (staged) continue;
+            if (block_peek(s_pfFiles[range->file].path, blk)) continue; /* already resident */
+            *fileOut = range->file;
+            *blockOut = blk;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* One staging step: pick the first stageable block — the battle
+ * pseudo-zone first (SoulSilver's serve order: its blocks are the
+ * next encounter's stream), then the current zone's neighbours in
+ * MRU order — and read it into a free staging slot with the
+ * worker's private handle. Returns true when a read was attempted
+ * (the caller sleeps less). */
 static bool pf_stage_one(void) {
     if (s_pfBudget <= 0) return false;
     int zone = s_pfZone;
@@ -568,31 +818,11 @@ static bool pf_stage_one(void) {
     char path[PF_PATH_LEN];
     bool found = false;
     __lock_acquire(s_pfLock);
-    PfZone *rec = &s_pfZones[zone];
-    for (unsigned n = 0; n < rec->nNeigh && !found; ++n) {
-        PfZone *nz = &s_pfZones[rec->neigh[n]];
-        for (unsigned r = 0; r < nz->nRanges && !found; ++r) {
-            PfRange *range = &nz->ranges[r];
-            for (uint32_t b = 0; b < range->count && !found; ++b) {
-                uint32_t blk = (uint32_t)range->start + b;
-                if (pf_picked(range->file, blk)) continue;
-                /* Advisory skip of blocks already in staging (the
-                 * slot metas are adopt-touched too; adopt's peek is
-                 * the authoritative check). */
-                bool staged = false;
-                for (unsigned s = 0; s < PF_SLOTS; ++s) {
-                    if (s_pfSlots[s].state != PF_SLOT_EMPTY && s_pfSlots[s].file == range->file &&
-                        s_pfSlots[s].block == blk) {
-                        staged = true;
-                        break;
-                    }
-                }
-                if (staged) continue;
-                file = range->file;
-                block = blk;
-                found = true;
-            }
-        }
+    found = pf_pick_from_zone(&s_pfZones[PF_BATTLE_ZONE], &file, &block);
+    if (!found) {
+        PfZone *rec = &s_pfZones[zone];
+        for (unsigned n = 0; n < rec->nNeigh && !found; ++n)
+            found = pf_pick_from_zone(&s_pfZones[rec->neigh[n]], &file, &block);
     }
     if (found) {
         if (s_pfPickedCount < PF_BUDGET) {
@@ -615,13 +845,29 @@ static bool pf_stage_one(void) {
     uint64_t start = (uint64_t)block * BLOCK_BYTES;
     size_t got = 0;
     if (fileSize && start < fileSize) {
-        FILE *fp = fopen(path, "rb");
-        if (fp) {
+        /* One private handle kept across steps (SoulSilver's worker
+         * keeps its FILE* too): an fopen/fclose per block churned
+         * the FS service's handle budget and slowed staging.
+         * Reopened when the target file changes or a read fails. */
+        if (!s_pfFp || strcmp(s_pfFpPath, path) != 0) {
+            if (s_pfFp) fclose(s_pfFp);
+            s_pfFp = fopen(path, "rb");
+            if (s_pfFp) {
+                snprintf(s_pfFpPath, sizeof s_pfFpPath, "%s", path);
+            } else {
+                s_pfFpPath[0] = '\0';
+            }
+        }
+        if (s_pfFp) {
             size_t want = BLOCK_BYTES;
             if (start + want > fileSize) want = (size_t)(fileSize - start);
-            if (fseek(fp, (long)start, SEEK_SET) == 0)
-                got = fread(s_pfStageData + (size_t)slot * BLOCK_BYTES, 1, want, fp);
-            fclose(fp);
+            if (fseek(s_pfFp, (long)start, SEEK_SET) == 0)
+                got = fread(s_pfStageData + (size_t)slot * BLOCK_BYTES, 1, want, s_pfFp);
+            if (!got) {
+                fclose(s_pfFp);
+                s_pfFp = NULL;
+                s_pfFpPath[0] = '\0';
+            }
         }
     }
     if (!got || s_pfZone != zone) {
@@ -949,7 +1195,7 @@ s32 FS_ReadFile(FSFile *file, void *dest, s32 size) {
             uint32_t want = s_raBlock;
             s_raPending = false;
             if (sameFile && entry->length >= 0 && !block_present(file->argument, want))
-                block_fill(entry, file->argument, want);
+                block_fill_run(entry, file->argument, want, 1, NULL);
         }
         /* Serve from the content cache when the length is known;
          * any block that cannot be filled falls back to fread for
@@ -958,7 +1204,12 @@ s32 FS_ReadFile(FSFile *file, void *dest, s32 size) {
         if (entry->length >= 0 && strlen(file->argument) < sizeof ((ContentBlock *)0)->path) {
             while (done < size) {
                 uint32_t at = (uint32_t)(range->position + done);
-                ContentBlock *block = block_get(entry, file->argument, at / BLOCK_BYTES);
+                /* Blocks this read still spans, so a run fill can
+                 * cover the read's own need in one card read. */
+                uint32_t need = (uint32_t)(((at % BLOCK_BYTES) + (uint32_t)(size - done) +
+                                            BLOCK_BYTES - 1) /
+                                           BLOCK_BYTES);
+                ContentBlock *block = block_get(entry, file->argument, at / BLOCK_BYTES, need);
                 if (!block) break;
                 unsigned offset = at % BLOCK_BYTES;
                 if (offset >= block->bytes) break;

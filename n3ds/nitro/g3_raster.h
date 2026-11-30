@@ -102,6 +102,7 @@ void PbW2_G3RasterSetStereo2dMode(int mode);
  * exit (BtlMain_ProcInit / ProcExit) and field-frame advancement
  * (the follower feed's publication point in fieldmap.c). */
 void PbW2_G3RasterNoteBattle(bool inBattle);
+bool PbW2_G3RasterInBattle(void);
 void PbW2_G3RasterNoteFieldFrame(void);
 /* Scene classes, published with each frame: the compositor's
  * stereo_2d gate keys off the class of the frame on screen, not the

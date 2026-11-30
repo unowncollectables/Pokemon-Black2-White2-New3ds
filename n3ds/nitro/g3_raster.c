@@ -212,6 +212,10 @@ void PbW2_G3RasterNoteBattle(bool inBattle) {
     s_battleNote = inBattle ? 1 : 0;
 }
 
+bool PbW2_G3RasterInBattle(void) {
+    return s_battleNote != 0;
+}
+
 void PbW2_G3RasterNoteFieldFrame(void) {
     ++s_fieldFrameNotes;
 }
