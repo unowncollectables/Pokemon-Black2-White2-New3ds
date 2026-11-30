@@ -21,6 +21,8 @@ struct NNSSndWaveOut *WaveOut_AllocSequenceChannel(int channel);
  * the cry reserve): overflow index 0..6. Sequence player only. */
 struct NNSSndWaveOut *WaveOut_AllocSequenceOverflowChannel(int overflow);
 void WaveOut_SetPan(struct NNSSndWaveOut *handle, int pan);
+/* Setting audio_low_notes: lowest playback rate 256 Hz instead of 4 kHz. */
+void PbW2_WaveOutSetLowNotes(_Bool on);
 #endif
 
 #endif

@@ -10,6 +10,7 @@
 #include "system/gf_font.h"
 #include "ds2d_compose.h"
 #include "gpu_compose.h"
+#include "wave_out.h"
 #include "g3_intercept.h"
 #include "g3_raster.h"
 #endif
@@ -179,7 +180,7 @@ enum {
      * widest (ROWS display rows + Scale + the stereo_2d row = 11
      * with GPU geometry); the old 8 silently aliased LOOK's rows
      * past index 7 into the next tab's stage cells. */
-    MAX_ROWS = 12,
+    MAX_ROWS = 16,
 };
 static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
 
@@ -212,9 +213,11 @@ static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
     { "DS pitch clock (exp.)", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play sampled music notes at the DS's true sample clock (about 2 cents lower than now). Takes effect at next launch." },
+    { "Low notes in tune (exp.)", "audio_low_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play very low sampled notes (Kyurem's roars, some sweeps) at their true pitch instead of clamping them up to 4 kHz." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
     { "GPU compositor (exp.)", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
+    { "GPU compose windows (exp.)", "gpu_compose_windows", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose frames that use windows (spotlights, menus, OBJ windows) on the GPU." },
     { "Readback split (exp.)", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
@@ -383,6 +386,8 @@ static void apply_display(void) {
     PbW2_G3RasterSetTexStateCache(PbW2_ConfigGetBool("g3_tex_cache", false));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 0));
+    PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", false));
+    PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", false));
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", false));
 #endif

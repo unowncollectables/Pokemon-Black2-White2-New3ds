@@ -303,12 +303,23 @@ static LightState s_lights[4];
  * an unchanged matrix and light set (flat-shaded faces, strips sharing
  * a normal, multi-pass draws) skips the nine 64-bit products and the
  * per-light loop. */
+/* grok/mega-perf-10: 256 colours instead of one. Battle models use
+ * smooth per-vertex normals, so consecutive NORMALs almost never repeat
+ * (Run 36: lit memo 0/658 per battle frame) but the same normals recur
+ * across a model's strips. The table is direct-mapped on the normal
+ * word; an entry counts only under the current generation, which moves
+ * on every drop and whenever the vector matrix differs from the one the
+ * generation was keyed on. Exactly lit_color's result either way. */
+enum { LIT_MEMO_SIZE = 256 };
 static struct {
-    bool valid;
-    u32 normal;
-    unsigned lightMask;
+    bool valid; /* m below is the generation's matrix */
+    u32 gen;
     fx32 m[3][3];
-    u16 color;
+    struct {
+        u32 gen, normal;
+        u16 color;
+        u8 lightMask;
+    } e[LIT_MEMO_SIZE];
 } s_litMemo;
 static u32 s_polygon, s_texture, s_palette, s_viewport;
 static u32 s_clearColor;
@@ -2920,13 +2931,23 @@ void PbW2_G3RasterCommand(u32 op, const u32 *p, const MtxFx44 *clip,
         if (s_lightMask) ++PbW2_G3Prof.litNormals;
         if (s_lightMask && PbW2_G3Fast) {
             u32 key = p[0] & 0x3fffffffu;
-            if (s_litMemo.valid && s_litMemo.normal == key && s_litMemo.lightMask == s_lightMask &&
-                s_litMemo.m[0][0] == vector->m[0][0] && s_litMemo.m[0][1] == vector->m[0][1] &&
-                s_litMemo.m[0][2] == vector->m[0][2] && s_litMemo.m[1][0] == vector->m[1][0] &&
-                s_litMemo.m[1][1] == vector->m[1][1] && s_litMemo.m[1][2] == vector->m[1][2] &&
-                s_litMemo.m[2][0] == vector->m[2][0] && s_litMemo.m[2][1] == vector->m[2][1] &&
-                s_litMemo.m[2][2] == vector->m[2][2]) {
-                s_vertexColor = s_litMemo.color;
+            if (!s_litMemo.valid || s_litMemo.m[0][0] != vector->m[0][0] || s_litMemo.m[0][1] != vector->m[0][1] ||
+                s_litMemo.m[0][2] != vector->m[0][2] || s_litMemo.m[1][0] != vector->m[1][0] ||
+                s_litMemo.m[1][1] != vector->m[1][1] || s_litMemo.m[1][2] != vector->m[1][2] ||
+                s_litMemo.m[2][0] != vector->m[2][0] || s_litMemo.m[2][1] != vector->m[2][1] ||
+                s_litMemo.m[2][2] != vector->m[2][2]) {
+                for (unsigned r = 0; r < 3; ++r)
+                    for (unsigned c = 0; c < 3; ++c) s_litMemo.m[r][c] = vector->m[r][c];
+                s_litMemo.valid = true;
+                if (++s_litMemo.gen == 0) {
+                    memset(s_litMemo.e, 0, sizeof s_litMemo.e);
+                    s_litMemo.gen = 1;
+                }
+            }
+            unsigned slot = (key * 0x9e3779b1u) >> 24;
+            if (s_litMemo.e[slot].gen == s_litMemo.gen && s_litMemo.e[slot].normal == key &&
+                s_litMemo.e[slot].lightMask == s_lightMask) {
+                s_vertexColor = s_litMemo.e[slot].color;
                 ++PbW2_G3Prof.fastLitHits;
 #ifdef PBW2_G3_SELFCHECK
                 ++PbW2_G3SelfCheckRuns;
@@ -2934,12 +2955,10 @@ void PbW2_G3RasterCommand(u32 op, const u32 *p, const MtxFx44 *clip,
 #endif
             } else {
                 s_vertexColor = lit_color(normal, vector);
-                s_litMemo.normal = key;
-                s_litMemo.lightMask = s_lightMask;
-                for (unsigned r = 0; r < 3; ++r)
-                    for (unsigned c = 0; c < 3; ++c) s_litMemo.m[r][c] = vector->m[r][c];
-                s_litMemo.color = s_vertexColor;
-                s_litMemo.valid = true;
+                s_litMemo.e[slot].gen = s_litMemo.gen;
+                s_litMemo.e[slot].normal = key;
+                s_litMemo.e[slot].lightMask = (u8)s_lightMask;
+                s_litMemo.e[slot].color = s_vertexColor;
             }
         } else {
             s_vertexColor = lit_color(normal, vector);

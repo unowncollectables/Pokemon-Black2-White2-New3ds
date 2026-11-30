@@ -129,7 +129,19 @@ static int obj_slot(GcAtlas *atlas, const GcObjScene *scene, unsigned start, boo
     return found;
 }
 
+static int build_objs(const GcObjScene *scene, int priority, GcAtlas *atlas, GcQuad *quads, unsigned max);
+bool PbW2_GcObjWindowSkip;
+
 int PbW2_GcBuildObjs(const GcObjScene *scene, unsigned priority, GcAtlas *atlas, GcQuad *quads, unsigned max) {
+    return build_objs(scene, (int)priority, atlas, quads, max);
+}
+
+/* priority -1: the OBJ-window OBJs (mode 2) of every priority. */
+int PbW2_GcBuildObjWindow(const GcObjScene *scene, GcAtlas *atlas, GcQuad *quads, unsigned max) {
+    return build_objs(scene, -1, atlas, quads, max);
+}
+
+static int build_objs(const GcObjScene *scene, int priority, GcAtlas *atlas, GcQuad *quads, unsigned max) {
     static const u8 spw[3][4] = {{8, 16, 32, 64}, {16, 32, 32, 64}, {8, 8, 16, 32}};
     static const u8 sph[3][4] = {{8, 16, 32, 64}, {8, 8, 16, 32}, {16, 32, 32, 64}};
     unsigned count = 0;
@@ -138,12 +150,20 @@ int PbW2_GcBuildObjs(const GcObjScene *scene, unsigned priority, GcAtlas *atlas,
         unsigned shape = a[0] >> 14;
         if (shape > 2 || (a[0] & 0x300) == 0x200) continue; /* prepare_obj_scene's skip */
         unsigned mode = (a[0] >> 10) & 3;
-        if (mode == 2) {
-            /* OBJ window: its own list on the CPU path; never drawn. */
-            return -1;
+        if (priority < 0) {
+            if (mode != 2) continue;
+            if (a[0] & 0x100) return -1; /* affine OBJ window */
+        } else {
+            /* OBJ window: its own list, never drawn (PbW2_GcBuildObjWindow).
+             * Without the windows setting the frame stays on the CPU, as
+             * before mega-perf-10. */
+            if (mode == 2) {
+                if (!PbW2_GcObjWindowSkip) return -1;
+                continue;
+            }
+            if ((int)((a[2] >> 10) & 3) != priority) continue;
+            if ((a[0] & 0x100) || mode != 0) return -1; /* affine, semi-transparent, bitmap */
         }
-        if (((a[2] >> 10) & 3) != priority) continue;
-        if ((a[0] & 0x100) || mode != 0) return -1; /* affine, semi-transparent, bitmap */
         unsigned size = a[1] >> 14;
         int width = spw[shape][size], height = sph[shape][size];
         bool hflip = (a[1] & 0x1000) != 0, vflip = (a[1] & 0x2000) != 0;
