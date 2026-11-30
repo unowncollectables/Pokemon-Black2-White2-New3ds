@@ -528,6 +528,8 @@ bool Log_Init(void) {
     Log_Line("3DS", "%s port log (build %d)", PBW2_GAME_NAME, PBW2_BUILD_NUMBER);
     Log_Line("3DS", "optimised library trees: %s (-O2; PBW2_GAME_OPT_LIBS=none = all game C at -O0)",
              PBW2_GAME_OPT_LIBS);
+    Log_Line("3DS", "optimised game trees: %s (-O2 opt-in; build var PBW2_GAME_OPT_SRC, none = src/ at -O0)",
+             PBW2_GAME_OPT_SRC);
     Log_Line("LOG", "previous run: %s (boot %u)", fate, boots + 1);
     Log_Line("3DS", "logger: %s mode, %u KiB RAM ring, flush at exit/error and every ~10 s",
              s_verbose ? "verbose" : "quiet", LOG_RING_BYTES / 1024u);

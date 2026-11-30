@@ -4,15 +4,22 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
-## Library optimisation (default on, awaiting hardware battle A/B)
+## Library optimisation (default on) and game-code -O2 (opt-in)
 
-Game and library C is compiled at -O0 except NNS g3d and NITRO fx/gx
-(`lib/nnsys/src/g3d`, `lib/nitro/src/fx`, `lib/nitro/src/gx`), which
-are -O2 by default with -fno-strict-aliasing -fwrapv
--fno-delete-null-pointer-checks. To build without it, set
-`PBW2_GAME_OPT_LIBS=none` (or empty) for the build. The boot log line
-`[3DS] optimised library trees:` records which build it is. Details and
-the A/B to run: [perf/grok-perf-catalogue.md](perf/grok-perf-catalogue.md) (P3).
+Game and library C is compiled at -O0 except the SDK trees NNS
+g3d/g2d/gfd, NITRO fx/gx and SPL, which are -O2 by default with
+-fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks. To build
+without it, set `PBW2_GAME_OPT_LIBS=none` (or empty) for the build.
+
+Game code (`src/`) is opt-in through a second build variable,
+`PBW2_GAME_OPT_SRC` (default none): `field` = `src/gfl,src/field,src/system`,
+`all` = `src`, or an explicit comma list such as `src/gfl`. Same flags.
+patch-builder cannot pass a build variable, so the A/B ships as a
+second branch whose only change is that default (see the PR).
+
+The boot log lines `[3DS] optimised library trees:` and
+`[3DS] optimised game trees:` record which build it is. Details and
+the A/B to run: [perf/grok-perf-catalogue.md](perf/grok-perf-catalogue.md).
 
 ## Logger (branch ghost/b2w2-logger-hwtest)
 

@@ -61,11 +61,27 @@ Run 29 field (GPU path, fallback 0x00, same as Run 28): the main loop needs 60 H
 | GPU 3D path + texture cache + async readback | **have** (gpu_geometry, gpu_async) | done |
 | GPU present / screen hand-off (gpuscale.c) | **have** as the gpu_present lane (#33) | done |
 | 3D state cache (60 fps push) | **partial**: `g3_tex_cache` (#35, SYSTEM tab, default off) | medium: turn on and compare |
-| All game + SDK code at -O2 (pspoke builds everything -O2; SS fixed decomp UB it exposed, e.g. pspoke patch 0196) | **partial**: SDK trees g3d/fx/gx (#37) + g2d/gfd/spl (this PR) at -O2; `src/` still -O0 | **high** (update= is game CPU). Next: opt-in `src/gfl`, then `src/field`/`src/system`, each with an A/B |
+| All game + SDK code at -O2 (pspoke builds everything -O2; SS fixed decomp UB it exposed, e.g. pspoke patch 0196) | **partial**: SDK trees g3d/fx/gx (#37) + g2d/gfd/spl (#39) at -O2; `src/` opt-in via `PBW2_GAME_OPT_SRC` (grok/field-perf-2), default -O0 | **high** (update= is game CPU). Needs the hardware A/B below before the default flips |
 | GPU 2D compositor (gpucomp.c) | **missing** | **high**: would remove the CPU compose (field 12–17 ms on core 2) *and* the 3D readback (6.4–9.1 ms on the game thread). Large; needs hardware iteration, own branch, toggle off by default |
 | 3D work on worker cores (g3thr.c) | **missing** (B2W2 core layout differs; GX decode on the game thread) | medium-high; bit-identity hazards listed in the battle notes |
 | fps60 interpolation, hidden-rows skip, GPU right eye | **n/a** as is (melonDS-renderer specific) | — |
 | vram_frame_gen, heapwait | **n/a** (SS-specific bug / no B2W2 stall) | — |
+
+### Game code at -O2, opt-in (grok/field-perf-2)
+
+- Build variable `PBW2_GAME_OPT_SRC` (default none): `field` = `src/gfl,src/field,src/system`, `all` = `src`, or a comma list. Same safety flags as the SDK trees (`-fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks`, the equivalents of what SoulSilver's pspoke needed for its decomp under -O2).
+- Audit at -O2 with GCC 16.1 (`-Wuninitialized -Wmaybe-uninitialized -Wreturn-type`): all 591 files in the three trees compile. 1 `-Wreturn-type` (`CreateGameEntryPointEvent`: only an invalid entry point falls off the end). 126 `-Wmaybe-uninitialized`; the ones checked are guarded locals or original-game bugs the decomp already marks under `BUGFIX` (e.g. `SpawnZoneNPCByUID` returns an unset actor when no NPC matches). Those read a stale value at either level, but a *different* stale value at -O2, which is the main reason this stays opt-in until hardware says it is fine. No call-free busy-wait loops exist in these trees, so nothing waiting on an IRQ-written flag can be hoisted.
+- Size: `.3dsx` 9,970,208 -> 8,873,596 bytes with `field`.
+- Emulator smoke (Azahar, same keys): title and professor intro render the same at both settings; the only pixel differences are animation phase (title shimmer, text-arrow blink), as between two identical builds.
+- Hardware A/B: build `grok/field-perf-2` (default) and `grok/field-perf-2-gameO2` (default flipped to `field`), walk the same field route, compare `[PERF2] main-loop update=` and `[PERF] LCD`; also check scripted events, NPC spawns, map changes, a battle and a save.
+
+### Readback conversion off the game thread: not this round
+
+The resolve's fence is `C3D_FrameBegin` on the game thread, and citro3d is single-threaded; a worker would need its own wait on the transfer, and the converted frame is published (memcpy to `s_display` under the display lock) immediately after the resolve in `publish_swap`. Overlapping the convert with the next frame's work therefore means publishing after `render_with_pica` of the next frame, i.e. reordering the publish. Not clearly safe in one round; it belongs with the GPU 2D compositor, which removes the readback outright.
+
+### Cheaper 3D command decoder: no clear hot spot yet
+
+The FIFO decoder (`PbW2_G3FifoWord`) is a table lookup per word; the per-command cost is in `g3_command_impl` (matrix concat via fx, now -O2) and the raster's vertex path. A specialised 4x3/3x3/scale/translate concat would be output-identical but its size is unmeasured. Wait for `[PERF2] gx per frame` from a field hardware log; if `fifo us` is several ms, that is the next pure-speed change.
 
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
