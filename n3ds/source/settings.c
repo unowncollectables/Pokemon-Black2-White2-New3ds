@@ -201,6 +201,9 @@ static const RowDef s_playRows[] = {
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
+#ifdef PBW2_GPU_GEOMETRY
+    { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
+#endif
 };
 static const RowDef s_debugRows[] = {
     { "FPS counter", "fps_counter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show the measured presentation rate on the top screen." },
@@ -469,6 +472,10 @@ void Settings_Init(const char *dir) {
      * what tells a run log which world it is in. */
     Log_Line("FS", "zone prefetch: %s (setting zone_prefetch, SYSTEM tab)",
              PbW2_ConfigGetBool("zone_prefetch", false) ? "on" : "off");
+#ifdef PBW2_GPU_GEOMETRY
+    Log_Line("PRES", "gpu present: %s at boot (setting gpu_present, SYSTEM tab)",
+             PbW2_ConfigGetBool("gpu_present", false) ? "on" : "off");
+#endif
 }
 
 bool Settings_FpsCounterOn(void) {

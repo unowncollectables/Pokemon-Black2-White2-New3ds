@@ -135,4 +135,29 @@ const uint16_t *PbW2_PicaResolvedCentreRight(void);
  * Consumed by that Finish call. */
 void PbW2_PicaSetForceSync(bool force);
 
+
+/* In-frame GPU present (grok/gpu-present, setting gpu_present; see the
+ * lane's comment in g3_pica.c). Present thread only, except where
+ * noted; the game thread does all citro3d work inside its own frames.
+ * Available: requests the lane (allocated by the game thread at its
+ * next PbW2_PicaBegin) and reports whether it is ready. BeginFill:
+ * claims a set to stage this present into (-1: none free).
+ * Stage: copies one eye's srcW x 192 RGB565 picture (srcW 256 or 320)
+ * into the set, to be drawn into the landscape rect (rx, ry, rw, rh).
+ * Publish: hands the set to the game thread (or frees it if nothing
+ * was staged). NewestDone: the most recent finished set, or -1.
+ * Output: one eye's finished 240x400 framebuffer image (cache
+ * invalidated). Counters: sets emitted / fenced by the game thread. */
+bool PbW2_GpPresentAvailable(void);
+int PbW2_GpPresentBeginFill(uint32_t seq);
+void PbW2_GpPresentStage(int set, int eye, const uint16_t *src, unsigned srcW, unsigned rx, unsigned ry,
+                         unsigned rw, unsigned rh);
+void PbW2_GpPresentPublish(int set, bool sharp);
+int PbW2_GpPresentNewestDone(uint32_t *seq, unsigned *eyes, bool *sharp, unsigned *srcW);
+const uint16_t *PbW2_GpPresentOutput(int set, int eye);
+void PbW2_GpPresentCounters(unsigned *emitted, unsigned *fenced, unsigned *idleFrames);
+/* Game thread, before its vblank wait: the lane's own non-blocking
+ * C3D frame for scenes without a 3D layer (see g3_pica.c). */
+void PbW2_PicaPresentIdle(void);
+
 #endif
