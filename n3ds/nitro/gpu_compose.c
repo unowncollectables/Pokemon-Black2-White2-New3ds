@@ -20,7 +20,9 @@
 
 #if defined(PBW2_LINK_GAME)
 
+#include "g3_raster.h"
 #include "log.h"
+#include "scene.h"
 #include "nitro/gx.h"
 
 #include <stdio.h>
@@ -49,7 +51,7 @@ static const char *const kVetoNames[VETO_COUNT] = {
 };
 
 typedef struct {
-    unsigned frames, eligible, with3d;
+    unsigned frames, eligible, with3d, wide3d;
     unsigned veto[VETO_COUNT];
 } Census;
 
@@ -124,6 +126,10 @@ void PbW2_GpuComposeCensus(const u8 *regs, int is_sub, const u16 *oam) {
     unsigned vetoes = classify(regs, is_sub, oam, &has3d);
     ++c->frames;
     c->with3d += has3d;
+    /* Wide 3D (wide_field) needs the side margins, which stage 1 of
+     * SoulSilver's compositor does not draw: counted apart so the log
+     * says how many eligible frames are also wide. */
+    c->wide3d += has3d && PbW2_G3PublishedWide();
     if (!vetoes) ++c->eligible;
     for (unsigned v = 0; v < VETO_COUNT; ++v)
         if (vetoes & (1u << v)) ++c->veto[v];
@@ -133,8 +139,9 @@ void PbW2_GpuComposeCensus(const u8 *regs, int is_sub, const u16 *oam) {
     for (unsigned v = 0; v < VETO_COUNT && n < (int)sizeof line - 24; ++v)
         if (c->veto[v]) n += snprintf(line + n, sizeof line - (size_t)n, " %s=%u", kVetoNames[v], c->veto[v]);
     if (!n) snprintf(line, sizeof line, " none");
-    Log_Line("GPUC", "%s engine: %u/%u frames in the stage-1 subset (%u with 3D on BG0); vetoes:%s",
-             is_sub ? "sub" : "main", c->eligible, c->frames, c->with3d, line);
+    Log_Line("GPUC", "%s engine (overlay %u): %u/%u frames in the stage-1 subset (%u with 3D on BG0, %u of them wide); vetoes:%s",
+             is_sub ? "sub" : "main", (unsigned)PbW2_SceneCurrentOverlay(), c->eligible, c->frames, c->with3d,
+             c->wide3d, line);
     memset(c, 0, sizeof *c);
 }
 

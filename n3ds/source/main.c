@@ -248,6 +248,21 @@ static void Shutdown(void) {
     if (gameParked) gfxExit();
 }
 
+/* Runs on the main thread inside aptMainLoop. Cold: once per HOME
+ * press, sleep or exit. Log_Flush serialises with the io worker's
+ * drip through its own flush lock. */
+static void apt_hook(APT_HookType hook, void *param) {
+    (void)param;
+    const char *what = hook == APTHOOK_ONSUSPEND ? "home/suspend"
+                       : hook == APTHOOK_ONSLEEP  ? "sleep"
+                       : hook == APTHOOK_ONEXIT   ? "exit"
+                       : hook == APTHOOK_ONRESTORE ? "restore"
+                       : hook == APTHOOK_ONWAKEUP ? "wakeup" : NULL;
+    if (!what) return;
+    Log_Line("3DS", "apt: %s", what);
+    if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP || hook == APTHOOK_ONEXIT) Log_Flush();
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -294,9 +309,27 @@ int main(int argc, char **argv) {
              "requested"
 #endif
     );
+    {
+        /* Memory split (grok/mega-perf-2): run31 reached PICA init with
+         * 3.5 MiB less linear free than run29 and the GPU present lane
+         * declined on it. libctru sizes the heaps from what the launcher
+         * leaves the app, so log the split to tell launcher from build. */
+        extern u32 __ctru_heap_size, __ctru_linear_heap_size;
+        Log_Line("3DS", "memory: heap %lu KiB, linear %lu KiB (free %lu KiB), app region %lu KiB (used %lu KiB)",
+                 (unsigned long)(__ctru_heap_size / 1024), (unsigned long)(__ctru_linear_heap_size / 1024),
+                 (unsigned long)(linearSpaceFree() / 1024),
+                 (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024),
+                 (unsigned long)(osGetMemRegionUsed(MEMREGION_APPLICATION) / 1024));
+    }
     Log_Line("3DS", "game C %d/%d library C %d/%d", PBW2_GAME_C_OK, PBW2_GAME_C_TOTAL, PBW2_LIB_C_OK,
              PBW2_LIB_C_TOTAL);
 
+    /* HOME / sleep / exit (from SoulSilver main3ds.c syncOnApt): write
+     * the log ring to the SD card now, in case the app never comes
+     * back (power-off from the HOME menu, battery dying in sleep). The
+     * save needs nothing here: save_shim already syncs every write. */
+    static aptHookCookie s_aptCookie;
+    aptHook(&s_aptCookie, apt_hook, NULL);
     Save_Init();
     Settings_Init(PBW2_SD_DIR);
     /* Measure the 804 MHz speed-up main asked for above (the log line
@@ -371,6 +404,7 @@ int main(int argc, char **argv) {
         } else if ((flags & PBW2_SCREEN_TOP) && Settings_FpsCounterOn() && PbW2_GameHasPresented()) {
             FpsOverlay_Draw();
         }
+        if ((flags & PBW2_SCREEN_TOP) && !Settings_Open() && PbW2_GameHasPresented()) BatteryWarn_Draw();
         /* Followers Behaviour Stage 2: the talk-reaction line,
          * staged by the game thread, drawn here on the host's
          * present pass (bottom of the top screen; the FPS block

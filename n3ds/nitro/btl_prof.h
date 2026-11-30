@@ -53,8 +53,32 @@ typedef struct {
     uint32_t fifoCalls, fifoWords, fifoCmds, directCmds, matrixCmds;
     uint32_t vertices, litNormals;
     uint32_t trisIn, trisOffscreen, trisClipped, trisCulled, trisGpu, trisCpu;
+    /* Sampled split of fifoTicks (grok/mega-perf-2, verbose log mode
+     * only): one call in 64 of each kind is timed and charged x64, so
+     * the estimate costs ~1/64 of the tick reads a full split would. vtx = vertex transform and
+     * classify (emit_vertex before assembly), lit = NORMAL (lighting),
+     * mtx = matrix commands and clip-matrix rebuilds, tri = triangle
+     * submission (clip, viewport, parallax, batch), tex = the
+     * texture_state + gpu_material share of tri. */
+    uint64_t estVtxTicks, estLitTicks, estMtxTicks, estTriTicks, estTexTicks;
 } PbW2_G3ProfCounters;
 extern PbW2_G3ProfCounters PbW2_G3Prof;
+/* Sampled split helpers: start returns 0 (no tick read) for 63 calls
+ * in 64, and always when the log is not in verbose mode; end charges
+ * a sampled call's ticks x64 to acc. */
+extern uint8_t PbW2_GxSampleOn;
+static inline uint64_t PbW2_GxSampleStart(uint32_t *counter) {
+    return (!PbW2_GxSampleOn || (++*counter & 63u)) ? 0 : svcGetSystemTick();
+}
+/* Ticks a back-to-back pair of tick reads costs, measured once at
+ * intercept init and subtracted from every sample. */
+extern uint32_t PbW2_GxSampleBias;
+static inline void PbW2_GxSampleEnd(uint64_t start, uint64_t *acc) {
+    if (start) {
+        uint64_t d = svcGetSystemTick() - start;
+        *acc += (d > PbW2_GxSampleBias ? d - PbW2_GxSampleBias : 0) << 6;
+    }
+}
 /* Per-ground draw time inside BtlvStage_Draw (btlv_stage.c). */
 extern uint64_t PbW2_BtlStageActorTicks[2];
 

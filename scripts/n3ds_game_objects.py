@@ -57,7 +57,7 @@ def includes() -> list[str]:
 # meant at -O0: no strict-aliasing assumptions, wrapping signed
 # overflow, and no deletion of null-pointer checks.
 #
-# PBW2_GAME_OPT_LIBS unset      -> DEFAULT_OPT_LIBS (NNS g3d/g2d/gfd, NITRO fx/gx, SPL)
+# PBW2_GAME_OPT_LIBS unset      -> DEFAULT_OPT_LIBS (NNS g3d/g2d/gfd/fnd, NITRO fx/gx/std/math/mi, SPL)
 # PBW2_GAME_OPT_LIBS=none or "" -> opt-out: every object at -O0 as before
 # PBW2_GAME_OPT_LIBS=a,b        -> exactly those comma-separated prefixes
 # -fno-aggressive-loop-optimizations (grok/mega-perf): a few original
@@ -72,8 +72,15 @@ OPT_FLAGS = ["-O2", "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer
 # the other SDK trees that are actually linked; the rest of lib/ is
 # replaced by host code. SoulSilver and Platinum build all of their
 # game and SDK code at -O2.
+# grok/mega-perf-2: the other linked SDK C that runs during play joins
+# them: NNS fnd (the expanded/frame/unit heaps behind every game
+# allocation), NITRO std (string/sprintf), math (CRC/SHA-1/MD5 for save
+# checksums) and mi (the DMA wrappers, which call host copies). Audited
+# at -O2: no warnings, no polling loops (those live in snd/card/os,
+# which stay -O0).
 DEFAULT_OPT_LIBS = ("lib/nnsys/src/g3d,lib/nitro/src/fx,lib/nitro/src/gx,"
-                    "lib/nnsys/src/g2d,lib/nnsys/src/gfd,lib/spl/src")
+                    "lib/nnsys/src/g2d,lib/nnsys/src/gfd,lib/spl/src,"
+                    "lib/nnsys/src/fnd,lib/nitro/src/std,lib/nitro/src/math,lib/nitro/src/mi")
 
 
 # Game code (src/) is a separate list from the library default above

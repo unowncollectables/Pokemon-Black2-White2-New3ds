@@ -8,12 +8,22 @@ Short rules pointer: [AGENTS.md](../AGENTS.md).
 
 GPU 2D compositor: stage 0 only (setting `gpu_compose`, SYSTEM tab,
 default off) logs `[GPUC]` eligibility per 240 composes; it draws
-nothing. See the perf catalogue for the plan.
+nothing. See the perf catalogue for the plan and
+[perf/grok-gap-audit.md](perf/grok-gap-audit.md) for the Run 31 census.
+
+Run 31 (all of src/ at -O2) showed no -O2 breakage. The field's update
+time is mostly GX command execution (`[PERF2] gx per frame` fifo ~7 ms);
+`[PERF2] gx split est` (verbose log) splits it into vertex, lighting,
+matrix and triangle work for Run 32. `[3DS] memory:` at boot logs the
+heap split (GPU present declined in Run 31 on 3.5 MiB less linear).
+Settings added in grok/mega-perf-2: `battery_warn` (SYSTEM tab, default
+off). HOME / sleep / exit now flush the log ring (`[3DS] apt:`).
 
 Game and library C was compiled at -O0. Now -O2 by default, with
 -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks:
 
-- SDK trees NNS g3d/g2d/gfd, NITRO fx/gx and SPL (#37, #39). Opt out with
+- SDK trees NNS g3d/g2d/gfd/fnd, NITRO fx/gx/std/math/mi and SPL (#37, #39,
+  grok/mega-perf-2; NITRO os/snd/card stay -O0: they poll hardware). Opt out with
   `PBW2_GAME_OPT_LIBS=none` (or empty).
 - Game code: all of `src/` since grok/mega-perf (#40 had `src/gfl`,
   `src/field`, `src/system`). Opt out with `PBW2_GAME_OPT_SRC=none`

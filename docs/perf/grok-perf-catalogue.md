@@ -92,6 +92,32 @@ The resolve's fence is `C3D_FrameBegin` on the game thread, and citro3d is singl
 
 The FIFO decoder (`PbW2_G3FifoWord`) is a table lookup per word; the per-command cost is in `g3_command_impl` (matrix concat via fx, now -O2) and the raster's vertex path. A specialised 4x3/3x3/scale/translate concat would be output-identical but its size is unmeasured. Wait for `[PERF2] gx per frame` from a field hardware log; if `fifo us` is several ms, that is the next pure-speed change.
 
+## Run 31 (hardware, #41 build: all of src/ at -O2) vs Run 29
+
+**-O2 breakage check:** none found. No assert, `Log_Error` or fault line; run summary `errors=0`; every boot in the health file since the -O2 builds is clean; field, map changes (445/444), a full battle and the return to the field all ran. The exit hit `game side did NOT park in 2 s ... (render (C3D frame fence))`, the GPU-fence starvation path the exit code has handled since Run 25 (teardown skipped, OS reclaims); it is not new with -O2.
+
+| Measure | Run 29 (lib -O2 only) | Run 31 (src -O2) |
+|---|---|---|
+| Field main-loop `update=` | 9.1–12.9 ms | 8.6–12.0 ms (same route: 8.6–9.1 ms in the steady windows) |
+| Field `render=` (readback resolve) | 5.0–8.6 ms | 5.0–7.5 ms; `frame and readback avg` 7.4–9.4 ms |
+| Field `[PERF2] gx per frame` fifo | n/a (added in #39) | 6.7–10.8 ms for 2,900–4,200 vertices, 1,500–2,200 triangles in |
+| Field LCD / GX swaps | 15–25 fps | 15–25 fps; GX swaps 17–27 fps |
+| Battle phases total | 8.7–11.5 ms | 9.7–11.9 ms |
+| Battle drawstage (two grounds) | 6.3–6.8 ms (3.0–3.4 ms per ground) | 6.6–7.5 ms (3.2–3.9 ms per ground) |
+| Battle stage gx-fifo, 1,411 vtx / 685 tris | 5.95–6.42 ms | 6.29–7.10 ms |
+| Battle LCD | 30 fps | 28–30 fps |
+| GPU refusals / CPU fallbacks | none | none (`fallback 0x00`, every swap GPU) |
+| Audio | clean | clean: 47 sequences with 0 dropped notes, 2 with 1–2, no stream or DSP errors |
+
+What it says:
+
+1. -O2 of the game code bought ~0.5–1 ms of `update=`. The field's update is not game logic: **the GX command execution (`fifo us`) is ~7 of its ~9 ms**, about 2.2 µs per vertex in the field and ~4.6 µs per vertex in the battle grounds (lit, bone-matrix heavy). That code (n3ds/nitro, always -O2) did not change, which is why the battle numbers did not move.
+2. `g3_tex_cache` was switched on mid-run (line 616): 93% hits, but the per-vertex fifo cost stayed at 2.2–2.4 µs. The texture-state rebuild is not the hot spot on hardware.
+3. **GPU present never ran:** PICA init saw `linear free 18827 KiB` (Run 29: 22412 KiB) and the lane declined (needs 20499 KiB). Same settings; the .3dsx is 3.45 MiB *smaller*. This PR logs the heap split at boot (`[3DS] memory:`) so Run 32 can tell a launcher/memory-mode difference from a build one.
+4. GPU compositor census (switched on mid-run): see grok-gap-audit.md. Clean field windows are 240/240 eligible; battle and most later field windows are vetoed by blending (`effect`).
+
+**This PR's instrument for the next step:** `[PERF2] gx split est us/frame: vtx= lit= mtx= tri= (tex+material=)` (field) and `battle draw <phase> gx split est` (battle): one call in 64 of each kind is timed with the tick-read cost subtracted (`bias=` ticks); verbose log mode only, so normal play pays one counter increment per call. The emulator cannot rank these (its tick counts follow JIT blocks, not ARM11 cycles); Run 32 picks the target. Candidates already ruled out: the s64-to-float conversion trick (3DS threads start with FPSCR 0x03C00000, round toward zero, as Citra/Azahar mirror; a VFP double-to-float step would then round differently from libgcc's round-to-nearest `__aeabi_l2f`).
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.
