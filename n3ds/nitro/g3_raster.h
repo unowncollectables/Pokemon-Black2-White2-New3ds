@@ -131,7 +131,31 @@ static inline u16 PbW2_G3Over(u16 fg, u16 bg, unsigned alpha) {
     unsigned b = (fg & 31) + (((bg & 31) * weight + 127) / 255);
     return ((r > 31 ? 31 : r) << 11) | ((g > 63 ? 63 : g) << 5) | (b > 31 ? 31 : b);
 }
+/* The 3D layer over the 2D picture on the native (400x240) top, as
+ * the GPU compositor's blend computes it (grok/mega-perf-6): the 3D
+ * pixel's full 8-bit colour c (its RGB555 bits + the low bits kept in
+ * the native fine plane), the layer under it widened to 8 bits the
+ * way the GPU pass uploads it (r,b: x<<3|x>>2; green from its 565
+ * value: g<<2|g>>4), then per channel round(c + d*(255-a)/255),
+ * clamped to 255 and cut to 5 bits like the RGB5A1 output transfer;
+ * green's low 565 bit is 0. Equal to PbW2_G3Over's result within 2
+ * levels (Over blends the already-truncated 5-bit colour). Display
+ * path only. */
+static inline u16 PbW2_G3OverFine(u16 px555, u16 fine, u16 bg, unsigned alpha) {
+    if (alpha == 255) return (u16)(((px555 & 31) << 11) | (((px555 >> 5) & 31) << 6) | ((px555 >> 10) & 31));
+    unsigned c[3] = {((px555 & 31) << 3) | (fine & 7), (((px555 >> 5) & 31) << 3) | ((fine >> 3) & 7),
+                     (((px555 >> 10) & 31) << 3) | ((fine >> 6) & 7)};
+    unsigned r = bg >> 11, g = (bg >> 5) & 63, b = bg & 31;
+    unsigned d[3] = {(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)};
+    unsigned w = 255 - alpha, o[3];
+    for (int i = 0; i < 3; ++i) {
+        unsigned v = (c[i] * 255 + d[i] * w + 127) / 255;
+        o[i] = (v > 255 ? 255 : v) >> 3;
+    }
+    return (u16)((o[0] << 11) | (o[1] << 6) | o[2]);
+}
 const u8 *PbW2_G3NativeAlpha(void);
+const u16 *PbW2_G3NativeFine(void);
 void PbW2_G3ReleaseNative(void);
 /* Copy the DS 3D layer, including the validity bit used for capture. */
 void PbW2_G3RasterCapture(u16 *rgb555);

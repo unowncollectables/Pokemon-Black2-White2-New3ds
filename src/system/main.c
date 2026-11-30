@@ -144,11 +144,13 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
             /* GX fast-path use (grok/mega-perf-3, setting gx_fast): how
              * much of the work above each output-identical shortcut took. */
             Log_Line("PERF2",
-                     "gx fast per frame: packets=%u of sends=%u clip reuse=%u lit memo=%u/%u material memo=%u/%u",
+                     "gx fast per frame: packets=%u of sends=%u clip reuse=%u lit memo=%u/%u material memo=%u/%u "
+                     "vtx memo=%u/%u",
                      (now->fastPackets - gxSnap.fastPackets) / n, (now->fifoCalls - gxSnap.fifoCalls) / n,
                      (now->fastClipHits - gxSnap.fastClipHits) / n, (now->fastLitHits - gxSnap.fastLitHits) / n,
                      (now->litNormals - gxSnap.litNormals) / n, (now->fastMatHits - gxSnap.fastMatHits) / n,
-                     (now->trisGpu - gxSnap.trisGpu) / n);
+                     (now->trisGpu - gxSnap.trisGpu) / n, (now->fastVtxHits - gxSnap.fastVtxHits) / n,
+                     (now->vertices - gxSnap.vertices) / n);
             /* Command-level split of the FIFO time (grok/mega-perf-4):
              * what is left after the three classes is the decoder and
              * dispatch, and screen reuse counts triangle vertices served

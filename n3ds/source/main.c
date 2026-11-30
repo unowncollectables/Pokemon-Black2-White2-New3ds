@@ -175,8 +175,26 @@ static void Shutdown(void) {
         u64 deadline = svcGetSystemTick() + 2ull * SYSCLOCK_ARM11;
         int lastCount = -1;
         u64 stableSince = 0;
-        bool parked = false;
+        bool parked = false, fenceStuck = false;
+        /* Runs 31-33: on HOME close the game thread sits in a C3D frame
+         * fence whose GSP events no longer arrive, so the 2 s deadline
+         * always ran out there. A thread seen in the render phase
+         * without a break for 300 ms is that case (a live fence takes
+         * well under one frame): stop waiting for it. The teardown is
+         * the same unparked path the deadline takes, only 1.7 s
+         * sooner; nothing resets or kills anything. */
+        u64 renderSince = 0;
         while (svcGetSystemTick() < deadline) {
+            if (Pbw2_HostGamePhase() == PBW2_PHASE_RENDER) {
+                if (!renderSince) renderSince = svcGetSystemTick();
+                else if (svcGetSystemTick() - renderSince >= 3ull * SYSCLOCK_ARM11 / 10 &&
+                         Pbw2_HostGameParkCount() == 0) {
+                    fenceStuck = true;
+                    break;
+                }
+            } else {
+                renderSince = 0;
+            }
             int count = Pbw2_HostGameParkCount();
             if (count > 0 && count == lastCount) {
                 if (!stableSince) {
@@ -197,9 +215,11 @@ static void Shutdown(void) {
                      lastCount, Pbw2_HostGamePhaseName(phaseAtRequest));
             ExitMilestone(note);
         } else {
-            char note[160];
+            char note[224];
             snprintf(note, sizeof note,
-                     "game side did NOT park in 2 s; tearing down anyway (at request: %s; last seen: %s)",
+                     fenceStuck ? "game side held in the frame fence for 300 ms (no GPU events after HOME); tearing "
+                                  "down without it (at request: %s; last seen: %s)"
+                                : "game side did NOT park in 2 s; tearing down anyway (at request: %s; last seen: %s)",
                      Pbw2_HostGamePhaseName(phaseAtRequest),
                      Pbw2_HostGamePhaseName(Pbw2_HostGamePhase()));
             ExitMilestone(note);

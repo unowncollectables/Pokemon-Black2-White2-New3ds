@@ -5,6 +5,7 @@
 
 #include "host.h"
 #include "log.h"
+#include "workers.h"
 
 #include <3ds.h>
 #include <citro3d.h>
@@ -57,6 +58,13 @@ static u32 *s_pixelsRight;
 static C3D_RenderTarget *s_wideTargetRight;
 static u32 *s_widePixelsRight;
 static bool s_widePairUnavailable;
+
+/* The native frame's low colour bits (3 per channel), for the exact
+ * 3D-over-2D blend (PbW2_G3OverFine). NULL: not kept. */
+static u16 *s_nativeFine;
+void PbW2_PicaSetNativeFine(u16 *fine) {
+    s_nativeFine = fine;
+}
 
 void PbW2_PicaSetFrameWidth(unsigned width, u16 *native, u8 *centreAlpha, u8 *nativeAlpha) {
     s_renderWidth = width;
@@ -135,6 +143,7 @@ typedef struct {
     u8 *centreAlpha, *nativeAlpha;
     u8 *centreAlphaRight;
     uint64_t queueTicks;
+    u16 *nativeFine;
 } PicaPending;
 
 static PicaPending s_pending;
@@ -685,24 +694,35 @@ bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest te
  * native row feeds at most one centre row and no second pass over the
  * native buffer is needed. Pixel output is identical to the old
  * two-pass version. */
-static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
-                          unsigned outputWidth, unsigned renderWidth,
-                          u16 *native, u16 *centre, u8 *centreAlpha, u8 *nativeAlpha) {
+typedef struct {
+    const u32 *pixels;
+    unsigned stride, height, outputWidth, renderWidth;
+    u16 *native, *centre;
+    u8 *centreAlpha, *nativeAlpha;
+    u16 *nativeFine;
+} ConvertJob;
+
+static int16_t s_rowMap[LCD_HEIGHT];
+
+/* Converts result rows [y0, y1). Rows are independent: each native row
+ * writes its own output rows and at most one centre row (s_rowMap is
+ * one-to-one), so any split of the range gives the same picture. */
+static void convert_rows(const ConvertJob *job, unsigned y0, unsigned y1) {
+    const u32 *pixels = job->pixels;
+    unsigned stride = job->stride, height = job->height, outputWidth = job->outputWidth;
+    unsigned renderWidth = job->renderWidth;
+    u16 *native = job->native, *centre = job->centre, *nativeFine = job->nativeFine;
+    u8 *centreAlpha = job->centreAlpha, *nativeAlpha = job->nativeAlpha;
     u16 *output = native ? native : centre;
-    static int16_t rowMap[LCD_HEIGHT];
-    static bool rowMapReady;
-    if (native && !rowMapReady) {
-        for (unsigned y = 0; y < LCD_HEIGHT; ++y) rowMap[y] = -1;
-        for (unsigned y = 0; y < HEIGHT; ++y) rowMap[(10 * y + 5) / 8] = (int16_t)y;
-        rowMapReady = true;
-    }
+    const int16_t *rowMap = s_rowMap;
     /* Prefetch the next row before converting the current one. The render
      * targets are exactly as tall as the longest viewport they serve. */
-    for (unsigned y = 0; y < height; ++y) {
+    for (unsigned y = y0; y < y1; ++y) {
         if (y + 1 < height) __builtin_prefetch(pixels + (y + 1) * stride, 0, 0);
         const u32 *src = pixels + y * stride;
         u8 *alpha = (native ? nativeAlpha : centreAlpha) + y * outputWidth;
         u16 *dst = output + y * outputWidth;
+        u16 *fine = native && nativeFine ? nativeFine + y * outputWidth : NULL;
         for (unsigned x = 0; x < outputWidth; x += 8) {
             /* Stream ahead within the row: the readback was just
              * invalidated, so every line comes from FCRAM. 8 pixels
@@ -714,6 +734,14 @@ static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
                 alpha[x + j] = rgba & 255;
                 dst[x + j] = ((rgba >> 27) & 31) | ((rgba >> 14) & 0x3e0) | ((rgba >> 1) & 0x7c00)
                              | ((rgba & 255) > 3 ? 0x8000 : 0);
+            }
+            if (fine) {
+                /* The three bits each channel loses above, kept for the
+                 * exact 3D-over-2D blend (PbW2_G3OverFine). */
+                for (unsigned j = 0; j < 8; ++j) {
+                    u32 rgba = src[x + j];
+                    fine[x + j] = (u16)(((rgba >> 24) & 7) | ((rgba >> 13) & 0x38) | ((rgba >> 2) & 0x1c0));
+                }
             }
         }
         if (native) {
@@ -729,6 +757,110 @@ static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
             }
         }
     }
+}
+
+/* Readback split (grok/mega-perf-6; setting readback_split, SYSTEM
+ * tab, default OFF): the convert's upper half of the rows runs on a
+ * core-2 worker while the calling thread converts the lower half, and
+ * the call returns only when both halves are done. Same rows, same
+ * code, same output buffers: the picture is identical (test-g3
+ * "Readback split"). The 3D frame is not delayed: the convert still
+ * happens at the same point, in about half the time.
+ *
+ * Why not the whole convert off the game thread: the worker would
+ * need to know when the readback transfer has finished, and the only
+ * safe signal is citro3d's frame fence, which only the game thread
+ * may wait on (the libctru gx queue runs up to three commands at
+ * once, so a marker command queued after the transfer can finish
+ * first).
+ *
+ * Watchdog (the compose worker's rule): a job the worker has not
+ * claimed in 150 ms is taken back and converted inline, and the split
+ * is off for the rest of the boot. A claimed job is always waited for. */
+static bool s_splitEnabled, s_splitTried, s_splitDead;
+static Worker *s_splitWorker;
+static Handle s_splitKick, s_splitDone;
+static ConvertJob s_splitJob;
+static unsigned s_splitY0, s_splitY1;
+static int s_splitPosted;
+static unsigned s_splitFrames;
+
+static void split_worker_main(void *arg) {
+    Worker *worker = arg;
+    while (Worker_Run(worker)) {
+        if (R_FAILED(svcWaitSynchronization(s_splitKick, 50000000LL))) continue;
+        if (!__atomic_exchange_n(&s_splitPosted, 0, __ATOMIC_ACQUIRE)) continue;
+        convert_rows(&s_splitJob, s_splitY0, s_splitY1);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        svcSignalEvent(s_splitDone);
+    }
+}
+
+static bool split_ensure(void) {
+    if (s_splitWorker) return true;
+    if (s_splitTried) return false;
+    s_splitTried = true;
+    if (R_FAILED(svcCreateEvent(&s_splitKick, RESET_ONESHOT)) ||
+        R_FAILED(svcCreateEvent(&s_splitDone, RESET_ONESHOT))) {
+        Log_Line("GPU", "readback split: event create failed, convert stays on one thread");
+        return false;
+    }
+    /* Above the compose worker (0x30) on the same core: the game
+     * thread is waiting on this half. */
+    if (!Workers_Start("readback", split_worker_main, 0x2C, 2, &s_splitWorker)) {
+        Log_Line("GPU", "readback split: worker start failed, convert stays on one thread");
+        return false;
+    }
+    return true;
+}
+
+void PbW2_PicaSetReadbackSplit(bool enabled) {
+    if (enabled != s_splitEnabled)
+        Log_Line("GPU", "readback split worker: %s (setting readback_split, SYSTEM tab)", enabled ? "on" : "off");
+    s_splitEnabled = enabled;
+}
+
+unsigned PbW2_PicaSplitFrames(void) {
+    return s_splitFrames;
+}
+
+static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
+                          unsigned outputWidth, unsigned renderWidth,
+                          u16 *native, u16 *centre, u8 *centreAlpha, u8 *nativeAlpha, u16 *nativeFine) {
+    static bool rowMapReady;
+    if (native && !rowMapReady) {
+        for (unsigned y = 0; y < LCD_HEIGHT; ++y) s_rowMap[y] = -1;
+        for (unsigned y = 0; y < HEIGHT; ++y) s_rowMap[(10 * y + 5) / 8] = (int16_t)y;
+        rowMapReady = true;
+    }
+    ConvertJob job = {pixels, stride, height, outputWidth, renderWidth, native, centre, centreAlpha, nativeAlpha,
+                      nativeFine};
+    if (!s_splitEnabled || s_splitDead || height < 16 || !split_ensure()) {
+        convert_rows(&job, 0, height);
+        return;
+    }
+    unsigned mid = height / 2;
+    s_splitJob = job;
+    s_splitY0 = mid;
+    s_splitY1 = height;
+    svcClearEvent(s_splitDone);
+    __atomic_store_n(&s_splitPosted, 1, __ATOMIC_RELEASE);
+    svcSignalEvent(s_splitKick);
+    convert_rows(&job, 0, mid);
+    if (R_SUCCEEDED(svcWaitSynchronization(s_splitDone, 150000000LL))) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        ++s_splitFrames;
+        return;
+    }
+    if (__atomic_exchange_n(&s_splitPosted, 0, __ATOMIC_ACQUIRE)) {
+        s_splitDead = true;
+        Log_Line("GPU", "readback split worker unresponsive (150 ms): half converted inline, split off for this boot");
+        convert_rows(&job, mid, height);
+        return;
+    }
+    svcWaitSynchronization(s_splitDone, U64_MAX);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    ++s_splitFrames;
 }
 
 static void finish_stats(uint64_t ticks, uint64_t queueTicks, uint64_t resolveTicks) {
@@ -817,7 +949,8 @@ bool PbW2_PicaResolvePending(void) {
     GSPGPU_InvalidateDataCache(s_pending.pixels, s_pending.stride * s_pending.height * sizeof(*s_pending.pixels));
     s_invalidateTicks += svcGetSystemTick() - invalidateStart;
     convert_frame(s_pending.pixels, s_pending.stride, s_pending.height, s_pending.outputWidth,
-                  s_pending.renderWidth, s_pending.native, s_stage, s_pending.centreAlpha, s_pending.nativeAlpha);
+                  s_pending.renderWidth, s_pending.native, s_stage, s_pending.centreAlpha, s_pending.nativeAlpha,
+                  s_pending.nativeFine);
     if (s_pending.pair) {
         /* The right eye converts in the same resolve, from the same
          * fence: the pair is never half-converted, so the raster can
@@ -826,7 +959,7 @@ bool PbW2_PicaResolvePending(void) {
         GSPGPU_InvalidateDataCache(s_pending.pixelsRight,
                                    s_pending.stride * s_pending.height * sizeof(*s_pending.pixelsRight));
         convert_frame(s_pending.pixelsRight, s_pending.stride, s_pending.height, s_pending.outputWidth,
-                      s_pending.renderWidth, NULL, s_stageRight, s_pending.centreAlphaRight, NULL);
+                      s_pending.renderWidth, NULL, s_stageRight, s_pending.centreAlphaRight, NULL, NULL);
     }
     s_resolvedPair = s_pending.pair;
     uint64_t resolveTicks = svcGetSystemTick() - start;
@@ -1426,6 +1559,7 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
          * thread's serial path — that is the entire saving. */
         s_pending = (PicaPending){true, false, pixels, NULL, stride, height, outputWidth, s_renderWidth,
                                   s_native, s_centreAlpha, s_nativeAlpha, NULL, svcGetSystemTick() - start};
+        s_pending.nativeFine = s_native ? s_nativeFine : NULL;
         return true;
     }
     /* Beginning the next frame waits for its predecessor, including the transfer. */
@@ -1440,7 +1574,8 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     uint64_t invalidateStart = svcGetSystemTick();
     GSPGPU_InvalidateDataCache(pixels, stride * height * sizeof(*pixels));
     s_invalidateTicks += svcGetSystemTick() - invalidateStart;
-    convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result, s_centreAlpha, s_nativeAlpha);
+    convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result, s_centreAlpha, s_nativeAlpha,
+                  s_native ? s_nativeFine : NULL);
     s_fenceTicks += fenceTicks;
     s_convertTicks += svcGetSystemTick() - fenceStart - fenceTicks;
     ++s_splitCount;
@@ -1619,10 +1754,10 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     GSPGPU_InvalidateDataCache(pixelsL, stride * HEIGHT * sizeof(*pixelsL));
     convert_frame(pixelsL, stride, HEIGHT, s_pairStage.outputWidth, s_pairStage.renderWidth,
-                  NULL, s_pairStage.result, s_pairStage.centreAlpha, NULL);
+                  NULL, s_pairStage.result, s_pairStage.centreAlpha, NULL, NULL);
     GSPGPU_InvalidateDataCache(pixelsR, stride * HEIGHT * sizeof(*pixelsR));
     convert_frame(pixelsR, stride, HEIGHT, s_renderWidth, s_renderWidth,
-                  NULL, result, s_centreAlpha, NULL);
+                  NULL, result, s_centreAlpha, NULL, NULL);
     s_pairStage.staged = false;
     finish_stats(svcGetSystemTick() - start, 0, 0);
     return true;

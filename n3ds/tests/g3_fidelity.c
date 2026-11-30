@@ -1612,11 +1612,23 @@ static void fuzz_matrix(unsigned mode) {
     fuzz_cmd(op, a);
 }
 
+/* Recently sent full vertices, resent now and then the way shared
+ * corners are (the clip-vertex memo's hits). Reset per fuzz run so the
+ * reference and fast runs see the same stream. */
+static u32 recent[8][2];
+static unsigned recentCount;
 static void fuzz_vertex(void) {
     u32 a[2];
     unsigned kind = fuzz32() % 8;
     s16 x = fuzz_fx(3000), y = fuzz_fx(3000), z = fuzz_fx(2000);
-    if (kind < 5) { a[0] = (u16)x | ((u32)(u16)y << 16); a[1] = (u16)z; fuzz_cmd(0x23, a); }
+    if (kind < 2 && recentCount) {
+        unsigned pick = fuzz32() % (recentCount < 8 ? recentCount : 8);
+        fuzz_cmd(0x23, recent[pick]);
+    } else if (kind < 5) {
+        a[0] = (u16)x | ((u32)(u16)y << 16); a[1] = (u16)z; fuzz_cmd(0x23, a);
+        recent[recentCount++ & 7][0] = a[0];
+        recent[(recentCount - 1) & 7][1] = a[1];
+    }
     else if (kind == 5) fuzz_cmd1(0x24, ((x >> 6) & 1023) | (((y >> 6) & 1023) << 10) | (((z >> 6) & 1023) << 20));
     else if (kind == 6) fuzz_cmd1(0x25, (u16)x | ((u32)(u16)y << 16));
     else fuzz_cmd1(0x28, (fuzz32() & 0x3fffffff));
@@ -1698,6 +1710,7 @@ static void fuzz_frame(void) {
 }
 
 static unsigned fuzz_run(bool gpu, bool fast, u32 seed) {
+    recentCount = 0;
     memset(pbw2_io, 0, sizeof pbw2_io);
     PbW2_VramHostInit();
     PbW2_G3InterceptInit();
@@ -1754,14 +1767,15 @@ static const char *check_fast_paths(bool gpu, char *detail, size_t size) {
     const PbW2_G3ProfCounters *now = &PbW2_G3Prof;
     snprintf(detail, size,
              "%lu drawn pixels equal; self-checks %u, disagreements %u; packets %lu clip %lu lit %lu material %lu "
-             "screen %lu",
+             "screen %lu vtx %lu",
              s_fuzzDrawn, PbW2_G3SelfCheckRuns, PbW2_G3SelfCheckFails, (unsigned long)(now->fastPackets - before.fastPackets),
              (unsigned long)(now->fastClipHits - before.fastClipHits),
              (unsigned long)(now->fastLitHits - before.fastLitHits),
              (unsigned long)(now->fastMatHits - before.fastMatHits),
-             (unsigned long)(now->fastScreenHits - before.fastScreenHits));
+             (unsigned long)(now->fastScreenHits - before.fastScreenHits),
+             (unsigned long)(now->fastVtxHits - before.fastVtxHits));
     if (PbW2_G3SelfCheckFails || s_fuzzDrawn < 10000) return detail;
-    if (now->fastScreenHits == before.fastScreenHits) return detail;
+    if (now->fastScreenHits == before.fastScreenHits || now->fastVtxHits == before.fastVtxHits) return detail;
     if (now->fastPackets == before.fastPackets || now->fastClipHits == before.fastClipHits ||
         now->fastLitHits == before.fastLitHits || (gpu && now->fastMatHits == before.fastMatHits))
         return detail;
@@ -2072,7 +2086,6 @@ static unsigned gc_diff(unsigned *first, unsigned *maxDelta) {
 
 /* Failure evidence for the box: both pictures, raw 400x240 RGB565. */
 void PbW2_GcDebugBuffers(const void **held, const void **target3d);
-void PbW2_G3ForceGcTranslucent(bool force);
 static void gc_dump(void) {
     const void *held, *target3d;
     PbW2_GcDebugBuffers(&held, &target3d);
@@ -2113,10 +2126,12 @@ static void gc_frame_setup(void) {
     random_oam(4 + fuzz32() % 10, -1);
 }
 
+static unsigned s_splitRan, s_splitDiffer, s_splitChecked;
 static const char *check_gc_frame(char *detail, size_t size, char *blendDetail, size_t blendSize) {
     unsigned frames = 0, recomposed = 0, mutations = 0;
     unsigned long compared = 0;
-    unsigned blendFrames = 0, blendDiffer = 0, blendMax = 0;
+    unsigned blendFrames = 0, blendDiffer = 0, blendMax = 0, blendVisible = 0;
+    bool blendFailed = false;
     s_fuzz = 0x2f6b3b1c8d3a5e77ull;
     PbW2_GpuComposeSetPresentState(true, false);
     for (unsigned state = 0; state < 12; ++state) {
@@ -2184,27 +2199,61 @@ static const char *check_gc_frame(char *detail, size_t size, char *blendDetail, 
         }
         ++mutations;
 
-        /* Blending stage (measured, not exact): translucent 3D. The
-         * game keeps such frames on the CPU; the check confirms that,
-         * then forces the GPU path through the test hook to measure. */
+        /* Translucent 3D (mega-perf-6): the CPU's 3D-over-2D blend
+         * (PbW2_G3OverFine) computes the GPU compositor's 8-bit blend,
+         * so a translucent frame must be GPU-composed and equal the
+         * CPU picture pixel for pixel. Polygon alpha varies by state. */
+        static const u32 kBlendAlpha[4] = {15, 7, 23, 1};
+        u32 blendAlpha = kBlendAlpha[state & 3];
+        u16 blendSeed = (u16)(seed ^ 1);
         PbW2_GpuComposeSetLevel(GPUC_DRAW);
-        gc_scene_triangles(15, seed);
-        if (PbW2_G3PublishedGc()) return "translucent 3D frame composed on the GPU";
-        PbW2_G3ForceGcTranslucent(true);
-        gc_scene_triangles(15, (u16)(seed ^ 1));
-        PbW2_G3ForceGcTranslucent(false);
-        if (PbW2_G3PublishedGc() && gc_take_picture() && gc_reference(15, (u16)(seed ^ 1))) {
-            unsigned d = gc_diff(&first, &maxDelta);
-            blendDiffer += d;
-            if (maxDelta > blendMax) blendMax = maxDelta;
-            ++blendFrames;
+        gc_scene_triangles(blendAlpha, blendSeed);
+        if (!PbW2_G3PublishedGc() || !gc_take_picture()) {
+            snprintf(blendDetail, blendSize, "FAIL state %u alpha %lu: translucent frame not GPU-composed", state,
+                     (unsigned long)blendAlpha);
+            blendFailed = true;
+            continue;
         }
+        if (!gc_reference(blendAlpha, blendSeed)) return "no CPU native reference";
+        unsigned d = gc_diff(&first, &maxDelta);
+        blendDiffer += d;
+        if (maxDelta > blendMax) blendMax = maxDelta;
+        if (d && !blendFailed) {
+            snprintf(blendDetail, blendSize, "FAIL state %u alpha %lu: %u pixels differ, first (%u,%u) cpu %04x gpu %04x",
+                     state, (unsigned long)blendAlpha, d, first % 400, first / 400, s_gcRef[first], s_gcPic[first]);
+            blendFailed = true;
+            gc_dump();
+        }
+        /* Readback split (mega-perf-6): the same frame converted on
+         * two threads composes to the same picture. A different
+         * frame before each, so neither is a reused frame. */
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, (u16)(seed ^ 0x7777));
+        PbW2_PicaSetReadbackSplit(true);
+        unsigned splitBefore = PbW2_PicaSplitFrames();
+        if (!gc_reference(blendAlpha, blendSeed)) return "no CPU native reference";
+        PbW2_PicaSetReadbackSplit(false);
+        s_splitRan += PbW2_PicaSplitFrames() - splitBefore;
+        memcpy(s_gcPic, s_gcRef, sizeof s_gcPic);
+        gc_scene_triangles(31, (u16)(seed ^ 0x7777));
+        if (!gc_reference(blendAlpha, blendSeed)) return "no CPU native reference";
+        s_splitDiffer += gc_diff(&first, &maxDelta);
+        ++s_splitChecked;
+        /* The blend must show: the same scene drawn opaque differs. */
+        memcpy(s_gcPic, s_gcRef, sizeof s_gcPic);
+        if (!gc_reference(31, blendSeed)) return "no CPU native reference";
+        blendVisible += gc_diff(&first, &maxDelta);
+        ++blendFrames;
     }
     PbW2_GpuComposeSetLevel(GPUC_OFF);
     PbW2_GpuComposeSetPresentState(false, false);
     PbW2_G3SetWide(false);
-    snprintf(blendDetail, blendSize, "%u translucent frames, %u pixels differ, max channel delta %u (565 units)",
-             blendFrames, blendDiffer, blendMax);
+    if (!blendFailed && blendFrames == 12 && blendVisible)
+        snprintf(blendDetail, blendSize, "PASS %u translucent frames equal (alpha 1/7/15/23; %u pixels blended)",
+                 blendFrames, blendVisible);
+    else if (!blendFailed)
+        snprintf(blendDetail, blendSize, "FAIL %u translucent frames, %u pixels differ (max %u), %u blended",
+                 blendFrames, blendDiffer, blendMax, blendVisible);
     snprintf(detail, size, "%u frames + %u recomposed frames equal (%lu pixels compared, 400x240 each), %u mutations caught",
              frames, recomposed, compared, mutations);
     return frames == 12 && recomposed == 12 && mutations == 12 ? NULL : detail;
@@ -2266,7 +2315,10 @@ int main(void) {
         failure = PbW2_PicaEnabled() ? check_gc_frame(detail, sizeof detail, blendDetail, sizeof blendDetail)
                                      : "GPU initialization";
         fprintf(f, "GPU compose native frame vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
-        fprintf(f, "GPU compose blending stage (measured) %s\n", blendDetail);
+        fprintf(f, "GPU compose translucent 3D vs CPU %s\n", blendDetail[0] ? blendDetail : "FAIL not run");
+        fprintf(f, "Readback split identical %s (%u frames compared, %u converted split, %u pixels differ)\n",
+                s_splitChecked == 12 && s_splitRan == 12 && !s_splitDiffer ? "PASS" : "FAIL", s_splitChecked,
+                s_splitRan, s_splitDiffer);
         fclose(f);
     }
     for (;;)

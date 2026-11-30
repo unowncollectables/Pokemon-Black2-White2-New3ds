@@ -215,6 +215,7 @@ static const RowDef s_systemRows[] = {
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
     { "GPU compositor (exp.)", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
+    { "Readback split (exp.)", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
 #ifdef PBW2_GPU_GEOMETRY
@@ -382,6 +383,9 @@ static void apply_display(void) {
     PbW2_G3RasterSetTexStateCache(PbW2_ConfigGetBool("g3_tex_cache", false));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 0));
+#ifdef PBW2_GPU_GEOMETRY
+    PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", false));
+#endif
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);
     PbW2_ComposeSetStereo2dMode(stereo2d);

@@ -69,6 +69,11 @@ int PbW2_PicaUpload(const PicaTexture *texture);
 unsigned PbW2_PicaTextureAlpha(int texture);
 bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest test,
                       bool decal, unsigned translucentId, bool writeDepth);
+void PbW2_PicaSetNativeFine(uint16_t *fine);
+/* Readback split (setting readback_split): half the readback convert
+ * on a core-2 worker; same picture. Frames converted split so far. */
+void PbW2_PicaSetReadbackSplit(bool enabled);
+unsigned PbW2_PicaSplitFrames(void);
 void PbW2_PicaSetFrameWidth(unsigned width, uint16_t *native, uint8_t *centreAlpha, uint8_t *nativeAlpha);
 bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result);
 /* Async readback (Build 24, SoulSilver's gpu3d_async pattern): with the

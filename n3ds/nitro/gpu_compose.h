@@ -34,9 +34,6 @@ bool PbW2_GpuComposePresentAllowed(void);
  * builds *frame from the live main-engine state if the draw level is
  * on and the frame is in the stage-2 subset. False = CPU path. */
 bool PbW2_GpuComposeBuildFrame(struct GcFrame *frame);
-/* Game thread: a native frame with partial 3D alpha, kept on the CPU
- * compositor (counted as "3d-translucent" in the draw window line). */
-void PbW2_GpuComposeNoteTranslucent(void);
 /* Present thread: a GPU-composed picture was shown (fresh = a picture
  * not shown before) or the present had to fall back. Counters only. */
 void PbW2_GpuComposeNoteShown(bool fresh);
