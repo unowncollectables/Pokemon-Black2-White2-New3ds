@@ -301,10 +301,13 @@ void PbW2_G3FifoWord(u32 word) {
 
 void PbW2_G3RecordFifo(const void *src, u32 words) {
     const u32 *p = src;
-    /* Timed only inside a battle draw phase (btl_prof.h): two tick
-     * reads per packed send, nothing otherwise. Nested sends (none
-     * today) would be timed by the outermost call only. */
-    bool timed = PbW2_G3Prof.active && !s_inFifo;
+    /* Always timed (grok/field-perf): two tick reads per packed send
+     * (~200 a frame). The battle draw phases read deltas between their
+     * own snapshots, so ticks outside them change nothing there; the
+     * main loop's [PERF2] gx line reads the per-window total for the
+     * field. Nested sends (none today) are timed by the outermost
+     * call only. */
+    bool timed = !s_inFifo;
     uint64_t start = timed ? svcGetSystemTick() : 0;
     bool outer = !s_inFifo;
     s_inFifo = true;

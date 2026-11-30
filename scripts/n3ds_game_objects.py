@@ -57,11 +57,18 @@ def includes() -> list[str]:
 # meant at -O0: no strict-aliasing assumptions, wrapping signed
 # overflow, and no deletion of null-pointer checks.
 #
-# PBW2_GAME_OPT_LIBS unset      -> DEFAULT_OPT_LIBS (NNS g3d, NITRO fx/gx)
+# PBW2_GAME_OPT_LIBS unset      -> DEFAULT_OPT_LIBS (NNS g3d/g2d/gfd, NITRO fx/gx, SPL)
 # PBW2_GAME_OPT_LIBS=none or "" -> opt-out: every object at -O0 as before
 # PBW2_GAME_OPT_LIBS=a,b        -> exactly those comma-separated prefixes
 OPT_FLAGS = ["-O2", "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer-checks"]
-DEFAULT_OPT_LIBS = "lib/nnsys/src/g3d,lib/nitro/src/fx,lib/nitro/src/gx"
+# g3d/fx/gx: on by default since PR #37 (Run 29: battle drawstage
+# 13.2 -> 7.0 ms, no breakage). g2d (cell/OAM animation), gfd (VRAM
+# transfer managers) and spl (particles) join them (grok/field-perf):
+# the other SDK trees that are actually linked; the rest of lib/ is
+# replaced by host code. SoulSilver and Platinum build all of their
+# game and SDK code at -O2.
+DEFAULT_OPT_LIBS = ("lib/nnsys/src/g3d,lib/nitro/src/fx,lib/nitro/src/gx,"
+                    "lib/nnsys/src/g2d,lib/nnsys/src/gfd,lib/spl/src")
 
 
 def opt_prefixes() -> list[str]:

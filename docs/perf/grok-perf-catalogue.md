@@ -50,6 +50,23 @@ Budget notes (not changed):
 
 - **Battle software fallback after an attack (Run 28 + Run 29, `grok/battle-fallback-fix`):** after the first move animation every frame fell to the CPU rasterizer (fallback `0x20`, LCD 3–7 fps) for the rest of the session. The scene's geometry was unchanged (same tris/materials as before), and both runs showed the texture cache at 15.2–15.4 of 16 MiB just before. A `C3D_TexInit` (linear heap) failure with the cache still under its byte budget evicted nothing, so every later frame failed the same way. Fix: keep 1 MiB of linear headroom and, on a failed `C3D_TexInit`, evict LRU unreferenced textures and retry. New always-on lines `[GPU] gpu frame refused: <reason> (first time; ...)` and `[GPU] gpu frame refusals: N in M ms (<reason>=<count> ...)` name the reason if any refusal remains. `readback split` now also shows the cache-invalidate share.
 
+## Field perf vs SoulSilver/Platinum (grok/field-perf, after Run 29)
+
+Run 29 field (GPU path, fallback 0x00, same as Run 28): the main loop needs 60 Hz (field logic is 60, its 3D 30), but each loop costs update 9–12 ms + render 5–8.6 ms, so it runs at 30–50 Hz: the game at ~55–80% speed, 3D 15–25 fps. Render is dominated by the readback resolve (invalidate+convert 6.4–9.1 ms per GPU frame, game thread); update is game CPU, nearly all -O0, plus the GX FIFO decode (`[PERF2] gx per frame` now splits that out).
+
+| SoulSilver / Platinum item | B2W2 | Field relevance |
+|---|---|---|
+| Streaming, readahead, boot/zone prefetch, persistent handle | **have** (Ghost, Build 47, PRs #25–27) | done |
+| Worker log flush, dcskip, OAM buckets, tex-cache tag filter | **have** | done |
+| GPU 3D path + texture cache + async readback | **have** (gpu_geometry, gpu_async) | done |
+| GPU present / screen hand-off (gpuscale.c) | **have** as the gpu_present lane (#33) | done |
+| 3D state cache (60 fps push) | **partial**: `g3_tex_cache` (#35, SYSTEM tab, default off) | medium: turn on and compare |
+| All game + SDK code at -O2 (pspoke builds everything -O2; SS fixed decomp UB it exposed, e.g. pspoke patch 0196) | **partial**: SDK trees g3d/fx/gx (#37) + g2d/gfd/spl (this PR) at -O2; `src/` still -O0 | **high** (update= is game CPU). Next: opt-in `src/gfl`, then `src/field`/`src/system`, each with an A/B |
+| GPU 2D compositor (gpucomp.c) | **missing** | **high**: would remove the CPU compose (field 12–17 ms on core 2) *and* the 3D readback (6.4–9.1 ms on the game thread). Large; needs hardware iteration, own branch, toggle off by default |
+| 3D work on worker cores (g3thr.c) | **missing** (B2W2 core layout differs; GX decode on the game thread) | medium-high; bit-identity hazards listed in the battle notes |
+| fps60 interpolation, hidden-rows skip, GPU right eye | **n/a** as is (melonDS-renderer specific) | — |
+| vram_frame_gen, heapwait | **n/a** (SS-specific bug / no B2W2 stall) | — |
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.
