@@ -21,6 +21,9 @@
 #define PBW2_W2_LIB_C_OK (-1)
 #define PBW2_W2_LIB_C_TOTAL (-1)
 #endif
+#ifndef PBW2_GAME_OPT_LIBS
+#define PBW2_GAME_OPT_LIBS "none"
+#endif
 
 /* One tree, two games. The link chooses the game; the save directory follows. */
 #if defined(PBW2_WHITE2)
