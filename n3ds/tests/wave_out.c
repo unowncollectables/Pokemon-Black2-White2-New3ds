@@ -108,9 +108,43 @@ static const char *check_waves(void) {
     return NULL;
 }
 
+/* Wave PCM arena (grok/linear-budget): 23 voices of 200,000-sample
+ * waves overflow the 2 MiB arena; the overflow voices fall back to their
+ * own buffers and every voice still gets its exact PCM. A larger wave
+ * after all voices finished is served by reclaiming idle blocks. */
+static s8 s_big[300000];
+static const char *check_arena(void) {
+    NNSSndWaveOutHandle voices[23];
+    ndspWaveBuf *bufs[23];
+    WaveOut_Init();
+    for (unsigned i = 0; i < sizeof s_big; ++i) s_big[i] = (s8)(i * 7 + (i >> 9));
+    for (unsigned i = 0; i < 23; ++i) {
+        voices[i] = i < 16 ? WaveOut_AllocSequenceChannel((int)i) : WaveOut_AllocSequenceOverflowChannel((int)i - 16);
+        s_count = 0;
+        if (!voices[i] ||
+            !NNS_SndWaveOutStart(voices[i], NNS_SND_WAVE_FORMAT_PCM8, s_big + i, FALSE, 0, 200000, 16000, 127, 32768, 64) ||
+            s_count != 1 || s_queue[0]->nsamples != 200000 || memcmp(s_queue[0]->data_pcm8, s_big + i, 200000))
+            return "arena: every voice starts with its exact PCM";
+        bufs[i] = s_queue[0];
+    }
+    for (unsigned i = 0; i < 23; ++i)
+        for (unsigned j = 0; j < i; ++j)
+            if (bufs[i]->data_vaddr == bufs[j]->data_vaddr) return "arena: live voices never share a buffer";
+    for (unsigned i = 0; i < 23; ++i) bufs[i]->status = NDSP_WBUF_DONE;
+    s_count = 0;
+    if (!NNS_SndWaveOutStart(voices[0], NNS_SND_WAVE_FORMAT_PCM8, s_big, FALSE, 0, 300000, 16000, 127, 32768, 64) ||
+        s_count != 1 || memcmp(s_queue[0]->data_pcm8, s_big, 300000))
+        return "arena: a larger wave reclaims idle blocks";
+    for (unsigned i = 0; i < 23; ++i) NNS_SndWaveOutFreeChannel(voices[i]);
+    WaveOut_Shutdown();
+    return NULL;
+}
+
 int main(void) {
     archiveMountSdmc();
-    const char *failure = check_waves();
+    const char *failure = check_arena(); /* first: check_waves leaves voices allocated */
+    WaveOut_Init();
+    if (!failure) failure = check_waves();
     FILE *out = fopen("sdmc:/wave-out-test.txt", "w");
     if (out) {
         fprintf(out, "%s\n", failure ? failure : "PASS");

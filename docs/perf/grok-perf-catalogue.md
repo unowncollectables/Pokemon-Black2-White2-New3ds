@@ -118,6 +118,42 @@ What it says:
 
 **This PR's instrument for the next step:** `[PERF2] gx split est us/frame: vtx= lit= mtx= tri= (tex+material=)` (field) and `battle draw <phase> gx split est` (battle): one call in 64 of each kind is timed with the tick-read cost subtracted (`bias=` ticks); verbose log mode only, so normal play pays one counter increment per call. The emulator cannot rank these (its tick counts follow JIT blocks, not ARM11 cycles); Run 32 picks the target. Candidates already ruled out: the s64-to-float conversion trick (3DS threads start with FPSCR 0x03C00000, round toward zero, as Citra/Azahar mirror; a VFP double-to-float step would then round differently from libgcc's round-to-nearest `__aeabi_l2f`).
 
+## Linear memory: why GPU present declined in Run 31 (grok/linear-budget)
+
+**Cause (from the logs, not a guess):** the gap is the wave player's per-voice PCM buffers, not the build.
+- Every wave voice slot (16 DS-mapped + 7 overflow) took a fixed 512 KiB (+3 bytes) linear buffer on its first note and kept it until exit (`wave_out.c`, `linearAlloc(WAVE_PCM_CAPACITY + 3)`). That is up to 11.5 MiB, allocated whenever the music first reaches a slot.
+- Both runs boot the same way, but before the 3D path came up (PICA init), Run 29's title seq 1004 played 15 notes (137 ticks) and Run 31's played 398 notes (1,239 ticks): the player sat on the title screen. The extra notes reached more voice slots.
+- 3,585 KiB = 7 x 512.1 KiB (linearAlloc's 128-byte granule on 524,291 bytes): seven more slots. The .3dsx got 3.45 MiB *smaller* between the builds, and no other linear allocation runs before PICA init (gfx framebuffers, the 24 KiB stream buffer, C3D's command buffer: all fixed).
+- So whether present fits was down to how long the title screen was left running, and the buffers kept growing during play, squeezing the texture cache.
+- Second problem found on the way: those lazy allocations ran on the audio thread while the game thread allocates textures from the same heap, and libctru's linear allocator has no lock (`linear.o` references no lock symbols).
+
+**Fix:** one 2 MiB wave arena reserved at audio start (main thread, before the game thread exists). Each slot holds a block sized to its current wave (128-byte granular) and reuses it while the next wave fits. When the arena is full, the blocks of slots the DSP has finished reading are reclaimed. Only if that still fails does a slot fall back to its own 512 KiB linearAlloc (the old behaviour, logged as `[AUDIO] wave arena: full`). PCM bytes, loop layout, rates and NDSP calls are unchanged.
+
+**Budget:**
+- Wave sizes, from the ROM's SDAT: 8,714 waves; median 33 KiB decoded, 99% <= 67 KiB, 8,709 <= 256 KiB, largest 452 KiB (GF logo).
+- Linear free at PICA init is now fixed rather than set by playtime: Run 31's 18,827 KiB + 7 x 512 + N x 512 - 2,048.
+  - N = the slots Run 29 had already filled; N >= 1, because seq 1171 played 18 notes before PICA init.
+  - That gives >= 20,876 KiB against present's 20,499 KiB requirement, from its first boot on.
+- Audio linear use is capped at 2 MiB instead of growing to 11.5 MiB.
+- `[AUDIO] wave arena: peak N KiB` logs each new 256 KiB high-water mark, so a hardware run shows the real peak.
+
+**Tests:**
+- `make test-wave`, run in Azahar: PASS. The new case runs 23 voices of 200,000-sample waves: the arena overflows and the fallback is taken; each voice is checked for exact PCM and for having its own buffer; a 300,000-sample wave is then served by reclaiming idle blocks.
+- The game build can't exercise audio in the emulator: ndspInit fails without the DSP firmware, which is not on the box. Hardware run needed.
+
+## GX stage candidates (ready for Run 32's `gx split est`)
+
+Run `python3 n3ds/tests/gx_split_report.py LOG.txt` on the Run 32 log; it prints the median us/frame, us per vertex or triangle and share for each stage. Only the stage it ranks first gets worked on. What each stage contains, and the output-identical changes available:
+
+| Stage | What is timed | Candidate (bit-identical) | Expected scale |
+|---|---|---|---|
+| vtx | `emit_vertex` up to assembly: 4 s64 dot products, 4 `__aeabi_l2f` calls, Vertex build, clip classification | inline exact round-to-nearest int64->float (clz/shift/round in integer ops; a VFP path is not identical because 3DS threads start in round-toward-zero); skip the texcoord matrix when TEXGEN is off (already) | ~4 libgcc calls per vertex |
+| lit | `lit_color` per NORMAL: 3 s64 dots + per-light loop | memoise the last (normal word, vector-matrix revision, light/material state) -> colour (strips repeat normals) | battle 706 lit normals/frame |
+| mtx | matrix commands + clip-matrix rebuild (`MTX_Concat44`, 64 MACs) on the first vertex after a change | per-stack-slot clip cache: RESTORE of a slot whose position matrix and projection are unchanged since it was stored reuses the stored clip | battle 1,112 matrix commands/frame (skinned models restore per bone) |
+| tri | `submit_triangle`: clip, viewport, parallax, `draw_triangle` | GPU frames: build only the PICA key instead of the full 224-byte `Texture` by value; copy triangles into the batch without the intermediate Vertex copies | 1,500-2,200 triangles/frame in the field |
+| tex | `texture_state` + `gpu_material` (inside tri) | Run 31: `g3_tex_cache` gave 93% hits and no gain, so this is not expected to rank | - |
+| rest | decoder dispatch (`PbW2_G3FifoWord`) and untimed commands | packet fast path for whole 4-command words (SoulSilver g3packet.c style) | words/frame 7,000-13,000 |
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.

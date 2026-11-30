@@ -69,6 +69,35 @@ struct NNSSndWaveOut {
 
 static struct NNSSndWaveOut s_channels[WAVE_HOST_CHANNELS];
 static void *s_pcm[WAVE_HOST_CHANNELS];
+
+/* Wave PCM arena (grok/linear-budget). Each voice slot used to take a
+ * fixed 512 KiB linear buffer on its first note and keep it for the
+ * whole run: 23 slots, up to 11.5 MiB of linear memory, allocated
+ * whenever the music first reached a slot. Run 31 sat on the title
+ * screen through 398 notes of seq 1004 before the 3D path came up
+ * (Run 29: 15 notes), took 7 more slots (7 x 512 KiB = the 3,585 KiB
+ * gap), and the GPU present lane declined for lack of linear memory.
+ * Those allocations also ran on the audio thread, concurrently with
+ * the game thread's texture uploads, and libctru's linear allocator
+ * has no lock.
+ *
+ * Now one arena is taken at audio start (main thread, before the game
+ * thread exists) and each slot holds a block sized to its current
+ * wave (128-byte granular), reused while the next wave fits. When the
+ * arena is full, blocks of slots the DSP is no longer reading are
+ * reclaimed; only if that still fails does a slot fall back to its own
+ * linearAlloc (the old behaviour, logged). The PCM bytes, rates and
+ * buffer layout handed to NDSP are unchanged. Budget: 99% of the
+ * ROM's 8,714 waves decode to <= 67 KiB, 8,709 to <= 256 KiB, the
+ * largest (GF logo) to 452 KiB; 22 voices of typical waves plus one
+ * or two large ones fit in 2 MiB. All of this is under s_waveLock. */
+#define WAVE_ARENA_BYTES (2u * 1024u * 1024u)
+#define WAVE_BLOCK_ALIGN 128u
+static u8 *s_arena;
+static u32 s_blockOff[WAVE_HOST_CHANNELS], s_blockSize[WAVE_HOST_CHANNELS];
+static bool s_pcmHeap[WAVE_HOST_CHANNELS]; /* fallback buffer from linearAlloc */
+static u32 s_arenaLive, s_arenaPeak, s_arenaPeakLogged, s_fallbacks, s_reclaims;
+static bool wave_pending(const ndspWaveBuf *buf);
 /* Serializes the channel table and PCM buffers between the game thread
  * (cry/mic paths) and the audio thread (the sequence tick, which holds
  * the seq lock when it calls in here — order is seq -> wave, and no
@@ -76,12 +105,96 @@ static void *s_pcm[WAVE_HOST_CHANNELS];
  * zero-initialized LightLock is unlocked, so this needs no init hook. */
 static LightLock s_waveLock;
 
+void WaveOut_Init(void) {
+    LightLock_Lock(&s_waveLock);
+    if (!s_arena) {
+        s_arena = linearAlloc(WAVE_ARENA_BYTES);
+        Log_Line("AUDIO", "wave arena: %u KiB %s (linear free now %u KiB)", WAVE_ARENA_BYTES / 1024,
+                 s_arena ? "reserved" : "NOT available, per-voice buffers", (unsigned)(linearSpaceFree() / 1024));
+    }
+    LightLock_Unlock(&s_waveLock);
+}
+
+static void wave_release(unsigned slot) {
+    if (s_pcm[slot] && s_pcmHeap[slot]) linearFree(s_pcm[slot]);
+    s_arenaLive -= s_blockSize[slot];
+    s_pcm[slot] = NULL;
+    s_pcmHeap[slot] = false;
+    s_blockOff[slot] = s_blockSize[slot] = 0;
+}
+
+/* First fit over the arena's gaps; at most WAVE_HOST_CHANNELS blocks. */
+static bool wave_arena_fit(u32 size, u32 *offset) {
+    unsigned order[WAVE_HOST_CHANNELS], n = 0;
+    for (unsigned i = 0; i < WAVE_HOST_CHANNELS; ++i) {
+        if (!s_blockSize[i]) continue;
+        unsigned k = n++;
+        while (k && s_blockOff[order[k - 1]] > s_blockOff[i]) {
+            order[k] = order[k - 1];
+            --k;
+        }
+        order[k] = i;
+    }
+    u32 at = 0;
+    for (unsigned k = 0; k < n; ++k) {
+        if (s_blockOff[order[k]] - at >= size) break;
+        at = s_blockOff[order[k]] + s_blockSize[order[k]];
+    }
+    if (WAVE_ARENA_BYTES - at < size) return false;
+    *offset = at;
+    return true;
+}
+
+/* A PCM buffer of at least `bytes` for `slot`; the slot's own voice
+ * has already been cleared. Caller holds s_waveLock. */
+static void *wave_buffer(unsigned slot, unsigned bytes) {
+    u32 size = (bytes + WAVE_BLOCK_ALIGN - 1) & ~(WAVE_BLOCK_ALIGN - 1);
+    if (s_pcm[slot] && (s_pcmHeap[slot] ? WAVE_PCM_CAPACITY + 3 >= bytes : s_blockSize[slot] >= size)) return s_pcm[slot];
+    wave_release(slot);
+    if (s_arena) {
+        u32 offset;
+        bool fit = wave_arena_fit(size, &offset);
+        if (!fit) {
+            /* Reclaim every arena block the DSP has finished reading. */
+            for (unsigned i = 0; i < WAVE_HOST_CHANNELS; ++i) {
+                if (i == slot || !s_blockSize[i]) continue;
+                if (wave_pending(&s_channels[i].buf) || wave_pending(&s_channels[i].loopBuf)) continue;
+                wave_release(i);
+                ++s_reclaims;
+            }
+            fit = wave_arena_fit(size, &offset);
+        }
+        if (fit) {
+            s_blockOff[slot] = offset;
+            s_blockSize[slot] = size;
+            s_pcm[slot] = s_arena + offset;
+            s_arenaLive += size;
+            if (s_arenaLive > s_arenaPeak) s_arenaPeak = s_arenaLive;
+            if (s_arenaPeak >= s_arenaPeakLogged + 256u * 1024u) {
+                s_arenaPeakLogged = s_arenaPeak & ~(256u * 1024u - 1);
+                Log_Line("AUDIO", "wave arena: peak %u KiB of %u (reclaims %u, fallbacks %u)", s_arenaPeak / 1024,
+                         WAVE_ARENA_BYTES / 1024, s_reclaims, s_fallbacks);
+            }
+            return s_pcm[slot];
+        }
+    }
+    /* Old behaviour as the last resort: a private full-size buffer. */
+    s_pcm[slot] = linearAlloc(WAVE_PCM_CAPACITY + 3);
+    if (s_pcm[slot]) {
+        s_pcmHeap[slot] = true;
+        if ((s_fallbacks++ & 63) == 0)
+            Log_Line("AUDIO", "wave arena: full (%u KiB live), slot %u took its own %u KiB buffer (fallbacks %u)",
+                     s_arenaLive / 1024, slot, (WAVE_PCM_CAPACITY + 3) / 1024, s_fallbacks);
+    }
+    return s_pcm[slot];
+}
+
 void WaveOut_Shutdown(void) {
     LightLock_Lock(&s_waveLock);
-    for (unsigned i = 0; i < WAVE_HOST_CHANNELS; ++i) {
-        if (s_pcm[i]) linearFree(s_pcm[i]);
-        s_pcm[i] = NULL;
-    }
+    for (unsigned i = 0; i < WAVE_HOST_CHANNELS; ++i) wave_release(i);
+    if (s_arena) linearFree(s_arena);
+    s_arena = NULL;
+    s_arenaLive = 0;
     LightLock_Unlock(&s_waveLock);
 }
 
@@ -311,13 +424,16 @@ BOOL NNS_SndWaveOutStart(NNSSndWaveOutHandle handle, NNSSndWaveFormat format, co
         LightLock_Unlock(&s_waveLock);
         return FALSE;
     }
+    /* Clear this voice before its buffer can move: the old code cleared
+     * it here too, just before overwriting the same buffer. */
+    if (waveOut->active) ndspChnWaveBufClear(waveOut->ndspCh);
     void **pcm = &s_pcm[waveOut->dsCh];
-    if (!*pcm) *pcm = linearAlloc(WAVE_PCM_CAPACITY + 3);
-    if (!*pcm) {
+    /* +3: the loop realignment below shifts the sustain up to 3 bytes. */
+    if (!wave_buffer((unsigned)waveOut->dsCh, (unsigned)samples * sampleBytes + 3)) {
+        waveOut->active = FALSE;
         LightLock_Unlock(&s_waveLock);
         return FALSE;
     }
-    if (waveOut->active) ndspChnWaveBufClear(waveOut->ndspCh);
     unsigned bytes = (unsigned)samples * sampleBytes;
     if (adpcm) decode_ima(*pcm, data, samples);
     else memcpy(*pcm, data, bytes);

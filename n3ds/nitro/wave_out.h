@@ -9,6 +9,8 @@
  * point. The NNS_SndWaveOut* entry points are declared in nnsys/snd.h. */
 
 /* Release the linear PCM buffers after ndspExit. */
+/* Reserves the wave PCM arena; call once from the main thread at audio start. */
+void WaveOut_Init(void);
 void WaveOut_Shutdown(void);
 
 #ifdef PBW2_LINK_GAME
