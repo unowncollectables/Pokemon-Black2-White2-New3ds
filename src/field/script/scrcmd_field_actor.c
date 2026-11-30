@@ -103,7 +103,7 @@ static FieldActor *FindScriptActor(FieldScriptEnv *env, u16 id) {
     } else if (id == SCRIPT_ACTOR_SELF) {
         ScriptWork *work = FieldScriptEnv_GetScriptWork(env);
         // BUG: The script's own actor is never looked up, so the actor returned is garbage
-#ifdef BUGFIX
+#if defined(BUGFIX) || defined(PBW2_N3DS) /* -O2 hazard: uninitialized read */
         actor = ScriptWork_GetParentActor(work);
 #endif
     } else {
@@ -412,7 +412,7 @@ static u16 CreateRouteActionQueue(WalkRouteAcmd *acmd, FieldActor *actor, WalkRo
     dest.x = GRID_TO_FX32(route->x);
     dest.z = GRID_TO_FX32(route->z);
     // BUG: The original passes an unset destination Y to the tile and bounds checks
-#ifdef BUGFIX
+#if defined(BUGFIX) || defined(PBW2_N3DS) /* -O2 hazard: uninitialized read */
     dest.y = pos.y;
     WalkRouteDestPosBlockCheck(route, dest);
 #else
@@ -860,7 +860,7 @@ BOOL Scrcmd_FieldActor_PlayerTurnByTrigger(VM *vm, FieldScriptEnv *env) {
         }
     }
     // BUG: With no trigger, the original compares an uninitialized direction.
-#ifdef BUGFIX
+#if defined(BUGFIX) || defined(PBW2_N3DS) /* -O2 hazard: uninitialized read */
     if (i == NELEMS(dirs)) {
         return FALSE;
     }

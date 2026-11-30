@@ -2228,6 +2228,9 @@ static fx32 BtlvMcss_GetDefaultScaleImpl(BtlvMcss *work, int pos, BOOL flat) {
     } else {
         return FX32_CONST(16);
     }
+#ifdef PBW2_N3DS
+    return FX32_CONST(16); /* -O2 hazard: falling off a non-void function is UB */
+#endif
 }
 
 static int BtlvMcss_GetIndex(BtlvMcss *work, int pos) {

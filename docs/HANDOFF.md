@@ -6,14 +6,20 @@ Short rules pointer: [AGENTS.md](../AGENTS.md).
 
 ## Library and game-code optimisation (default on, awaiting hardware playtest)
 
+GPU 2D compositor: stage 0 only (setting `gpu_compose`, SYSTEM tab,
+default off) logs `[GPUC]` eligibility per 240 composes; it draws
+nothing. See the perf catalogue for the plan.
+
 Game and library C was compiled at -O0. Now -O2 by default, with
 -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks:
 
 - SDK trees NNS g3d/g2d/gfd, NITRO fx/gx and SPL (#37, #39). Opt out with
   `PBW2_GAME_OPT_LIBS=none` (or empty).
-- Game code `src/gfl`, `src/field`, `src/system` (#40). Opt out with
-  `PBW2_GAME_OPT_SRC=none` (or empty); `all` = all of `src`, or give an
-  explicit comma list such as `src/gfl`.
+- Game code: all of `src/` since grok/mega-perf (#40 had `src/gfl`,
+  `src/field`, `src/system`). Opt out with `PBW2_GAME_OPT_SRC=none`
+  (or empty); `field` = #40's three trees, or give an explicit comma
+  list such as `src/gfl`. `-fno-aggressive-loop-optimizations` is added
+  for the original loops that run one past an array.
 
 The boot log lines `[3DS] optimised library trees:` and
 `[3DS] optimised game trees:` record which build it is. Any bug that

@@ -8,6 +8,7 @@
 #if defined(PBW2_LINK_GAME)
 #include "system/gf_font.h"
 #include "ds2d_compose.h"
+#include "gpu_compose.h"
 #include "g3_raster.h"
 #endif
 #include "save_backup.h"
@@ -204,6 +205,7 @@ static const RowDef s_systemRows[] = {
     { "DS pitch clock (exp.)", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play sampled music notes at the DS's true sample clock (about 2 cents lower than now). Takes effect at next launch." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
+    { "GPU compositor census (exp.)", "gpu_compose", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Log which frames a future GPU 2D compositor could draw. Measurement only; the picture is unchanged." },
 #ifdef PBW2_GPU_GEOMETRY
     { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
 #endif
@@ -366,6 +368,7 @@ static void apply_display(void) {
      * rasterizer/compositor. */
     PbW2_G3RasterSetParallaxEnabled((s_display & DISPLAY_STEREO_PARALLAX) != 0);
     PbW2_G3RasterSetTexStateCache(PbW2_ConfigGetBool("g3_tex_cache", false));
+    PbW2_GpuComposeSetEnabled(PbW2_ConfigGetBool("gpu_compose", false));
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);
     PbW2_ComposeSetStereo2dMode(stereo2d);

@@ -60,7 +60,12 @@ def includes() -> list[str]:
 # PBW2_GAME_OPT_LIBS unset      -> DEFAULT_OPT_LIBS (NNS g3d/g2d/gfd, NITRO fx/gx, SPL)
 # PBW2_GAME_OPT_LIBS=none or "" -> opt-out: every object at -O0 as before
 # PBW2_GAME_OPT_LIBS=a,b        -> exactly those comma-separated prefixes
-OPT_FLAGS = ["-O2", "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer-checks"]
+# -fno-aggressive-loop-optimizations (grok/mega-perf): a few original
+# loops index one past an array (e.g. btlv_scu.c, pokedex_area_list_view.c,
+# wifi_p2pmatch.c); without it GCC may assume the loop never gets there
+# and drop its exit test. With it the loop runs as written, like -O0.
+OPT_FLAGS = ["-O2", "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer-checks",
+             "-fno-aggressive-loop-optimizations"]
 # g3d/fx/gx: on by default since PR #37 (Run 29: battle drawstage
 # 13.2 -> 7.0 ms, no breakage). g2d (cell/OAM animation), gfd (VRAM
 # transfer managers) and spl (particles) join them (grok/field-perf):
@@ -76,7 +81,7 @@ DEFAULT_OPT_LIBS = ("lib/nnsys/src/g3d,lib/nitro/src/fx,lib/nitro/src/gx,"
 # here src/gfl, src/field and src/system are -O2 by default (owner's call,
 # PR #40), awaiting a hardware playtest. Opt out with PBW2_GAME_OPT_SRC=none.
 #
-# PBW2_GAME_OPT_SRC unset           -> DEFAULT_OPT_SRC ("field")
+# PBW2_GAME_OPT_SRC unset           -> DEFAULT_OPT_SRC ("all" since grok/mega-perf)
 # PBW2_GAME_OPT_SRC=none or ""      -> opt-out: src/ at -O0
 # PBW2_GAME_OPT_SRC=field           -> src/gfl,src/field,src/system
 # PBW2_GAME_OPT_SRC=a,b             -> exactly those prefixes (e.g. src/gfl)
@@ -90,7 +95,13 @@ DEFAULT_OPT_LIBS = ("lib/nnsys/src/g3d,lib/nitro/src/fx,lib/nitro/src/gx,"
 # differs between -O0 and -O2, as it did between builds on the DS. That is
 # why a hardware playtest matters. Busy-wait loops in these trees all call a function
 # each pass, so none can be hoisted.
-DEFAULT_OPT_SRC = "field"
+# grok/mega-perf: all of src/ (battle, moveeffect, app, ...). The rest of
+# src/ was audited the same way (627 files, all compile): five functions
+# that can fall off the end now return under PBW2_N3DS, one more
+# decomp-marked uninitialized read takes its BUGFIX value, and the
+# out-of-bounds loops are covered by -fno-aggressive-loop-optimizations.
+# PBW2_GAME_OPT_SRC=field restores PR #40's set.
+DEFAULT_OPT_SRC = "all"
 OPT_SRC_ALIASES = {"field": "src/gfl,src/field,src/system", "all": "src"}
 
 

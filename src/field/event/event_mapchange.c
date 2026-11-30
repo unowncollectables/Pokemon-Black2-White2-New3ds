@@ -182,6 +182,9 @@ GameEvent *CreateGameEntryPointEvent(GameSystem *gsys, GameSystemProcData *procD
     case GAME_ENTRYPOINT_DEBUG:
         return EventFieldFirst_Create(gsys, procData);
     }
+#ifdef PBW2_N3DS
+    return NULL; /* -O2 hazard: falling off a non-void function is UB (lets GCC drop the switch's guard) */
+#endif
 }
 
 enum {

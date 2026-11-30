@@ -310,7 +310,7 @@ void SpawnAllZoneNPCs(MMSys *mmSys, ZoneNPC *npcs, s32 zoneId, u32 count, EventW
 
 FieldActor *SpawnZoneNPCByUID(MMSys *mmSys, ZoneNPC *npcs, s32 zoneId, u32 count, EventWork *eventWork, u16 uid) {
     // BUG: The actor is not set when no entity has the ID
-#ifdef BUGFIX
+#if defined(BUGFIX) || defined(PBW2_N3DS) /* -O2 hazard: uninitialized read */
     FieldActor *actor = NULL;
 #else
     FieldActor *actor;

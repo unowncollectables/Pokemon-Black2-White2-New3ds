@@ -79,7 +79,7 @@ BOOL FieldChunkAccessor_RD_Update(FieldChunk *chunk, FieldChunkContext *context)
         file = container;
         FieldChunk_BindModel(chunk, (u8 *)file + file->modelOffset);
         // BUG: propCount is not set if the file has no props, and it is passed on below
-#ifdef BUGFIX
+#if defined(BUGFIX) || defined(PBW2_N3DS) /* -O2 hazard: uninitialized read */
         propCount = 0;
 #endif
         if (file->propsOffset != file->endOffset) {

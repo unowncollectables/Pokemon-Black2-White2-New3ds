@@ -993,7 +993,7 @@ static void CommBtlDemoBalls_Update(CommBtlDemoBalls *balls) {
     }
     // BUG: start is not set when the screen was called with a type of 0
     switch (balls->type) {
-#ifdef BUGFIX
+#if defined(BUGFIX) || defined(PBW2_N3DS) /* -O2 hazard: uninitialized read */
     default:
 #endif
     case COMM_BTL_DEMO_TYPE_SINGLE_START:

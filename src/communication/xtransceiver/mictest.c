@@ -775,6 +775,9 @@ static u32 MicTest_GetLevel(u8 peak) {
     if (peak >= 198) {
         return 4;
     }
+#ifdef PBW2_N3DS
+    return 0; /* -O2 hazard: falling off a non-void function is UB */
+#endif
 }
 
 static BOOL MicTest_AreNotesFree(MicTestWork *wk) {

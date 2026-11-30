@@ -3983,6 +3983,9 @@ static u32 BtlvEffvm_GetVariable(BtlvEffvm *wk, int id) {
         }
         return FALSE;
     }
+#ifdef PBW2_N3DS
+    return FALSE; /* -O2 hazard: falling off a non-void function is UB */
+#endif
 }
 
 static void BtlvEffvm_AddEmitters(BtlvEffvm *wk, BtlvEffvmEmitParam *param, int index, int resourceId) {

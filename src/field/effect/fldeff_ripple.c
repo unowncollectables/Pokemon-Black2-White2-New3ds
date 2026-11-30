@@ -87,7 +87,7 @@ void FldeffRipple_Start(FieldEffects *effects, FieldActor *actor, u32 big, u32 a
         GetActorInitGPos(actor, &gpos);
         ConvGXZToVector(gpos.x, gpos.z, &pos);
         // BUG: The initial-position path leaves the ripple height uninitialized.
-#ifdef BUGFIX
+#if defined(BUGFIX) || defined(PBW2_N3DS) /* -O2 hazard: uninitialized read */
         pos.y = GetActorPosY(actor);
 #endif
     } else {
