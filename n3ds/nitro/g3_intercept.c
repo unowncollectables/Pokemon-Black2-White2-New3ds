@@ -7,6 +7,7 @@
 #if defined(PBW2_LINK_GAME)
 
 #include "btl_prof.h"
+#include "g3_fast.h"
 #include "g3_raster.h"
 #include "g3_replay.h"
 #include "log.h"
@@ -37,6 +38,50 @@ static MtxFx44 s_projectionStack, s_textureStack;
 static unsigned s_mode, s_depth;
 static MtxFx44 s_clip;
 static int s_clipDirty;
+
+/* GX fast paths (g3_intercept.h). */
+unsigned char PbW2_G3Fast = 1;
+#ifdef PBW2_G3_SELFCHECK
+unsigned PbW2_G3SelfCheckFails, PbW2_G3SelfCheckRuns;
+#endif
+
+void PbW2_G3SetFastPaths(bool enabled) {
+    unsigned char was = __atomic_exchange_n(&PbW2_G3Fast, enabled ? 1 : 0, __ATOMIC_RELAXED);
+    if (was != (enabled ? 1 : 0))
+        Log_Line("GPU", "gx fast paths: %s (setting gx_fast, SYSTEM tab)", enabled ? "on" : "off");
+}
+
+/* Clip-matrix cache per position-stack slot (the "mtx" stage).
+ *
+ * The clip matrix is position x projection (plus the replay eye shift),
+ * rebuilt with a 64-multiply MTX_Concat44 on the first vertex after any
+ * matrix change. Skinned models RESTORE a stored bone matrix before each
+ * bone's vertices (battle: ~1,100 matrix commands a frame), so the same
+ * few products are rebuilt over and over. Each slot remembers the clip
+ * matrix last built while the position matrix was a copy of that slot,
+ * tagged with s_clipEpoch. The epoch moves whenever anything else the
+ * product depends on can have changed: a projection load/mult/restore,
+ * replay begin/end (eye shift), the snapshot restore and init. A slot's
+ * cache is dropped when the slot is overwritten (STORE / PUSH) - unless
+ * the clip matrix is current at that moment, in which case it is the
+ * product for exactly the stored contents and is kept. RESTORE / POP
+ * of a slot whose tag matches therefore gets the identical bits
+ * MTX_Concat44 would produce, without the multiplies. s_posSlot names
+ * the slot the current position matrix is a copy of (-1 after any
+ * position change), so a rebuild after RESTORE can fill the slot. */
+static MtxFx44 s_slotClip[32];
+static u32 s_slotClipEpoch[32]; /* 0 = never valid; the epoch starts at 1 */
+static u32 s_clipEpoch = 1;
+static int s_posSlot = -1;
+
+static void clip_cache_invalidate(void) {
+    if (++s_clipEpoch == 0) {
+        /* Wrapped: clear every tag so no stale slot can match. */
+        memset(s_slotClipEpoch, 0, sizeof s_slotClipEpoch);
+        s_clipEpoch = 1;
+    }
+    s_posSlot = -1;
+}
 
 /* GX record/replay (g3_replay.c): while s_replaying is set, commands
  * are being re-executed from a recorded stream — test commands are
@@ -89,18 +134,21 @@ void PbW2_G3InterceptStateRestore(const void *src) {
     s_mode = state->mode;
     s_depth = state->depth;
     s_clipDirty = state->clipDirty;
+    clip_cache_invalidate();
 }
 
 void PbW2_G3InterceptReplayBegin(float ndcShiftX) {
     s_replaying = true;
     s_replayShift = ndcShiftX;
     s_clipDirty = 1;
+    clip_cache_invalidate();
 }
 
 void PbW2_G3InterceptReplayEnd(void) {
     s_replaying = false;
     s_replayShift = 0.0f;
     s_clipDirty = 1;
+    clip_cache_invalidate();
 }
 
 void PbW2_G3InterceptInit(void) {
@@ -120,6 +168,9 @@ void PbW2_G3InterceptInit(void) {
     s_replaying = false;
     s_replayShift = 0.0f;
     s_recActive = false;
+    memset(s_slotClipEpoch, 0, sizeof s_slotClipEpoch);
+    s_clipEpoch = 1;
+    s_posSlot = -1;
     PbW2_G3RasterReset();
     PbW2_G3ReplayInit();
     calibrate_sample_bias();
@@ -151,12 +202,35 @@ static void store_matrix(unsigned index, int restore) {
         MtxFx44 *saved = mode == GX_MTXMODE_PROJECTION ? &s_projectionStack : &s_textureStack;
         if (restore) s_matrix[mode] = *saved;
         else *saved = s_matrix[mode];
+        if (restore && mode == GX_MTXMODE_PROJECTION) clip_cache_invalidate();
     } else if (restore) {
         s_matrix[GX_MTXMODE_POSITION] = s_positionStack[index];
         s_matrix[GX_MTXMODE_POSITION_VECTOR] = s_vectorStack[index];
+        s_posSlot = (int)index;
+        if (PbW2_G3Fast && s_slotClipEpoch[index] == s_clipEpoch) {
+            s_clip = s_slotClip[index];
+            s_clipDirty = 0;
+            ++PbW2_G3Prof.fastClipHits;
+#ifdef PBW2_G3_SELFCHECK
+            MtxFx44 ref;
+            G3X_GetClipMtx(&ref);
+            ++PbW2_G3SelfCheckRuns;
+            if (memcmp(&ref, &s_clip, sizeof ref)) ++PbW2_G3SelfCheckFails;
+#endif
+        }
     } else {
         s_positionStack[index] = s_matrix[GX_MTXMODE_POSITION];
         s_vectorStack[index] = s_matrix[GX_MTXMODE_POSITION_VECTOR];
+        /* The slot now holds the current position matrix: its cached
+         * product is the current clip matrix if that is up to date,
+         * and unknown otherwise. */
+        if (!s_clipDirty) {
+            s_slotClip[index] = s_clip;
+            s_slotClipEpoch[index] = s_clipEpoch;
+        } else {
+            s_slotClipEpoch[index] = 0;
+        }
+        s_posSlot = (int)index;
     }
 }
 
@@ -168,6 +242,10 @@ static void update_clip_matrix(void) {
         u64 start = PbW2_GxSampleStart(&s_mtxSample);
         G3X_GetClipMtx(&s_clip);
         s_clipDirty = 0;
+        if (s_posSlot >= 0) {
+            s_slotClip[s_posSlot] = s_clip;
+            s_slotClipEpoch[s_posSlot] = s_clipEpoch;
+        }
         PbW2_GxSampleEnd(start, &PbW2_G3Prof.estMtxTicks);
     }
 }
@@ -281,6 +359,8 @@ static void g3_command_impl(u32 opcode, const u32 *p) {
         return;
     }
     if (mode != GX_MTXMODE_TEXTURE) s_clipDirty = 1;
+    if (mode == GX_MTXMODE_PROJECTION) clip_cache_invalidate();
+    else if (mode == GX_MTXMODE_POSITION) s_posSlot = -1;
     /* Every MULT except 4x4 is built from the identity, so its column 3
      * is (0,0,0,1) and the affine concat gives the same bits. */
     if (load) s_matrix[mode] = matrix;
@@ -360,8 +440,21 @@ void PbW2_G3RecordFifo(const void *src, u32 words) {
     uint64_t start = timed ? svcGetSystemTick() : 0;
     bool outer = !s_inFifo;
     s_inFifo = true;
-    for (u32 i = 0; p && i < words; ++i) {
-        PbW2_G3FifoWord(p[i]);
+    /* Whole-packet dispatch (g3_fast.h): while no packet is open, a
+     * packed word whose arguments are all in this send runs straight
+     * from the buffer; a packet split across sends, and everything
+     * with gx_fast off, goes through the word decoder as before. */
+    bool fast = PbW2_G3Fast;
+    for (u32 i = 0; p && i < words;) {
+        if (fast && s_packet.remaining == 0) {
+            unsigned used = g3_packet_whole(p + i, words - i, s_arguments, sizeof s_arguments, PbW2_G3Command);
+            if (used) {
+                i += used;
+                ++PbW2_G3Prof.fastPackets;
+                continue;
+            }
+        }
+        PbW2_G3FifoWord(p[i++]);
     }
     if (outer) s_inFifo = false;
     ++PbW2_G3Prof.fifoCalls;

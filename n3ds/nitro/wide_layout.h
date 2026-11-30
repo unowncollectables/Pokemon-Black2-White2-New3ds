@@ -62,3 +62,10 @@ void PbW2_WideSetFrameContext(int mainUpper);
  * non-NULL, receives a static scene name for the log. */
 const WlPart *PbW2_WideLayoutTop(unsigned *count, const char **name);
 const WlPart *PbW2_WideLayoutBottom(unsigned *count, const char **name);
+
+/* Wide-table survey (grok/mega-perf-3, diagnostics only): for a 2D
+ * screen the wide view shows with no table (Pokédex, PC boxes, other
+ * menus), measure whether its eight edge columns are uniform per row -
+ * the fact a backdrop-continuation (FILL) table needs - and log it once
+ * per overlay and screen after 60 frames. Never changes a pixel. */
+void PbW2_WideSurvey(int isTop, const uint16_t *fb);

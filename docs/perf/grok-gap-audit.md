@@ -11,12 +11,13 @@ settings must-not-copy list applies (no SELECT reset, no intro skip, no shiny od
 |---|---|---|
 | All game + SDK C at -O2 (pspoke build) | **have** + **added** | #37/#39/#40/#41 cover src/ and the g3d/fx/gx/g2d/gfd/spl trees; this PR adds NNS fnd (heaps), NITRO std/math/mi. snd/card/os stay -O0 (they hold ARM7/PXI polling loops) |
 | GPU 3D path + texture cache + async readback (g3gpu.c; gpu_direct3d) | **have** | gpu_geometry, gpu_async, pair-async stereo; `gpu_direct3d` (3D straight to screen) **missing**, needs the GPU compositor |
-| GPU 2D compositor (gpucomp.c: gpu_compose, gpu_compose_b, gpu_blend, gpu_b_fades, gpu_obj_affine, gc_direct, gpu_compose_stereo) | **partial** | stage 0 census (#41); this PR adds the overlay id and the wide-3D count to `[GPUC]`. Stage 1 is designed below, not built |
+| GPU 2D compositor (gpucomp.c: gpu_compose, gpu_compose_b, gpu_blend, gpu_b_fades, gpu_obj_affine, gc_direct, gpu_compose_stereo) | **partial** | stage 0 census (#41) + overlay id and wide-3D count (#42); mega-perf-3 adds step (b): the tile atlas + quad builder with its pixel-compare harness (gc_atlas.c). The draw itself is not built yet |
 | GPU present / upscale (gpuscale.c) | **have** | gpu_present lane (#33) |
 | present_pace (NONBLOCK FrameBegin) | **n/a** | B2W2 presents on the CPU path into the LCD; the GPU frame is begun by the game thread only |
 | fps_leanflush (C3D_FrameEnd without the whole-heap flush) | **have** | every B2W2 FrameEnd already uses GX_CMDLIST_FLUSH with explicit vertex/texture flushes |
 | dcskip (dc_flush_skip) | **have** | DC_FlushRange is a no-op on the host |
 | 3D worker thread (g3thr.c: g3_thread, g3_wake, g3_thr_tex*) | **missing / n/a as is** | B2W2's game thread owns citro3d; listed hazards (BOX_TEST, clip-matrix reads, VRAM sampling) |
+| GX fast paths: exact l2f, lighting memo, clip cache on RESTORE, material memo, whole-packet dispatch (`gx_fast`, mega-perf-3) | **added** | output-identical, default on; proof in grok-perf-catalogue.md "Mega-perf-3" |
 | Transform caches (g3_xfcache, g3_fastxform, g3_xf_map) | **partial** | g3_tex_cache (#35, off; Run 31: 93% hits but no fifo gain); the matrix concat specialisation (#41). xfcache (replay transformed draws) **missing**: needs per-draw identity B2W2 does not track yet. This PR adds `[PERF2] gx split est` so Run 32 names the per-vertex cost (Run 31: ~2.2 µs/vertex field, ~4.6 µs battle grounds) |
 | Boot memory split log (diagnostic; no SS key) | **added** | `[3DS] memory:` heap / linear / app region at boot (Run 31's GPU present declined on 3.5 MiB less linear) |
 | Off-screen batch cull (g3_batchcull, g3_fast_bounds) | **have** | per-triangle off-screen and clip classification in g3_raster.c (`trisOffscreen`) |
@@ -34,7 +35,7 @@ settings must-not-copy list applies (no SELECT reset, no intro skip, no shiny od
 | SS/Plat feature | B2W2 | Notes |
 |---|---|---|
 | sharp_text, sharp_game_text, ui_gamefont | **have** | sharp_text (native glyph stamp) |
-| Wide view (wide_layouts, wide_fill, wide_battle, wide_menus, wide_menu_screens, wide_pc, wide_boxes, wide_pokedex, wide_weather) | **partial** | wide_field (3D) + wide_layout.c tables for some scenes; per-screen wide tables for PC/boxes/pokedex/menus **missing** (Gen 5 screens need their own tables) |
+| Wide view (wide_layouts, wide_fill, wide_battle, wide_menus, wide_menu_screens, wide_pc, wide_boxes, wide_pokedex, wide_weather) | **partial** | wide_field (3D) + wide_layout.c tables for some scenes; per-screen wide tables for PC/boxes/pokedex/menus **missing** (Gen 5 screens need their own tables); mega-perf-3 adds the `[WIDE] survey` edge-uniformity log that establishes which screens can take a FILL table |
 | Stereo (stereo_2d, stereo_strength, stereo_fake, stereo_edgefix, sprite_depth) | **partial** | stereo_parallax + stereo_2d modes; strength/edge-fix/sprite-depth keys **missing** |
 | Scale modes (lcd fit, top fit, sharp scaling, tiled scaler) | **have** | |
 | FPS counter | **have** | |
@@ -61,7 +62,8 @@ settings must-not-copy list applies (no SELECT reset, no intro skip, no shiny od
 | SS/Plat feature | B2W2 | Notes |
 |---|---|---|
 | Circle pad as D-pad (cpad_dpad) | **have** | input.c |
-| ZL run toggle, ZR item, C-stick modes, auto_run | **missing** | input-layer only, but they inject buttons during play; candidates behind PLAY toggles once the overworld/battle state is exposed to input.c |
+| ZL/ZR and C-stick button modes | **added** | PLAY tab `zlzr_mode` (L/R or B/Y) and `cstick_mode` (D-pad), default off; renames of held buttons only |
+| ZL run toggle, auto_run | **missing** | these hold buttons for the player; need the overworld/menu state exposed to input.c |
 | Settings menu, touch settings, export save, save backups | **have** | |
 | Followers (follower, follower_talk, follower_slot) | **have / partial** | stage 1 + talk overlay; slot choice **missing** |
 | fast_text, reusable_tms, repel_prompt, summary_ivs, type_hint, catch_overlay, pm_shortcuts, contest_helper, event_any_mon, breed_tab | **n/a (rule)** | game-logic or game-UI changes; several are native in Gen 5 already (reusable TMs, repel prompt) |

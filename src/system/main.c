@@ -141,6 +141,14 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                      (unsigned)((now->estTexTicks - gxSnap.estTexTicks) / 268ull / n),
                      (now->litNormals - gxSnap.litNormals) / n, (now->matrixCmds - gxSnap.matrixCmds) / n,
                      (unsigned)PbW2_GxSampleBias);
+            /* GX fast-path use (grok/mega-perf-3, setting gx_fast): how
+             * much of the work above each output-identical shortcut took. */
+            Log_Line("PERF2",
+                     "gx fast per frame: packets=%u of sends=%u clip reuse=%u lit memo=%u/%u material memo=%u/%u",
+                     (now->fastPackets - gxSnap.fastPackets) / n, (now->fifoCalls - gxSnap.fifoCalls) / n,
+                     (now->fastClipHits - gxSnap.fastClipHits) / n, (now->fastLitHits - gxSnap.fastLitHits) / n,
+                     (now->litNormals - gxSnap.litNormals) / n, (now->fastMatHits - gxSnap.fastMatHits) / n,
+                     (now->trisGpu - gxSnap.trisGpu) / n);
         }
         /* One autopsy line per window, only when the worst frame
          * materially blew the frame budget: the cadence is two

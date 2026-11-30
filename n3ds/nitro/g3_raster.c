@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "g3_raster.h"
 #include "btl_prof.h"
+#include "g3_fast.h"
+#include "g3_intercept.h"
 
 #include "g3_replay.h"
 #include "host.h"
@@ -266,6 +268,21 @@ typedef struct {
     u16 color;
 } LightState;
 static LightState s_lights[4];
+/* Lighting memo (gx_fast, the "lit" stage): the last NORMAL's colour,
+ * keyed on everything lit_color reads - the normal word's 30 bits, the
+ * vector matrix's 3x3 part (compared in place) and the light mask - and
+ * dropped by every write to the rest of its inputs (materials, lights,
+ * shininess; Reset and the snapshot restore). A repeated normal under
+ * an unchanged matrix and light set (flat-shaded faces, strips sharing
+ * a normal, multi-pass draws) skips the nine 64-bit products and the
+ * per-light loop. */
+static struct {
+    bool valid;
+    u32 normal;
+    unsigned lightMask;
+    fx32 m[3][3];
+    u16 color;
+} s_litMemo;
 static u32 s_polygon, s_texture, s_palette, s_viewport;
 static u32 s_clearColor;
 static unsigned s_clearDepth;
@@ -310,6 +327,29 @@ static PicaTextureKey s_previousTextures[GPU_TEXTURES_MAX];
 static bool s_previousGpuFrame, s_reusedFrame;
 static Texture s_gpuMaterials[GPU_TEXTURES_MAX];
 static unsigned s_gpuCount, s_gpuMaterialCount, s_lastMaterial;
+/* Material memo (gx_fast, the "tri" stage). On GPU frames a triangle
+ * needs only its material index, but texture_state() builds the whole
+ * 224-byte Texture (bank tables and seven bank revisions) and
+ * gpu_material() compares its key, per submitted triangle. The memo
+ * keeps the inputs of the last gpu_material() call and its answer. The
+ * key is a pure function of TEXIMAGE_PARAM, PLTT_BASE, the VRAMCNT A-G
+ * mappings and the bank revisions (texture_state's cache argument: an
+ * unchanged global VRAM revision, read before the build, means
+ * unchanged bank revisions), and gpu_material() of an unchanged key
+ * against an append-only material list returns the same index and
+ * leaves s_lastMaterial as it is. s_materialGen moves whenever the list
+ * or s_lastMaterial is reset or edited (frame start, snapshot restore,
+ * the publish-time rebinding), which drops the memo. */
+typedef struct {
+    u32 gen, texture, palette, revision;
+    u8 vramcnt[8];
+} MaterialInputs;
+static struct {
+    bool valid;
+    MaterialInputs in;
+    unsigned material;
+} s_matMemo;
+static u32 s_materialGen;
 static unsigned s_sceneSwaps;
 static u32 s_gpuSourceBanks;
 static bool s_gpuFrame;
@@ -394,6 +434,7 @@ void PbW2_G3RasterReset(void) {
 #ifdef PBW2_GPU_GEOMETRY
     s_gpuCount = 0;
     s_sceneSwaps = 0;
+    ++s_materialGen;
     s_deferSwap = s_pendingSwap = false;
 #endif
     s_count = 0;
@@ -407,6 +448,7 @@ void PbW2_G3RasterReset(void) {
     s_useShininess = false;
     memset(s_shininess, 0, sizeof s_shininess);
     memset(s_lights, 0, sizeof s_lights);
+    s_litMemo.valid = false;
     s_texture = s_palette = 0;
     s_viewport = GX_PACK_VIEWPORT_PARAM(0, 0, WIDTH - 1, HEIGHT - 1);
     PbW2_G3ReplayInvalidate();
@@ -535,6 +577,7 @@ void PbW2_G3RasterStateRestore(const void *src) {
     s_useShininess = state->useShininess;
     memcpy(s_shininess, state->shininess, sizeof s_shininess);
     memcpy(s_lights, state->lights, sizeof s_lights);
+    s_litMemo.valid = false;
     s_polygon = state->polygon;
     s_texture = state->texture;
     s_palette = state->palette;
@@ -554,6 +597,7 @@ void PbW2_G3RasterStateRestore(const void *src) {
     s_gpuCount = state->gpuCount;
     s_gpuMaterialCount = state->gpuMaterialCount;
     s_lastMaterial = state->lastMaterial;
+    ++s_materialGen;
     s_gpuSourceBanks = state->gpuSourceBanks;
     s_gpuFrame = state->gpuFrame;
     s_reusedFrame = state->reusedFrame;
@@ -687,6 +731,7 @@ static void start_frame(void) {
         s_gpuFrame = false;
     }
     s_gpuCount = s_gpuMaterialCount = s_lastMaterial = 0;
+    ++s_materialGen;
     s_gpuSourceBanks = 0;
     if (s_gpuFrame) return;
 #endif
@@ -1852,6 +1897,7 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
         s_clearColor, s_clearDepth,
     };
     bool trace = s_sceneSwaps < 4 || s_sceneSwaps == 7;
+    ++s_materialGen; /* the loop below may rebind materials' banks */
     Texture bindings = {0};
     unsigned changedAtVBlank = 0;
     if (afterVBlank) bind_texture(&bindings);
@@ -1995,6 +2041,26 @@ static void raster_cpu_pair(Vertex a, Vertex b, Vertex c, const Texture *texture
     s_drawing = &s_frameBuffers[0];
 }
 
+#ifdef PBW2_GPU_GEOMETRY
+/* The material memo's inputs, read in texture_state's order: the
+ * global VRAM revision first, so a write racing a build misses next
+ * time. */
+static void material_inputs(MaterialInputs *in) {
+    memset(in, 0, sizeof *in);
+    in->revision = PbW2_VramRevision();
+    in->gen = s_materialGen;
+    in->texture = s_texture;
+    in->palette = s_palette;
+    in->vramcnt[0] = reg_GX_VRAMCNT_A;
+    in->vramcnt[1] = reg_GX_VRAMCNT_B;
+    in->vramcnt[2] = reg_GX_VRAMCNT_C;
+    in->vramcnt[3] = reg_GX_VRAMCNT_D;
+    in->vramcnt[4] = reg_GX_VRAMCNT_E;
+    in->vramcnt[5] = reg_GX_VRAMCNT_F;
+    in->vramcnt[6] = reg_GX_VRAMCNT_G;
+}
+#endif
+
 static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *textureReady,
                           const float shL[3], const float shR[3]) {
 #ifdef PBW2_GPU_GEOMETRY
@@ -2008,7 +2074,34 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
     }
 #endif
     u64 texStart = PbW2_GxSampleStart(&s_texSample);
+#ifdef PBW2_GPU_GEOMETRY
+    /* Material memo (gx_fast): a GPU-batched triangle whose texture
+     * inputs match the last lookup reuses its material index without
+     * building the Texture. Triangles that fall back to the CPU (toon,
+     * shadow, fog, a full batch) still build it below. */
+    unsigned memoMaterial = GPU_TEXTURES_MAX + 1;
+    MaterialInputs inputs = {0};
+    bool memoInputs = false;
+    if (s_gpuFrame && PbW2_G3Fast) {
+        unsigned mode = (s_polygon >> 4) & 3;
+        if (mode != GX_POLYGONMODE_TOON && mode != GX_POLYGONMODE_SHADOW &&
+            !(s_fog.enabled && (s_polygon & GX_POLYGON_ATTR_MISC_FOG))) {
+            material_inputs(&inputs);
+            memoInputs = true;
+            if (s_matMemo.valid && !memcmp(&s_matMemo.in, &inputs, sizeof inputs)) {
+                memoMaterial = s_matMemo.material;
+                ++PbW2_G3Prof.fastMatHits;
+            }
+        }
+    }
+    /* The memo may only learn from a Texture built after its inputs
+     * were read (a fan's later triangles reuse an earlier build). */
+    bool builtAfterInputs = false;
+    if (memoMaterial > GPU_TEXTURES_MAX && !*textureReady) {
+        builtAfterInputs = memoInputs;
+#else
     if (!*textureReady) {
+#endif
         *texture = texture_state();
         *textureReady = true;
     }
@@ -2026,7 +2119,27 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
             raster_cpu_pair(a, b, c, texture, s_polygon, shL, shR);
             return;
         }
-        unsigned material = gpu_material(texture);
+        unsigned material;
+        if (memoMaterial <= GPU_TEXTURES_MAX) {
+            material = memoMaterial;
+#ifdef PBW2_G3_SELFCHECK
+            /* Reference: build the Texture and look it up. Same index,
+             * and gpu_material leaves the list alone on a repeat. */
+            Texture ref = texture_state();
+            unsigned last = s_lastMaterial, count = s_gpuMaterialCount;
+            ++PbW2_G3SelfCheckRuns;
+            if (gpu_material(&ref) != material || last != s_lastMaterial || count != s_gpuMaterialCount)
+                ++PbW2_G3SelfCheckFails;
+#endif
+        } else {
+            material = gpu_material(texture);
+            /* The memo always describes the latest lookup, or nothing. */
+            s_matMemo.valid = builtAfterInputs;
+            if (builtAfterInputs) {
+                s_matMemo.in = inputs;
+                s_matMemo.material = material;
+            }
+        }
         PbW2_GxSampleEnd(texStart, &PbW2_G3Prof.estTexTicks);
         texStart = 0;
         if (s_gpuCount < GPU_TRIANGLES_MAX && material < GPU_TEXTURES_MAX) {
@@ -2048,6 +2161,10 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
         report_gpu_fallback(GPU_FALLBACK_CAPACITY, "geometry batch capacity");
         replay_on_cpu();
         texStart = 0;
+        if (!*textureReady) {
+            *texture = texture_state();
+            *textureReady = true;
+        }
     }
 #endif
     PbW2_GxSampleEnd(texStart, &PbW2_G3Prof.estTexTicks);
@@ -2247,10 +2364,25 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
     ++PbW2_G3Prof.vertices;
     u64 vtxStart = PbW2_GxSampleStart(&s_vtxSample);
     float c[4];
-    for (unsigned i = 0; i < 4; ++i) {
-        s64 sum = (s64)s_xyz[0] * clip->m[0][i] + (s64)s_xyz[1] * clip->m[1][i] +
-                  (s64)s_xyz[2] * clip->m[2][i] + (s64)FX32_ONE * clip->m[3][i];
-        c[i] = (float)sum * (1.0f / (FX32_ONE * FX32_ONE));
+    if (PbW2_G3Fast) {
+        /* Same bits as the loop below without the __aeabi_l2f call
+         * (g3_fast.h; gx_fast, the "vtx" stage). */
+        for (unsigned i = 0; i < 4; ++i) {
+            s64 sum = (s64)s_xyz[0] * clip->m[0][i] + (s64)s_xyz[1] * clip->m[1][i] +
+                      (s64)s_xyz[2] * clip->m[2][i] + (s64)FX32_ONE * clip->m[3][i];
+            c[i] = g3_fx64_to_float_scaled(sum);
+#ifdef PBW2_G3_SELFCHECK
+            float ref = (float)sum * (1.0f / (FX32_ONE * FX32_ONE));
+            ++PbW2_G3SelfCheckRuns;
+            if (memcmp(&ref, &c[i], sizeof ref)) ++PbW2_G3SelfCheckFails;
+#endif
+        }
+    } else {
+        for (unsigned i = 0; i < 4; ++i) {
+            s64 sum = (s64)s_xyz[0] * clip->m[0][i] + (s64)s_xyz[1] * clip->m[1][i] +
+                      (s64)s_xyz[2] * clip->m[2][i] + (s64)FX32_ONE * clip->m[3][i];
+            c[i] = (float)sum * (1.0f / (FX32_ONE * FX32_ONE));
+        }
     }
     s16 uv[2] = {s_texcoord[0], s_texcoord[1]};
     if ((s_texture >> 30) == GX_TEXGEN_VERTEX) {
@@ -2627,7 +2759,32 @@ void PbW2_G3RasterCommand(u32 op, const u32 *p, const MtxFx44 *clip,
             }
         }
         if (s_lightMask) ++PbW2_G3Prof.litNormals;
-        s_vertexColor = lit_color(normal, vector);
+        if (s_lightMask && PbW2_G3Fast) {
+            u32 key = p[0] & 0x3fffffffu;
+            if (s_litMemo.valid && s_litMemo.normal == key && s_litMemo.lightMask == s_lightMask &&
+                s_litMemo.m[0][0] == vector->m[0][0] && s_litMemo.m[0][1] == vector->m[0][1] &&
+                s_litMemo.m[0][2] == vector->m[0][2] && s_litMemo.m[1][0] == vector->m[1][0] &&
+                s_litMemo.m[1][1] == vector->m[1][1] && s_litMemo.m[1][2] == vector->m[1][2] &&
+                s_litMemo.m[2][0] == vector->m[2][0] && s_litMemo.m[2][1] == vector->m[2][1] &&
+                s_litMemo.m[2][2] == vector->m[2][2]) {
+                s_vertexColor = s_litMemo.color;
+                ++PbW2_G3Prof.fastLitHits;
+#ifdef PBW2_G3_SELFCHECK
+                ++PbW2_G3SelfCheckRuns;
+                if (lit_color(normal, vector) != s_vertexColor) ++PbW2_G3SelfCheckFails;
+#endif
+            } else {
+                s_vertexColor = lit_color(normal, vector);
+                s_litMemo.normal = key;
+                s_litMemo.lightMask = s_lightMask;
+                for (unsigned r = 0; r < 3; ++r)
+                    for (unsigned c = 0; c < 3; ++c) s_litMemo.m[r][c] = vector->m[r][c];
+                s_litMemo.color = s_vertexColor;
+                s_litMemo.valid = true;
+            }
+        } else {
+            s_vertexColor = lit_color(normal, vector);
+        }
         PbW2_GxSampleEnd(litStart, &PbW2_G3Prof.estLitTicks);
         return;
     }
@@ -2662,18 +2819,21 @@ void PbW2_G3RasterCommand(u32 op, const u32 *p, const MtxFx44 *clip,
     case G3OP_TEXIMAGE_PARAM: s_texture = p[0]; return;
     case 0x2b: s_palette = p[0]; return;
     case G3OP_DIF_AMB:
+        s_litMemo.valid = false;
         s_diffuse = p[0] & 0x7fff;
         s_ambient = (p[0] >> 16) & 0x7fff;
         if (p[0] & 0x8000) s_vertexColor = s_diffuse;
         return;
     case G3OP_SPE_EMI:
+        s_litMemo.valid = false;
         s_specular = p[0] & 0x7fff;
         s_emission = (p[0] >> 16) & 0x7fff;
         s_useShininess = (p[0] & 0x8000) != 0;
         return;
-    case G3OP_LIGHT_VECTOR: set_light_vector(p[0], vector); return;
-    case G3OP_LIGHT_COLOR: s_lights[p[0] >> 30].color = p[0] & 0x7fff; return;
+    case G3OP_LIGHT_VECTOR: s_litMemo.valid = false; set_light_vector(p[0], vector); return;
+    case G3OP_LIGHT_COLOR: s_litMemo.valid = false; s_lights[p[0] >> 30].color = p[0] & 0x7fff; return;
     case 0x34: /* SHININESS delivers four table entries per FIFO word. */
+        s_litMemo.valid = false;
         for (unsigned i = 0; i < sizeof s_shininess; ++i) s_shininess[i] = p[i / 4] >> (8 * (i & 3));
         return;
     case G3OP_BEGIN:

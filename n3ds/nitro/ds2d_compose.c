@@ -6,6 +6,7 @@
 
 #include "g3_intercept.h"
 #include "g3_raster.h"
+#include "gc_atlas.h"
 #include "gpu_compose.h"
 #include "game_text.h"
 #include "log.h"
@@ -655,6 +656,40 @@ static void compose_affine_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bg
     }
 }
 
+/* GPU compositor stage 1 groundwork (gc_atlas.h): the text-layer test
+ * of draw_bg_layer below, and compose_text_bg's inputs and output for
+ * one layer, for the atlas / quad builder and its pixel-compare
+ * harness. Read-only; the compose path does not call these. */
+static bool text_layer(u32 bgmode, int bg, u16 cnt) {
+    bool extended = extended_bg(bgmode, bg);
+    if (extended && (cnt & REG_G2_BG0CNT_COLORMODE_MASK)) return false;
+    return !(extended || (bg == 3 && bgmode == 1) || (bg >= 2 && bgmode == 2) || (bg == 2 && bgmode == 4));
+}
+
+bool PbW2_ComposeTextBgSource(const u8 *regs, int is_sub, int bgIndex, GcTextBg *bg) {
+    u32 dc = reg_u32(regs, 0);
+    u32 bgmode = dc & REG_GX_DISPCNT_BGMODE_MASK;
+    u16 cnt = reg_u16(regs, 8 + bgIndex * 2);
+    memset(bg, 0, sizeof *bg);
+    if (!text_layer(bgmode, bgIndex, cnt)) return false;
+    bg->enabled = (dc & (0x100u << bgIndex)) && !(bgIndex == 0 && (dc & REG_GX_DISPCNT_BG02D3D_MASK));
+    bg->pw = ((cnt >> 14) & 1) ? 64 : 32;
+    bg->ph = ((cnt >> 14) & 2) ? 64 : 32;
+    bg->map = (const u16 *)(const void *)vram_ptr(bg_screen_addr(dc, cnt, is_sub, bgmode, bgIndex));
+    bg->chars = vram_ptr(bg_char_addr(dc, cnt, is_sub));
+    const u16 *pltt = bg_layer_pltt(dc, cnt, is_sub, bgIndex);
+    for (unsigned i = 0; i < 256; i++) bg->colors[i] = rgb555_to_565(pltt[i]);
+    bg->hofs = reg_u16(regs, 0x10u + (u32)bgIndex * 4u) & 0x1ffu;
+    bg->vofs = reg_u16(regs, 0x12u + (u32)bgIndex * 4u) & 0x1ffu;
+    bg->indexed256 = (cnt & 0x80u) != 0;
+    return true;
+}
+
+void PbW2_ComposeTextBgReference(const u8 *regs, int is_sub, int bgIndex, u16 *out) {
+    u32 dc = reg_u32(regs, 0);
+    compose_text_bg(regs, dc, is_sub, bgIndex, dc & REG_GX_DISPCNT_BGMODE_MASK, out, NULL);
+}
+
 static void draw_bg_layer(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend) {
     u16 cnt = reg_u16(regs, 8 + bg * 2);
 
@@ -1052,6 +1087,9 @@ static void apply_wide_layouts(int main_upper, u16 *main_fb, u16 *sub_fb) {
         log_layout_change(1, name);
     } else {
         log_layout_change(1, NULL);
+        /* The top screen's 3D frames have their own wide path; only a
+         * 2D top (no 3D on BG0) is a table candidate. */
+        if (top_fb && !parts && !layout_declined(top_regs)) PbW2_WideSurvey(1, top_fb);
     }
     parts = PbW2_WideLayoutBottom(&count, &name);
     if (bottom_fb && parts && !layout_declined(bottom_regs)) {
@@ -1060,6 +1098,7 @@ static void apply_wide_layouts(int main_upper, u16 *main_fb, u16 *sub_fb) {
         log_layout_change(0, name);
     } else {
         log_layout_change(0, NULL);
+        if (bottom_fb && !parts && !layout_declined(bottom_regs)) PbW2_WideSurvey(0, bottom_fb);
     }
 }
 

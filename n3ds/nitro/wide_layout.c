@@ -33,6 +33,7 @@
 #include "wide_layout.h"
 
 #include "scene.h"
+#include "log.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -155,4 +156,52 @@ const WlPart *PbW2_WideLayoutTop(unsigned *count, const char **name) {
 
 const WlPart *PbW2_WideLayoutBottom(unsigned *count, const char **name) {
     return layout_for(0, count, name);
+}
+
+/* Survey state: one slot per (overlay, screen) being measured or done. */
+enum { SURVEY_SLOTS = 24, SURVEY_FRAMES = 60, SURVEY_EDGE = 8 };
+static struct {
+    uint32_t overlay;
+    int isTop, mainUpper;
+    unsigned frames, worstLeft, worstRight;
+    bool logged;
+} s_survey[SURVEY_SLOTS];
+static unsigned s_surveyUsed;
+
+void PbW2_WideSurvey(int isTop, const uint16_t *fb) {
+    if (!fb) return;
+    uint32_t overlay = PbW2_SceneCurrentOverlay();
+    unsigned slot = 0;
+    while (slot < s_surveyUsed && !(s_survey[slot].overlay == overlay && s_survey[slot].isTop == isTop &&
+                                     s_survey[slot].mainUpper == s_mainUpper))
+        ++slot;
+    if (slot == s_surveyUsed) {
+        if (s_surveyUsed == SURVEY_SLOTS) return;
+        ++s_surveyUsed;
+        s_survey[slot].overlay = overlay;
+        s_survey[slot].isTop = isTop;
+        s_survey[slot].mainUpper = s_mainUpper;
+        s_survey[slot].frames = 0;
+        s_survey[slot].worstLeft = s_survey[slot].worstRight = WL_HEIGHT;
+        s_survey[slot].logged = false;
+    }
+    if (s_survey[slot].logged) return;
+    unsigned left = 0, right = 0;
+    for (unsigned y = 0; y < WL_HEIGHT; ++y) {
+        const uint16_t *row = fb + y * WL_DS_WIDTH;
+        bool l = true, r = true;
+        for (unsigned x = 1; x < SURVEY_EDGE; ++x) {
+            l &= row[x] == row[0];
+            r &= row[WL_DS_WIDTH - 1 - x] == row[WL_DS_WIDTH - 1];
+        }
+        left += l;
+        right += r;
+    }
+    if (left < s_survey[slot].worstLeft) s_survey[slot].worstLeft = left;
+    if (right < s_survey[slot].worstRight) s_survey[slot].worstRight = right;
+    if (++s_survey[slot].frames < SURVEY_FRAMES) return;
+    s_survey[slot].logged = true;
+    Log_Line("WIDE", "survey overlay %u %s (%s on top, no table): edge %u columns uniform in rows L %u/%u R %u/%u (worst of %u frames)",
+             (unsigned)overlay, isTop ? "top" : "bottom", s_mainUpper ? "main" : "sub", SURVEY_EDGE,
+             s_survey[slot].worstLeft, WL_HEIGHT, s_survey[slot].worstRight, WL_HEIGHT, SURVEY_FRAMES);
 }

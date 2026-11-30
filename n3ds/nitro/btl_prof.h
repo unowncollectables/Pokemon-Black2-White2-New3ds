@@ -61,6 +61,11 @@ typedef struct {
      * submission (clip, viewport, parallax, batch), tex = the
      * texture_state + gpu_material share of tri. */
     uint64_t estVtxTicks, estLitTicks, estMtxTicks, estTriTicks, estTexTicks;
+    /* GX fast-path use (grok/mega-perf-3, setting gx_fast): packets
+     * dispatched whole, clip matrices reused on RESTORE / POP, lit
+     * normals served by the lighting memo, triangles whose material
+     * came from the material memo. Counts only. */
+    uint32_t fastPackets, fastClipHits, fastLitHits, fastMatHits;
 } PbW2_G3ProfCounters;
 extern PbW2_G3ProfCounters PbW2_G3Prof;
 /* Sampled split helpers: start returns 0 (no tick read) for 63 calls

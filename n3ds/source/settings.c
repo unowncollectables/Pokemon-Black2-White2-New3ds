@@ -3,12 +3,14 @@
 
 #include "../build_number.h"
 #include "config.h"
+#include "input.h"
 #include "log.h"
 #include "pbw2_port.h"
 #if defined(PBW2_LINK_GAME)
 #include "system/gf_font.h"
 #include "ds2d_compose.h"
 #include "gpu_compose.h"
+#include "g3_intercept.h"
 #include "g3_raster.h"
 #endif
 #include "save_backup.h"
@@ -166,6 +168,8 @@ static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
 static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
 static const char *const kExportLabels[] = { "A: EXPORT", "EXPORT ON CLOSE" };
 static const char *const kLogModeLabels[] = { "QUIET", "VERBOSE" };
+static const char *const kZlzrLabels[] = { "OFF", "L / R", "B / Y" };
+static const char *const kCstickLabels[] = { "OFF", "D-PAD" };
 
 enum {
     TAB_LOOK = 0, TAB_BATTLE = 1, TAB_PLAY = 2, TAB_SYSTEM = 3, TAB_DEBUG = 4,
@@ -198,6 +202,10 @@ static const RowDef s_playRows[] = {
      * in n3ds/source/follower.c and reads the key through the
      * config store, so stored == applied with no extra wiring. */
     { "Following Pokémon", "follower", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Walk with the lead Pokémon following behind you." },
+    /* Button modes (grok/mega-perf-3): renames of buttons the player
+     * presses, never presses of their own; both default OFF. */
+    { "ZL / ZR buttons", "zlzr_mode", kZlzrLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "Let ZL and ZR work as L and R, or as B (hold to run) and Y (registered item)." },
+    { "C-Stick", "cstick_mode", kCstickLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Let the C-Stick move like the D-Pad." },
 };
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
@@ -206,6 +214,7 @@ static const RowDef s_systemRows[] = {
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
     { "GPU compositor census (exp.)", "gpu_compose", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Log which frames a future GPU 2D compositor could draw. Measurement only; the picture is unchanged." },
+    { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
 #ifdef PBW2_GPU_GEOMETRY
     { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
@@ -355,6 +364,7 @@ static void derive_display(void) {
 }
 
 static void apply_display(void) {
+    Input_SetModes(PbW2_ConfigGetInt("zlzr_mode", 0), PbW2_ConfigGetInt("cstick_mode", 0));
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_G3SetWide((s_display & DISPLAY_WIDE_FIELD) != 0);
     PbW2_PicaSetOptions((s_display & DISPLAY_PICA_GEOMETRY) != 0,
@@ -369,6 +379,7 @@ static void apply_display(void) {
      * rasterizer/compositor. */
     PbW2_G3RasterSetParallaxEnabled((s_display & DISPLAY_STEREO_PARALLAX) != 0);
     PbW2_G3RasterSetTexStateCache(PbW2_ConfigGetBool("g3_tex_cache", false));
+    PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
     PbW2_GpuComposeSetEnabled(PbW2_ConfigGetBool("gpu_compose", false));
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);

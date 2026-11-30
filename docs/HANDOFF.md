@@ -16,6 +16,12 @@ time is mostly GX command execution (`[PERF2] gx per frame` fifo ~7 ms);
 `[PERF2] gx split est` (verbose log) splits it into vertex, lighting,
 matrix and triangle work for Run 32. `[3DS] memory:` at boot logs the
 heap split (GPU present declined in Run 31 on 3.5 MiB less linear).
+GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
+int64->float, lighting memo, clip cache on RESTORE, material memo,
+whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and
+`make test-g3` proves them (self-check + pixel fuzz). PLAY tab button modes
+`zlzr_mode` / `cstick_mode` (off). `[WIDE] survey` lines measure screens
+without a wide table. gc_atlas.c is compositor stage-1 groundwork (unused).
 Wave player memory (grok/linear-budget): one 2 MiB linear arena at
 audio start replaces the per-voice 512 KiB buffers that grew with
 playtime (the Run 31 present decline); `[AUDIO] wave arena:` logs it.
