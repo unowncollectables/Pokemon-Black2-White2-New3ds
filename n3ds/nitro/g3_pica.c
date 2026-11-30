@@ -2224,6 +2224,95 @@ static void gc_build_vertices(const GcFrame *frame) {
     GSPGPU_FlushDataCache(s_gc.verts, (frame->count + 1) * 6 * 4 * sizeof(float));
 }
 
+bool PbW2_PicaGcCanBlend(void) {
+    return s_gcr.ready != 1 || (s_gcr.heldTarget && s_gcr.heldTarget->frameBuf.depthBuf);
+}
+
+static void gc_queue_output(int set) {
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer((u32 *)s_gcr.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
+                       (u32 *)s_gcr.set[set].out, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
+                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
+    s_gcr.set[set].seq = ++s_gcr.seq;
+    __atomic_store_n(&s_gcr.set[set].state, GCR_QUEUED, __ATOMIC_RELEASE);
+    s_gcr.queued = set;
+    ++s_gcr.emitted;
+}
+
+/* One run of quads (a BG layer or a priority's OBJs). Stencil value:
+ * bit 0 = "the pixel's top layer is a second target"; the first-target
+ * layer's blended half also sets bit 1 (INCR 1 -> 2) so its unblended
+ * half, which tests "low two bits are 0", cannot draw the same pixel
+ * again. Every other layer replaces the value with its own bit 0. */
+static void gc_draw_run(unsigned start, unsigned count, unsigned second, bool first) {
+    if (!first) {
+        C3D_StencilTest(true, GPU_ALWAYS, (int)second, 0xff, 0xff);
+        C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+        C3D_DrawArrays(GPU_TRIANGLES, (int)start * 6, (int)count * 6);
+        return;
+    }
+    /* Over a second target: src * eva/16 + dst * evb/16, saturating. */
+    C3D_StencilTest(true, GPU_EQUAL, 1, 0x01, 0xff);
+    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INCR);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_ALPHA, GPU_CONSTANT_COLOR, GPU_ONE, GPU_ZERO);
+    C3D_DrawArrays(GPU_TRIANGLES, (int)start * 6, (int)count * 6);
+    /* Over anything else: the layer's own colour (alpha_plan makes the
+     * first-target layer never a second target, so 0 stays 0). */
+    C3D_StencilTest(true, GPU_EQUAL, 0, 0x03, 0xff);
+    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    C3D_DrawArrays(GPU_TRIANGLES, (int)start * 6, (int)count * 6);
+}
+
+static void gc_draw_runs(const GcFrame *frame, unsigned from, unsigned to) {
+    for (unsigned r = 0; r < frame->runCount; ++r) {
+        unsigned start = frame->runs[r].start;
+        if (start < from || start >= to) continue;
+        gc_draw_run(start, frame->runs[r].count, frame->runs[r].second, frame->runs[r].first);
+    }
+}
+
+/* gc_emit for a frame with an alpha blend (grok/mega-perf-9). The
+ * stencil is the held target's depth/stencil buffer, borrowed: the 3D
+ * layer is finished with it by now (its commands are split off first,
+ * so the clear below cannot overtake them) and the next 3D frame
+ * clears it again. The borrowed buffer is bound only for this pass. */
+static bool gc_emit_blend(const GcFrame *frame, int set) {
+    C3D_FrameSplit(0);
+    C3D_FrameBufDepth(&s_gcr.target->frameBuf, s_gcr.heldTarget->frameBuf.depthBuf, GPU_RB_DEPTH24_STENCIL8);
+    C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_ALL, gc_rgba(frame->backdrop, true),
+                          (u32)frame->backdropSecond << 24);
+    C3D_FrameDrawOn(s_gcr.target);
+    s_gcr.target->frameBuf.depthBuf = NULL; /* the context keeps its copy */
+    C3D_SetViewport(0, 0, GCR_FB_W, GCR_FB_H);
+    gc_bind_pass_state();
+    float eva = frame->eva * 255.0f / 16.0f, evb = frame->evb * 255.0f / 16.0f;
+    u32 a = (u32)(eva + 0.5f), b = (u32)(evb + 0.5f);
+    C3D_BlendingColor((a << 24) | (b << 16) | (b << 8) | b);
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+    C3D_TexBind(0, &s_gc.atlas);
+    gc_draw_runs(frame, 0, frame->backCount);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_TexBind(0, &s_gcr.held);
+    C3D_AlphaTest(true, GPU_GREATER, 3);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_StencilTest(true, GPU_ALWAYS, frame->bg0Second, 0xff, 0xff);
+    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+    C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, 6);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    if (frame->count > frame->backCount) {
+        C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+        C3D_TexBind(0, &s_gc.atlas);
+        gc_draw_runs(frame, frame->backCount, frame->count);
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    }
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+    gc_queue_output(set);
+    return true;
+}
+
 /* Inside an open frame, after the 3D layer is in the held texture
  * (emit_eye drew this frame's layer there, or a reused 3D frame
  * re-composes over the last one). Queues the set claimed when the
@@ -2235,6 +2324,7 @@ static bool gc_emit(const GcFrame *frame) {
     s_gcr.set[set].bright = frame->bright;
     gc_fill_atlas(&frame->atlas);
     gc_build_vertices(frame);
+    if (frame->blend) return gc_emit_blend(frame, set);
     C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_COLOR, gc_rgba(frame->backdrop, true), 0);
     C3D_FrameDrawOn(s_gcr.target);
     C3D_SetViewport(0, 0, GCR_FB_W, GCR_FB_H);
