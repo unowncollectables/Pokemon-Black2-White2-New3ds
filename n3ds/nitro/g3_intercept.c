@@ -9,6 +9,7 @@
 #include "btl_prof.h"
 #include "g3_raster.h"
 #include "g3_replay.h"
+#include "log.h"
 #include "nitro/gx.h"
 #include "types.h"
 
@@ -45,6 +46,7 @@ static int s_clipDirty;
 static bool s_replaying;
 static float s_replayShift;
 static bool s_recActive;
+static void calibrate_sample_bias(void);
 
 /* The intercept's complete state, for the recorder's frame-start /
  * frame-end snapshots. The packet decoder state is excluded: it is
@@ -120,10 +122,26 @@ void PbW2_G3InterceptInit(void) {
     s_recActive = false;
     PbW2_G3RasterReset();
     PbW2_G3ReplayInit();
+    calibrate_sample_bias();
 }
 
 /* Battle draw detail counters (btl_prof.h). Game thread only. */
 PbW2_G3ProfCounters PbW2_G3Prof;
+uint32_t PbW2_GxSampleBias;
+uint8_t PbW2_GxSampleOn;
+
+/* The cheapest of 64 back-to-back tick-read pairs: the fixed cost a
+ * sampled split measurement carries on top of the work it times. */
+static void calibrate_sample_bias(void) {
+    uint64_t best = ~0ull;
+    for (unsigned i = 0; i < 64; ++i) {
+        uint64_t a = svcGetSystemTick();
+        uint64_t b = svcGetSystemTick();
+        if (b - a < best) best = b - a;
+    }
+    PbW2_GxSampleBias = (uint32_t)best;
+    PbW2_GxSampleOn = Log_Verbose();
+}
 static bool s_inFifo;
 
 static void store_matrix(unsigned index, int restore) {
@@ -142,10 +160,15 @@ static void store_matrix(unsigned index, int restore) {
     }
 }
 
+/* Sampled-timing counter for the [PERF2] gx split (btl_prof.h). */
+static u32 s_mtxSample;
+
 static void update_clip_matrix(void) {
     if (s_clipDirty) {
+        u64 start = PbW2_GxSampleStart(&s_mtxSample);
         G3X_GetClipMtx(&s_clip);
         s_clipDirty = 0;
+        PbW2_GxSampleEnd(start, &PbW2_G3Prof.estMtxTicks);
     }
 }
 
@@ -297,6 +320,12 @@ void PbW2_G3Command(u32 opcode, const u32 *p) {
     else ++PbW2_G3Prof.directCmds;
     if (s_recActive)
         PbW2_G3ReplayRecord(opcode, p, opcode < sizeof s_arguments ? s_arguments[opcode] : 0);
+    if (opcode >= 0x10 && opcode <= 0x1c) {
+        u64 start = PbW2_GxSampleStart(&s_mtxSample);
+        g3_command_impl(opcode, p);
+        PbW2_GxSampleEnd(start, &PbW2_G3Prof.estMtxTicks);
+        return;
+    }
     g3_command_impl(opcode, p);
 }
 

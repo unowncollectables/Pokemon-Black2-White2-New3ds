@@ -206,6 +206,7 @@ static const RowDef s_systemRows[] = {
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
     { "GPU compositor census (exp.)", "gpu_compose", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Log which frames a future GPU 2D compositor could draw. Measurement only; the picture is unchanged." },
+    { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
 #ifdef PBW2_GPU_GEOMETRY
     { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
 #endif

@@ -437,6 +437,11 @@ static void PbW2_BtlDrawEnd(int phase) {
     win->trisCulled += now->trisCulled - was->trisCulled;
     win->trisGpu += now->trisGpu - was->trisGpu;
     win->trisCpu += now->trisCpu - was->trisCpu;
+    win->estVtxTicks += now->estVtxTicks - was->estVtxTicks;
+    win->estLitTicks += now->estLitTicks - was->estLitTicks;
+    win->estMtxTicks += now->estMtxTicks - was->estMtxTicks;
+    win->estTriTicks += now->estTriTicks - was->estTriTicks;
+    win->estTexTicks += now->estTexTicks - was->estTexTicks;
     PbW2_G3Prof.active = 0;
 }
 #define BTLDRAW_BEGIN() PbW2_BtlDrawBegin()
@@ -1716,6 +1721,12 @@ void PbW2_BtlProfEnd(void) {
                          w->fifoCmds / n, w->directCmds / n, w->matrixCmds / n, w->vertices / n,
                          w->litNormals / n, w->trisIn / n, w->trisOffscreen / n, w->trisClipped / n,
                          w->trisCulled / n, w->trisGpu / n, w->trisCpu / n);
+                if (w->vertices)
+                    Log_Line("PERF",
+                             "battle draw %s gx split est us/frame: vtx=%u lit=%u mtx=%u tri=%u (tex+material=%u)",
+                             kDrawNames[i], (unsigned)(w->estVtxTicks / n / perUs),
+                             (unsigned)(w->estLitTicks / n / perUs), (unsigned)(w->estMtxTicks / n / perUs),
+                             (unsigned)(w->estTriTicks / n / perUs), (unsigned)(w->estTexTicks / n / perUs));
             }
             memset(sDrawWin, 0, sizeof sDrawWin);
             sDrawSetupTicks = 0;

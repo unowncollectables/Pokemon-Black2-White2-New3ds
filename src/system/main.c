@@ -127,6 +127,20 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                      (now->fifoCalls - gxSnap.fifoCalls) / n, (now->fifoWords - gxSnap.fifoWords) / n,
                      (now->vertices - gxSnap.vertices) / n, (now->trisIn - gxSnap.trisIn) / n,
                      (now->trisGpu - gxSnap.trisGpu) / n, (now->trisCpu - gxSnap.trisCpu) / n);
+            /* Sampled split of the fifo time above (grok/mega-perf-2,
+             * btl_prof.h): estimates, 1 call in 64 timed, verbose log
+             * only. tex is part of tri; direct (non-FIFO) commands are
+             * included too. */
+            Log_Line("PERF2",
+                     "gx split est us/frame: vtx=%u lit=%u mtx=%u tri=%u (tex+material=%u) lit normals=%u mtx cmds=%u "
+                     "bias=%u ticks",
+                     (unsigned)((now->estVtxTicks - gxSnap.estVtxTicks) / 268ull / n),
+                     (unsigned)((now->estLitTicks - gxSnap.estLitTicks) / 268ull / n),
+                     (unsigned)((now->estMtxTicks - gxSnap.estMtxTicks) / 268ull / n),
+                     (unsigned)((now->estTriTicks - gxSnap.estTriTicks) / 268ull / n),
+                     (unsigned)((now->estTexTicks - gxSnap.estTexTicks) / 268ull / n),
+                     (now->litNormals - gxSnap.litNormals) / n, (now->matrixCmds - gxSnap.matrixCmds) / n,
+                     (unsigned)PbW2_GxSampleBias);
         }
         /* One autopsy line per window, only when the worst frame
          * materially blew the frame budget: the cadence is two

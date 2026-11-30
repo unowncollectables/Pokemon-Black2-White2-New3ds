@@ -314,6 +314,8 @@ static unsigned s_sceneSwaps;
 static u32 s_gpuSourceBanks;
 static bool s_gpuFrame;
 static bool s_deferSwap, s_pendingSwap;
+/* Sampled-timing counters for the [PERF2] gx split (btl_prof.h). */
+static u32 s_triSample, s_texSample, s_vtxSample, s_litSample;
 static u32 s_pendingSwapFlags;
 enum {
     GPU_FALLBACK_EDGE = 1u << 0,
@@ -2005,6 +2007,7 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
         }
     }
 #endif
+    u64 texStart = PbW2_GxSampleStart(&s_texSample);
     if (!*textureReady) {
         *texture = texture_state();
         *textureReady = true;
@@ -2014,6 +2017,7 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
         unsigned mode = (s_polygon >> 4) & 3;
         if (mode == GX_POLYGONMODE_TOON || mode == GX_POLYGONMODE_SHADOW ||
             (s_fog.enabled && (s_polygon & GX_POLYGON_ATTR_MISC_FOG))) {
+            PbW2_GxSampleEnd(texStart, &PbW2_G3Prof.estTexTicks);
             if (mode == GX_POLYGONMODE_TOON) report_gpu_fallback(GPU_FALLBACK_TOON, "toon or highlight shading");
             else if (mode == GX_POLYGONMODE_SHADOW) report_gpu_fallback(GPU_FALLBACK_SHADOW, "shadow polygons");
             else report_gpu_fallback(GPU_FALLBACK_FOG, "fog");
@@ -2023,6 +2027,8 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
             return;
         }
         unsigned material = gpu_material(texture);
+        PbW2_GxSampleEnd(texStart, &PbW2_G3Prof.estTexTicks);
+        texStart = 0;
         if (s_gpuCount < GPU_TRIANGLES_MAX && material < GPU_TEXTURES_MAX) {
             unsigned i = s_gpuCount++;
             s_gpuTriangles[i].vertex[0] = a;
@@ -2041,13 +2047,15 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
         }
         report_gpu_fallback(GPU_FALLBACK_CAPACITY, "geometry batch capacity");
         replay_on_cpu();
+        texStart = 0;
     }
 #endif
+    PbW2_GxSampleEnd(texStart, &PbW2_G3Prof.estTexTicks);
     ++PbW2_G3Prof.trisCpu;
     raster_cpu_pair(a, b, c, texture, s_polygon, shL, shR);
 }
 
-static void submit_triangle(const ClipVertex *a, const ClipVertex *b, const ClipVertex *c) {
+static void submit_triangle_impl(const ClipVertex *a, const ClipVertex *b, const ClipVertex *c) {
     ++PbW2_G3Prof.trisIn;
     if (a->outside & b->outside & c->outside) {
         ++PbW2_G3Prof.trisOffscreen;
@@ -2198,6 +2206,14 @@ static void submit_triangle(const ClipVertex *a, const ClipVertex *b, const Clip
     }
 }
 
+/* Sampled-timing shell for [PERF2] gx split (btl_prof.h). */
+
+static void submit_triangle(const ClipVertex *a, const ClipVertex *b, const ClipVertex *c) {
+    u64 start = PbW2_GxSampleStart(&s_triSample);
+    submit_triangle_impl(a, b, c);
+    PbW2_GxSampleEnd(start, &PbW2_G3Prof.estTriTicks);
+}
+
 static s64 matrix_dot(const MtxFx44 *matrix, const s16 vector[3], unsigned axis) {
     return (s64)vector[0] * matrix->m[0][axis] + (s64)vector[1] * matrix->m[1][axis]
          + (s64)vector[2] * matrix->m[2][axis];
@@ -2229,6 +2245,7 @@ static bool arm_draw_zone(const ClipVertex *v0, const ClipVertex *v1,
 static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
     if (!s_inPrimitive) return;
     ++PbW2_G3Prof.vertices;
+    u64 vtxStart = PbW2_GxSampleStart(&s_vtxSample);
     float c[4];
     for (unsigned i = 0; i < 4; ++i) {
         s64 sum = (s64)s_xyz[0] * clip->m[0][i] + (s64)s_xyz[1] * clip->m[1][i] +
@@ -2253,6 +2270,7 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
     ClipVertex *current = &s_strip[s_count & 3];
     *current = (ClipVertex){v, outside};
     ++s_count;
+    PbW2_GxSampleEnd(vtxStart, &PbW2_G3Prof.estVtxTicks);
     switch (s_primitive) {
     case GX_BEGIN_TRIANGLES:
         if (s_count == 3) { submit_triangle(&s_strip[0], &s_strip[1], current); s_count = 0; }
@@ -2600,6 +2618,7 @@ void PbW2_G3RasterCommand(u32 op, const u32 *p, const MtxFx44 *clip,
     switch (op) {
     case 0x20: s_vertexColor = p[0] & 0x7fff; return;
     case G3OP_NORMAL: {
+        u64 litStart = PbW2_GxSampleStart(&s_litSample);
         s16 normal[3];
         unpack_vector(p[0], normal);
         if ((s_texture >> 30) == GX_TEXGEN_NORMAL) {
@@ -2609,6 +2628,7 @@ void PbW2_G3RasterCommand(u32 op, const u32 *p, const MtxFx44 *clip,
         }
         if (s_lightMask) ++PbW2_G3Prof.litNormals;
         s_vertexColor = lit_color(normal, vector);
+        PbW2_GxSampleEnd(litStart, &PbW2_G3Prof.estLitTicks);
         return;
     }
     case G3OP_TEXCOORD: {

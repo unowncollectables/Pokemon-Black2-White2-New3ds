@@ -24,6 +24,7 @@ static const struct {
     { "gpu_present", 0 },
     { "g3_tex_cache", 0 },
     { "gpu_compose", 0 },
+    { "battery_warn", 0 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };

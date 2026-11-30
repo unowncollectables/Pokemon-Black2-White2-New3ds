@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "fps_overlay.h"
 
+#include "config.h"
+#include "log.h"
 #include "present.h"
 
 #include <3ds.h>
@@ -37,4 +39,39 @@ void FpsOverlay_Draw(void) {
         draw_text(fb, stride, 9, 9 + i * 10, lines[i], 0x0000);
         draw_text(fb, stride, 8, 8 + i * 10, lines[i], 0xffff);
     }
+}
+
+/* Low-battery warning (SoulSilver/Platinum battery_warn; setting
+ * battery_warn, SYSTEM tab, default off). The battery is read through
+ * ptm:u once every ~10 s of presents (never per frame); while it is at
+ * level 1 or below (of 5) and not charging, "LOW BATTERY" is painted
+ * at the top-right of the top LCD after compose, like the FPS block,
+ * so it is never part of the game picture. */
+void BatteryWarn_Draw(void) {
+    static int s_init = -1;
+    static unsigned s_poll;
+    static bool s_low, s_on;
+    /* The setting is re-read at each poll, so a change from the
+     * Settings menu takes effect within ~10 s; no per-frame lookups. */
+    if (s_poll++ % 600 == 0) {
+        s_on = PbW2_ConfigGetBool("battery_warn", false);
+        if (s_on && s_init < 0) s_init = R_SUCCEEDED(ptmuInit()) ? 1 : 0;
+        if (!s_on || s_init != 1) {
+            s_low = false;
+            return;
+        }
+        u8 level = 5, charging = 0;
+        bool ok = R_SUCCEEDED(PTMU_GetBatteryLevel(&level)) && R_SUCCEEDED(PTMU_GetBatteryChargeState(&charging));
+        bool low = ok && level <= 1 && !charging;
+        if (low != s_low) Log_Line("3DS", "battery %s (level %u/5, charging %u)", low ? "low" : "ok", level, charging);
+        s_low = low;
+    }
+    if (!s_on || !s_low) return;
+    u16 stride, width;
+    u16 *fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &stride, &width);
+    if (!fb || stride != 240 || width != 400) return;
+    static const char text[] = "LOW BATTERY";
+    unsigned x = 400 - 8 - 8 * (sizeof text - 1);
+    draw_text(fb, stride, x + 1, 9, text, 0x0000);
+    draw_text(fb, stride, x, 8, text, 0xf800);
 }
