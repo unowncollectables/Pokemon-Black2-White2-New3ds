@@ -538,6 +538,24 @@ static FILE *s_pfFp;
 static char s_pfFpPath[PF_PATH_LEN];
 /* Attempted-this-entry list, so a bad or already-staged block cannot
  * spin the worker. Guarded by s_pfLock, like the tables. */
+/* Boot prefetch (SoulSilver romcache3ds.c "lastzone.bin", perf pass
+ * 2026-11-14): the worker only stages NEIGHBOURS of the current zone,
+ * and there is no current zone until the first map loads, so the
+ * first map entry after boot always streams from SD. lastzone.bin
+ * (2 bytes) remembers the zone the last session was in; until the
+ * first zone note the worker stages THAT zone's own learned blocks,
+ * then the battle pseudo-zone, during the title screen's idle time.
+ * Config key boot_prefetch (SYSTEM tab), default off; it needs
+ * zone_prefetch on. Budget: no new memory (the same 8 staging slots
+ * and s_blocks adopt target), the same PF_BUDGET of 64 attempts
+ * (1/4 of the cache) a zone entry gets, the same idle gates, and the
+ * worker's one private handle; lastzone.bin is written worker-only
+ * (temp + rename) at most once a minute, only when the zone changed. */
+#define PF_LZ_PATH PBW2_SD_DIR "/lastzone.bin"
+#define PF_LZ_TMP PBW2_SD_DIR "/lastzone.bin.tmp"
+static volatile int s_pfStartZone = -1; /* worker-written before s_pfOn */
+static int s_pfLzSaved = -1;            /* worker-only */
+static unsigned s_pfBootFetched;        /* staged while in boot mode */
 static uint16_t s_pfPickedFile[PF_BUDGET];
 static uint32_t s_pfPickedBlock[PF_BUDGET];
 static unsigned s_pfPickedCount;
@@ -672,6 +690,14 @@ static void pf_neigh_add(PfZone *rec, uint16_t zone) {
 void PbW2_PrefetchNoteZone(int zone) {
     if (!s_pfOn || zone < 0 || zone >= PF_ZONES || zone == PF_BATTLE_ZONE || zone == s_pfZone) return;
     int prev = s_pfZone;
+    if (prev < 0 && s_pfStartZone >= 0) {
+        /* First zone after boot: boot mode ends here. The verdict
+         * evidence is whether the session really resumed in the
+         * remembered zone, and how much the title screen staged. */
+        Log_Line("FS", "boot prefetch: first zone %d (remembered %d, %s); %u blocks staged at boot, totals adopted=%u used=%u",
+                 zone, s_pfStartZone, zone == s_pfStartZone ? "match" : "miss", s_pfBootFetched, s_pfAdopted,
+                 s_pfUsed);
+    }
     unsigned learnedPrev = s_pfLearnedBlocks;
     s_pfZone = zone;
     __lock_acquire(s_pfLock);
@@ -802,6 +828,10 @@ static bool pf_pick_from_zone(PfZone *z, uint16_t *fileOut, uint32_t *blockOut) 
 static bool pf_stage_one(void) {
     if (s_pfBudget <= 0) return false;
     int zone = s_pfZone;
+    /* Boot mode: no zone yet, a remembered one to warm (budget was
+     * armed only when boot_prefetch is on and the zone has data). */
+    bool boot = zone < 0 && s_pfStartZone >= 0;
+    if (boot) zone = s_pfStartZone;
     if (zone < 0 || zone >= PF_ZONES) return false;
     /* The worker is the only writer of EMPTY -> FILLING, and adopt
      * only consumes READY slots, so claiming by state is safe. */
@@ -818,8 +848,9 @@ static bool pf_stage_one(void) {
     char path[PF_PATH_LEN];
     bool found = false;
     __lock_acquire(s_pfLock);
-    found = pf_pick_from_zone(&s_pfZones[PF_BATTLE_ZONE], &file, &block);
-    if (!found) {
+    if (boot) found = pf_pick_from_zone(&s_pfZones[zone], &file, &block); /* its own blocks first */
+    if (!found) found = pf_pick_from_zone(&s_pfZones[PF_BATTLE_ZONE], &file, &block);
+    if (!found && !boot) {
         PfZone *rec = &s_pfZones[zone];
         for (unsigned n = 0; n < rec->nNeigh && !found; ++n)
             found = pf_pick_from_zone(&s_pfZones[rec->neigh[n]], &file, &block);
@@ -834,7 +865,15 @@ static bool pf_stage_one(void) {
         fileSize = s_pfFiles[file].size;
     }
     __lock_release(s_pfLock);
-    if (!found) return false;
+    if (!found) {
+        static bool bootDoneLogged; /* worker-only */
+        if (boot && !bootDoneLogged) {
+            bootDoneLogged = true;
+            Log_Line("FS", "boot prefetch: zone %d warm, %u blocks staged before the first zone (adopted so far %u)",
+                     zone, s_pfBootFetched, s_pfAdopted);
+        }
+        return false;
+    }
     --s_pfBudget; /* attempts are budgeted, so a bad block cannot spin us */
     PfSlotMeta *meta = &s_pfSlots[slot];
     meta->file = file;
@@ -870,9 +909,10 @@ static bool pf_stage_one(void) {
             }
         }
     }
-    if (!got || s_pfZone != zone) {
+    if (!got || (boot ? s_pfZone >= 0 && s_pfZone != zone : s_pfZone != zone)) {
         /* Read failed, or the zone moved on while we read (the
-         * fourth gate): drop the block. */
+         * fourth gate): drop the block. A boot-mode block survives
+         * the first zone note when that zone is the remembered one. */
         meta->state = PF_SLOT_EMPTY;
         return true;
     }
@@ -880,6 +920,7 @@ static bool pf_stage_one(void) {
     __sync_synchronize();
     meta->state = PF_SLOT_READY;
     ++s_pfFetched;
+    if (boot) ++s_pfBootFetched;
     return true;
 }
 
@@ -1007,6 +1048,50 @@ static void pf_load(void) {
     }
 }
 
+/* Worker-only, before s_pfOn (tables loaded). */
+static void pf_lz_load(void) {
+    bool on = PbW2_ConfigGetBool("boot_prefetch", false);
+    int zone = -1;
+    FILE *fp = fopen(PF_LZ_PATH, "rb");
+    if (fp) {
+        uint16_t v = 0;
+        if (pf_rd(fp, &v, 2) && v < PF_ZONES && v != PF_BATTLE_ZONE) {
+            s_pfLzSaved = v; /* it is on SD already: no rewrite until the zone changes */
+            if (s_pfZones[v].nRanges) zone = v;
+        }
+        fclose(fp);
+    }
+    unsigned blocks = 0;
+    if (zone >= 0) {
+        for (unsigned r = 0; r < s_pfZones[zone].nRanges; ++r) blocks += s_pfZones[zone].ranges[r].count;
+    }
+    if (on && zone >= 0) {
+        s_pfStartZone = zone;
+        s_pfBudget = PF_BUDGET;
+    }
+    Log_Line("FS", "boot prefetch: %s (setting boot_prefetch, SYSTEM tab); last session zone %d, %u blocks learned%s",
+             on ? "on" : "off", s_pfLzSaved, blocks,
+             on && zone >= 0 ? " (staged during the title screen, budget 64)" : "");
+}
+
+/* Worker-only: remember the current zone for the next boot. */
+static void pf_lz_persist(void) {
+    int zone = s_pfZone;
+    if (zone < 0 || zone >= PF_ZONES || zone == s_pfLzSaved) return;
+    uint16_t v = (uint16_t)zone;
+    FILE *fp = fopen(PF_LZ_TMP, "wb");
+    if (!fp) return;
+    bool ok = pf_wr(fp, &v, 2);
+    if (fclose(fp) != 0) ok = false;
+    if (ok) {
+        remove(PF_LZ_PATH);
+        ok = rename(PF_LZ_TMP, PF_LZ_PATH) == 0;
+    } else {
+        remove(PF_LZ_TMP);
+    }
+    if (ok) s_pfLzSaved = zone;
+}
+
 static void pf_worker_main(void *arg) {
     Worker *worker = arg;
     s_pfZones = calloc(PF_ZONES, sizeof(PfZone));
@@ -1025,6 +1110,7 @@ static void pf_worker_main(void *arg) {
         s_pfStageData = NULL;
     } else {
         pf_load();
+        pf_lz_load();
         unsigned zonesWithData = 0;
         for (unsigned z = 0; z < PF_ZONES; ++z) {
             if (s_pfZones[z].nRanges || s_pfZones[z].nNeigh) ++zonesWithData;
@@ -1035,6 +1121,7 @@ static void pf_worker_main(void *arg) {
         s_pfOn = true; /* entry points open last */
     }
     uint64_t lastPersist = svcGetSystemTick();
+    uint64_t lastLz = lastPersist;
     while (Worker_Run(worker)) {
         bool did = false;
         if (s_pfOn && pf_idle_ok()) did = pf_stage_one();
@@ -1042,6 +1129,14 @@ static void pf_worker_main(void *arg) {
         if (s_pfOn && s_pfDirty && now - lastPersist >= pf_ticks(PF_PERSIST_MS) && pf_idle_ok()) {
             pf_persist();
             lastPersist = now;
+            did = true;
+        }
+        /* lastzone.bin is written whether or not boot_prefetch is on,
+         * so turning it on has a zone to warm at the next launch. */
+        if (s_pfOn && s_pfZone >= 0 && s_pfZone != s_pfLzSaved && now - lastLz >= pf_ticks(PF_PERSIST_MS) &&
+            pf_idle_ok()) {
+            pf_lz_persist();
+            lastLz = now;
             did = true;
         }
         svcSleepThread(did ? 2000000LL : 30000000LL);
