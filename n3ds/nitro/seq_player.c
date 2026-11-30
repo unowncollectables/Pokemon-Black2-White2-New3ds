@@ -7,6 +7,7 @@
 #include "wave_out.h"
 #include "audio.h"
 #include "log.h"
+#include "config.h"
 #include "stub_log.h"
 
 #include <3ds.h>
@@ -152,6 +153,26 @@
  * both the hold level and the decay shape. Byte 0 is silence in
  * both laws and keeps its special case below. */
 #define SEQ_ENV_TICK_SECONDS (174592.0f / 33513982.0f)
+
+/* Sample-timer clock for SWAV playback rates (measured audit, round
+ * 1: docs/perf/grok-perf-catalogue.md, Sound). The DS channel timer
+ * counts at the bus clock / 2 = 33513982 / 2 = 16756991 Hz (NitroSDK
+ * SND_TIMER_CLOCK); 16777216 (FSS's 2^24) makes every sampled
+ * sequence note 1200*log2(16777216/16756991) = +2.09 cents sharp
+ * against the DS, while the cry path (wave_out speed) already plays
+ * at the true clock. Setting audio_ds_clock (SYSTEM tab, default
+ * OFF until heard on hardware) selects the DS clock. Read once:
+ * takes effect at the next launch. Pitch only - every rate still
+ * goes to NDSP, so audio stays on the DSP clock. */
+static u32 seq_timer_clock(void) {
+    static int s_dsClock = -1;
+    if (s_dsClock < 0) {
+        s_dsClock = PbW2_ConfigGetBool("audio_ds_clock", false) ? 1 : 0;
+        Log_Line("AUDIO", "sample clock: %s (setting audio_ds_clock, SYSTEM tab)",
+                 s_dsClock ? "DS 16756991 Hz (true DS pitch)" : "16777216 Hz (+2.09 cents, legacy)");
+    }
+    return s_dsClock ? 16756991u : 16777216u;
+}
 #define SEQ_ENV_AMP_RANGE 92544.0f /* 723 * 128 */
 #define SEQ_ENV_ATTACK_DONE (-64.0f) /* 0.05 dB below full */
 
@@ -648,7 +669,10 @@ static BOOL seq_resolve_wave(int bankNo, int program, int note, SeqWave *out) {
         rate = seq_rd16(info + 2);
         {
             int timer = seq_rd16(info + 4);
-            if (timer > 0) rate = (int)((16777216u + (u32)timer / 2) / (u32)timer);
+            if (timer > 0) {
+                u32 clock = seq_timer_clock();
+                rate = (int)((clock + (u32)timer / 2) / (u32)timer);
+            }
         }
         if (rate <= 0) return FALSE;
         out->rate = rate;
