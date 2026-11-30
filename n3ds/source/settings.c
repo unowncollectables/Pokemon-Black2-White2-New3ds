@@ -203,6 +203,7 @@ static const RowDef s_systemRows[] = {
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
     { "DS pitch clock (exp.)", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play sampled music notes at the DS's true sample clock (about 2 cents lower than now). Takes effect at next launch." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
+    { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
 #ifdef PBW2_GPU_GEOMETRY
     { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
 #endif
@@ -364,6 +365,7 @@ static void apply_display(void) {
      * the input-capture test build compiles this file without the
      * rasterizer/compositor. */
     PbW2_G3RasterSetParallaxEnabled((s_display & DISPLAY_STEREO_PARALLAX) != 0);
+    PbW2_G3RasterSetTexStateCache(PbW2_ConfigGetBool("g3_tex_cache", false));
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);
     PbW2_ComposeSetStereo2dMode(stereo2d);

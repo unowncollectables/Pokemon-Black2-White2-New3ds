@@ -90,6 +90,10 @@ void PbW2_G3RasterSetDepthPublish(bool enabled);
  * SetParallaxEnabled / SetStereo2dMode are written by settings,
  * SetStereoShift by present on every present (0 = slider down). */
 void PbW2_G3RasterSetParallaxEnabled(bool enabled);
+/* Texture-state cache (setting g3_tex_cache, SYSTEM tab, default off):
+ * reuse the previous triangle's decoded texture binding while its
+ * inputs are unchanged. Same result, less work per triangle. */
+void PbW2_G3RasterSetTexStateCache(bool enabled);
 bool PbW2_G3RasterParallaxEnabled(void);
 void PbW2_G3RasterSetStereoShift(int px);
 /* 2D-layer depth mode for the parallax model family (SoulSilver's
