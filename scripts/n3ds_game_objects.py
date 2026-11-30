@@ -51,19 +51,25 @@ def includes() -> list[str]:
     return found
 
 
-# Optional optimisation of chosen library trees (build option, default
-# off). The game and library C is otherwise compiled with no -O flag,
-# i.e. -O0. PBW2_GAME_OPT_LIBS is a comma-separated list of path
-# prefixes (for example "lib/nnsys/src/g3d,lib/nitro/src/fx"); files
-# under them get -O2 plus flags that keep the decomp's C meaning what
-# it meant at -O0: no strict-aliasing assumptions, wrapping signed
-# overflow, and no deletion of null-pointer checks. Unset or empty =
-# every object compiles exactly as before.
+# Optimisation of chosen library trees. The rest of the game and library
+# C is compiled with no -O flag, i.e. -O0. Files under the listed path
+# prefixes get -O2 plus flags that keep the decomp's C meaning what it
+# meant at -O0: no strict-aliasing assumptions, wrapping signed
+# overflow, and no deletion of null-pointer checks.
+#
+# PBW2_GAME_OPT_LIBS unset      -> DEFAULT_OPT_LIBS (NNS g3d, NITRO fx/gx)
+# PBW2_GAME_OPT_LIBS=none or "" -> opt-out: every object at -O0 as before
+# PBW2_GAME_OPT_LIBS=a,b        -> exactly those comma-separated prefixes
 OPT_FLAGS = ["-O2", "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer-checks"]
+DEFAULT_OPT_LIBS = "lib/nnsys/src/g3d,lib/nitro/src/fx,lib/nitro/src/gx"
 
 
 def opt_prefixes() -> list[str]:
-    raw = os.environ.get("PBW2_GAME_OPT_LIBS", "")
+    raw = os.environ.get("PBW2_GAME_OPT_LIBS")
+    if raw is None:
+        raw = DEFAULT_OPT_LIBS
+    if raw.strip().lower() == "none":
+        return []
     return [p.strip().strip("/") for p in raw.split(",") if p.strip().strip("/")]
 
 

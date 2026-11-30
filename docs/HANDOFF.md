@@ -4,6 +4,16 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Library optimisation (default on, awaiting hardware battle A/B)
+
+Game and library C is compiled at -O0 except NNS g3d and NITRO fx/gx
+(`lib/nnsys/src/g3d`, `lib/nitro/src/fx`, `lib/nitro/src/gx`), which
+are -O2 by default with -fno-strict-aliasing -fwrapv
+-fno-delete-null-pointer-checks. To build without it, set
+`PBW2_GAME_OPT_LIBS=none` (or empty) for the build. The boot log line
+`[3DS] optimised library trees:` records which build it is. Details and
+the A/B to run: [perf/grok-perf-catalogue.md](perf/grok-perf-catalogue.md) (P3).
+
 ## Logger (branch ghost/b2w2-logger-hwtest)
 
 The logger is RAM-buffered for hardware testing: `Log_Line` formats
