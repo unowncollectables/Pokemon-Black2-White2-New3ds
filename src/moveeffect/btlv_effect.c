@@ -398,6 +398,56 @@ void BtlvEffect_Exit(void) {
     }
 }
 
+#ifdef PBW2_N3DS
+/* Battle draw detail (grok/battle-drawprof, btl_prof.h): the GX
+ * counters' share of each 3D draw phase - stage (the two grounds),
+ * field (the backdrop), mcss (the Pokémon) and particles - plus the
+ * stage phase's own split (setup = G3X reset + view flush, then each
+ * ground). Folded into windows by PbW2_BtlProfEnd. Tick reads and
+ * counter copies only: the game's state is never touched. */
+enum { BTLDRAW_PHASES = 4 };
+static PbW2_G3ProfCounters sDrawSnap;
+static PbW2_G3ProfCounters sDrawWin[BTLDRAW_PHASES];
+static uint64_t sDrawSetupTicks;
+uint64_t PbW2_BtlStageActorTicks[2];
+
+static void PbW2_BtlDrawBegin(void) {
+    sDrawSnap = PbW2_G3Prof;
+    PbW2_G3Prof.active = 1;
+}
+
+static void PbW2_BtlDrawSetup(void) {
+    sDrawSetupTicks += svcGetSystemTick() - PbW2_BtlProfLast;
+}
+
+static void PbW2_BtlDrawEnd(int phase) {
+    const PbW2_G3ProfCounters *now = &PbW2_G3Prof, *was = &sDrawSnap;
+    PbW2_G3ProfCounters *win = &sDrawWin[phase];
+    win->fifoTicks += now->fifoTicks - was->fifoTicks;
+    win->fifoCalls += now->fifoCalls - was->fifoCalls;
+    win->fifoWords += now->fifoWords - was->fifoWords;
+    win->fifoCmds += now->fifoCmds - was->fifoCmds;
+    win->directCmds += now->directCmds - was->directCmds;
+    win->matrixCmds += now->matrixCmds - was->matrixCmds;
+    win->vertices += now->vertices - was->vertices;
+    win->litNormals += now->litNormals - was->litNormals;
+    win->trisIn += now->trisIn - was->trisIn;
+    win->trisOffscreen += now->trisOffscreen - was->trisOffscreen;
+    win->trisClipped += now->trisClipped - was->trisClipped;
+    win->trisCulled += now->trisCulled - was->trisCulled;
+    win->trisGpu += now->trisGpu - was->trisGpu;
+    win->trisCpu += now->trisCpu - was->trisCpu;
+    PbW2_G3Prof.active = 0;
+}
+#define BTLDRAW_BEGIN() PbW2_BtlDrawBegin()
+#define BTLDRAW_SETUP() PbW2_BtlDrawSetup()
+#define BTLDRAW_END(p) PbW2_BtlDrawEnd(p)
+#else
+#define BTLDRAW_BEGIN() ((void)0)
+#define BTLDRAW_SETUP() ((void)0)
+#define BTLDRAW_END(p) ((void)0)
+#endif
+
 void BtlvEffect_Main(void) {
     if (sBtlvEffect != NULL) {
         sBtlvEffect->executing = BtlvEffvm_Main(sBtlvEffect->effvm);
@@ -418,20 +468,29 @@ void BtlvEffect_Main(void) {
         BTLPROF_MARK(BTLPROF_GAUGE);
         BtlvClact_Draw(sBtlvEffect->clact);
         BTLPROF_MARK(BTLPROF_CLACT);
+        BTLDRAW_BEGIN();
         GFL_G3DSysReset();
         GFL_G3DSysMtxViewFlush();
+        BTLDRAW_SETUP();
         BtlvStage_Draw(sBtlvEffect->stage);
         BTLPROF_MARK(BTLPROF_DRAWSTAGE);
+        BTLDRAW_END(0);
+        BTLDRAW_BEGIN();
         BtlvField_Draw(sBtlvEffect->field);
         BTLPROF_MARK(BTLPROF_DRAWFIELD);
+        BTLDRAW_END(1);
+        BTLDRAW_BEGIN();
         BtlvMcss_Draw(sBtlvEffect->mcss);
         BTLPROF_MARK(BTLPROF_DRAWMCSS);
+        BTLDRAW_END(2);
         // The game reads the polygon list RAM count before each of these and drops it, likely what is left of a debug
         // print of the counts
+        BTLDRAW_BEGIN();
         reg_G3X_LISTRAM_COUNT;
         Particle_DrawAndUpdateAll();
         reg_G3X_LISTRAM_COUNT;
         BTLPROF_MARK(BTLPROF_PARTICLES);
+        BTLDRAW_END(3);
         GFL_G3DSysReqSwapBuffers();
         BTLPROF_MARK(BTLPROF_SWAP);
     }
@@ -1642,6 +1701,26 @@ void PbW2_BtlProfEnd(void) {
                  avg[6], avg[7], avg[8], avg[9], avg[10], avg[11], avg[12], avg[13], avg[14], avg[15], avg[16]);
         Log_Line("PERF", "battle phases worst frame %u us, dominant %s (%u us)", (unsigned)(sWorstTotal / perUs),
                  kNames[dom], (unsigned)(sWorst[dom] / perUs));
+        {
+            static const char *const kDrawNames[BTLDRAW_PHASES] = { "stage", "field", "mcss", "particles" };
+            unsigned n = sFrames;
+            Log_Line("PERF", "battle drawstage split avg us: setup=%u ground0=%u ground1=%u (setup = G3X reset + view "
+                             "flush; ground = one platform's GFL_G3DSysDrawObj)",
+                     (unsigned)(sDrawSetupTicks / n / perUs), (unsigned)(PbW2_BtlStageActorTicks[0] / n / perUs),
+                     (unsigned)(PbW2_BtlStageActorTicks[1] / n / perUs));
+            for (i = 0; i < BTLDRAW_PHASES; ++i) {
+                const PbW2_G3ProfCounters *w = &sDrawWin[i];
+                Log_Line("PERF", "battle draw %s per frame: gx-fifo us=%u sends=%u words=%u cmds fifo=%u direct=%u "
+                                 "mtx=%u; vtx=%u lit=%u; tris in=%u offscreen=%u clipped=%u culled=%u gpu=%u cpu=%u",
+                         kDrawNames[i], (unsigned)(w->fifoTicks / n / perUs), w->fifoCalls / n, w->fifoWords / n,
+                         w->fifoCmds / n, w->directCmds / n, w->matrixCmds / n, w->vertices / n,
+                         w->litNormals / n, w->trisIn / n, w->trisOffscreen / n, w->trisClipped / n,
+                         w->trisCulled / n, w->trisGpu / n, w->trisCpu / n);
+            }
+            memset(sDrawWin, 0, sizeof sDrawWin);
+            sDrawSetupTicks = 0;
+            PbW2_BtlStageActorTicks[0] = PbW2_BtlStageActorTicks[1] = 0;
+        }
         memset(sWin, 0, sizeof sWin);
         memset(sWorst, 0, sizeof sWorst);
         sWorstTotal = 0;

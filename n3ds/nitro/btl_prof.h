@@ -38,6 +38,26 @@ extern uint64_t PbW2_BtlProfLast;
 extern uint64_t PbW2_BtlProfFrame[BTLPROF_COUNT];
 extern uint64_t svcGetSystemTick(void);
 
+/* Battle draw detail (grok/battle-drawprof): GX command and
+ * geometry counters, kept by the intercept (g3_intercept.c) and the
+ * rasterizer (g3_raster.c) on the game thread. The counts are plain
+ * increments that always run; fifoTicks (time inside the FIFO decoder
+ * for packed sends: display lists and NNS command buffers) is only
+ * measured while `active` is set, which the battle view sets around
+ * each of its 3D draw phases. A phase's share is the difference of
+ * two snapshots. Diagnostics only: nothing here feeds back into the
+ * game or the picture. */
+typedef struct {
+    uint32_t active;
+    uint64_t fifoTicks;
+    uint32_t fifoCalls, fifoWords, fifoCmds, directCmds, matrixCmds;
+    uint32_t vertices, litNormals;
+    uint32_t trisIn, trisOffscreen, trisClipped, trisCulled, trisGpu, trisCpu;
+} PbW2_G3ProfCounters;
+extern PbW2_G3ProfCounters PbW2_G3Prof;
+/* Per-ground draw time inside BtlvStage_Draw (btlv_stage.c). */
+extern uint64_t PbW2_BtlStageActorTicks[2];
+
 /* Start a frame's measurement (top of the battle main loop). */
 static inline void PbW2_BtlProfBegin(void) {
     PbW2_BtlProfLast = svcGetSystemTick();
