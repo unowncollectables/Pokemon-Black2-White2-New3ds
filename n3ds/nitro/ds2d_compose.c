@@ -292,6 +292,12 @@ typedef struct {
      * those glyphs. NULL when not in use. */
     u8 *cover;
     u8 *blended;
+    /* Native alpha (mega-perf-9): with the native top and an alpha
+     * effect, 1 where the visible pixel is a first-target BG drawn
+     * straight over the 3D layer's level (nothing in front of BG0 below
+     * it). The native top re-blends those pixels over the native-
+     * resolution 3D, as the GPU compositor does; NULL when not in use. */
+    u8 *overGeo;
     u16 first;
     u16 second;
     u16 eva;
@@ -322,6 +328,16 @@ static inline bool put_bg_pixel(u16 *out, BgBlend *blend, unsigned i, unsigned p
         if (blend->track) {
             if (blend->first) blend->colors[i] = color;
             blend->planes[i] = (u8)plane;
+        }
+        if (blend->overGeo) {
+            bool over = (mask & G2_WND_EFFECT) && (blend->first & plane) && !blend->cover[i];
+            blend->overGeo[i] = over;
+            if (over && blend->blended && !blended) {
+                /* Natively this pixel may blend (over the 3D layer, or
+                 * over what is behind it where the native 3D is clear). */
+                blended = true;
+                blend->blended[i] = 1;
+            }
         }
         if (blend->cover) blend->cover[i] = 1;
     }
@@ -803,6 +819,7 @@ static inline void put_obj_pixel(const ObjScene *scene, u16 *out, BgBlend *blend
             blend->planes[pixel] = GX_WND_PLANEMASK_OBJ;
         }
         if (blend && blend->cover) blend->cover[pixel] = 1;
+        if (blend && blend->overGeo) blend->overGeo[pixel] = 0;
     }
 }
 
@@ -1199,6 +1216,13 @@ const PbW2_ExtendGate *PbW2_ComposeExtendGate(void) {
     return &s_extendGate;
 }
 
+/* The main engine's last "pixels the alpha effect blended" mask (DS
+ * pixels; NULL without an alpha effect), for the harness. */
+static const u8 *s_mainBlended;
+const u8 *PbW2_ComposeBlendedMask(void) {
+    return s_mainBlended;
+}
+
 static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     /* One blend state per engine: the main and sub engines can
      * compose concurrently since Build 19 (sub on the compose
@@ -1288,10 +1312,15 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     static u8 s_blendedMask[2][256 * 192];
     bg_blend->blended = NULL;
     bg_blend->cover = NULL;
-    if (layerAlpha && bg_blend->ink) {
+    bg_blend->overGeo = NULL;
+    static u8 s_underPlanes[256 * 192];
+    /* Kept for every alpha frame (mega-perf-9): besides the glyph
+     * downgrade it is the harness's record of which pixels blended. */
+    if (layerAlpha) {
         memset(s_blendedMask[is_sub], 0, sizeof s_blendedMask[is_sub]);
         bg_blend->blended = s_blendedMask[is_sub];
     }
+    if (!is_sub) s_mainBlended = layerAlpha ? s_blendedMask[0] : NULL;
     bg_blend->nativeText = bg_blend->ink && !layerBrightness &&
                           (is_sub || !(reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK));
     bg_blend->track |= bg_blend->nativeText;
@@ -1342,6 +1371,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 bool sidesExtend = PbW2_G3PublishedWide() && ((dc >> 16) & 3) == 1 &&
                                    PbW2_G3PublishedNative();
                 if (extend) memcpy(underGeometry, out, sizeof underGeometry);
+                if (extend && layerAlpha) memcpy(s_underPlanes, bg_blend->planes, sizeof s_underPlanes);
                 /* Eye passes (s_mainEyeShift != 0) go through the
                  * stereo entry point, which substitutes the
                  * record/replay layer's right-eye geometry frame
@@ -1365,6 +1395,9 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                         static u8 s_cover[256 * 192];
                         memset(s_cover, 0, sizeof s_cover);
                         bg_blend->cover = s_cover;
+                        static u8 s_overGeo[256 * 192];
+                        memset(s_overGeo, 0, sizeof s_overGeo);
+                        bg_blend->overGeo = s_overGeo;
                     } else {
                         memset(bg_blend->planes, 0, sizeof bg_blend->planes);
                     }
@@ -1395,7 +1428,28 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
             for (unsigned x = 40; x < 360; ++x) {
                 unsigned i = dsRow + (8 * (x - 40) + 4) / 10;
                 u16 pixel = geometry[x];
-                if (bg_blend->cover ? bg_blend->cover[i] : bg_blend->planes[i]) row[x] = out[i];
+                if (bg_blend->overGeo && bg_blend->overGeo[i]) {
+                    /* A first-target BG straight over the 3D level:
+                     * blend it over this native pixel's own layer
+                     * beneath (the 3D layer if it shows here, else what
+                     * was behind it), as the GPU pass does. */
+                    u16 under = underGeometry[i];
+                    unsigned belowPlane = s_underPlanes[i];
+                    if ((pixel & 0x8000) && (!window || (window[i] & GX_WND_PLANEMASK_BG0))) {
+                        under = PbW2_G3OverFine(pixel, nativeFine[y * PBW2_NATIVE_TOP_WIDTH + x], underGeometry[i],
+                                                nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]);
+                        belowPlane = GX_WND_PLANEMASK_BG0;
+                    }
+                    u16 front = bg_blend->colors[i];
+                    if (bg_blend->second & belowPlane) {
+                        unsigned r = blend_channel(front >> 11, under >> 11, bg_blend);
+                        unsigned g = blend_channel((front >> 6) & 31, (under >> 6) & 31, bg_blend);
+                        unsigned b = blend_channel(front & 31, under & 31, bg_blend);
+                        row[x] = (u16)((r << 11) | (g << 6) | b);
+                    } else {
+                        row[x] = front;
+                    }
+                } else if (bg_blend->cover ? bg_blend->cover[i] : bg_blend->planes[i]) row[x] = out[i];
                 else if ((pixel & 0x8000) && (!window || (window[i] & GX_WND_PLANEMASK_BG0)))
                     row[x] = PbW2_G3OverFine(pixel, nativeFine[y * PBW2_NATIVE_TOP_WIDTH + x], underGeometry[i],
                                              nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]);

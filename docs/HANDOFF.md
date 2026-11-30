@@ -48,6 +48,12 @@ writes 0x0081, and that dropped the native top and sharp text. Only BG0 as
 a FIRST target vetoes now; front layers use a cover mask, blended glyphs
 downgrade per pixel (test-g3 "Armed alpha keeps native top and sharp
 text"; Run 34 read-out in the catalogue, "Mega-perf-8").
+Mega-perf-9: GPU compositor DRAW blends one first-target BG (BG1-3)
+over second targets with a stencil pass (battle 0x3d42, field
+0x1b44/0x1148); the CPU native top re-blends those pixels over the native
+3D so both agree within 1 level (test-g3 "GPU compose alpha blend vs
+CPU"). Exit: the unparked path now stops libctru's GSP event thread
+(gspExit) before the heap is released (Run 35 crash.dmp).
 GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
 int64->float, lighting memo, clip cache on RESTORE, material memo,
 whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and
