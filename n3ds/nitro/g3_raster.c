@@ -255,6 +255,23 @@ static int s_frameStarted;
 static unsigned s_primitive, s_count;
 static int s_inPrimitive;
 static ClipVertex s_strip[4];
+/* Screen-vertex cache (gx_fast, the "tri" stage; grok/mega-perf-4).
+ * A strip or quad submits each strip vertex in up to three triangles,
+ * and the reference viewport transform (viewport_vertex) recomputes it
+ * every time: a divide and ~12 multiply-adds per vertex. Its result is a
+ * pure function of the clip-space vertex, the VIEWPORT word and the
+ * frame width, so an unclipped triangle can take the result computed on
+ * the vertex's first submit. Each entry is tagged with the viewport and
+ * width it was computed under; emit_vertex drops the entry when it
+ * rewrites the strip slot, and a snapshot restore or reset drops all
+ * four. state 0 = empty, 1 = transformed, 2 = rejected (w too small:
+ * the reference drops the whole triangle). */
+static struct {
+    Vertex screen;
+    u32 viewport;
+    unsigned width;
+    unsigned char state;
+} s_stripScreen[4];
 static s16 s_xyz[3];
 /* GX texture coordinates use signed 12.4 fixed point. */
 static s16 s_rawTexcoord[2], s_texcoord[2];
@@ -438,6 +455,7 @@ void PbW2_G3RasterReset(void) {
     s_deferSwap = s_pendingSwap = false;
 #endif
     s_count = 0;
+    memset(s_stripScreen, 0, sizeof s_stripScreen);
     memset(s_xyz, 0, sizeof s_xyz);
     memset(s_rawTexcoord, 0, sizeof s_rawTexcoord);
     memset(s_texcoord, 0, sizeof s_texcoord);
@@ -565,6 +583,7 @@ void PbW2_G3RasterStateRestore(const void *src) {
     s_primitive = state->primitive;
     s_count = state->count;
     memcpy(s_strip, state->strip, sizeof s_strip);
+    memset(s_stripScreen, 0, sizeof s_stripScreen);
     memcpy(s_xyz, state->xyz, sizeof s_xyz);
     memcpy(s_rawTexcoord, state->rawTexcoord, sizeof s_rawTexcoord);
     memcpy(s_texcoord, state->texcoord, sizeof s_texcoord);
@@ -2061,11 +2080,11 @@ static void material_inputs(MaterialInputs *in) {
 }
 #endif
 
-static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *textureReady,
+static void draw_triangle(const Vertex *a, const Vertex *b, const Vertex *c, Texture *texture, bool *textureReady,
                           const float shL[3], const float shR[3]) {
 #ifdef PBW2_GPU_GEOMETRY
     if (s_gpuFrame) {
-        float area = edge(a, b, c.x, c.y);
+        float area = edge(*a, *b, c->x, c->y);
         unsigned alpha = (s_polygon >> 16) & 31;
         if (fabsf(area) < 0.001f || !(s_polygon & (area < 0 ? 0x80u : 0x40u)) || alpha <= s_alphaRef) {
             ++PbW2_G3Prof.trisCulled;
@@ -2116,7 +2135,7 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
             else report_gpu_fallback(GPU_FALLBACK_FOG, "fog");
             replay_on_cpu();
             ++PbW2_G3Prof.trisCpu;
-            raster_cpu_pair(a, b, c, texture, s_polygon, shL, shR);
+            raster_cpu_pair(*a, *b, *c, texture, s_polygon, shL, shR);
             return;
         }
         unsigned material;
@@ -2144,9 +2163,9 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
         texStart = 0;
         if (s_gpuCount < GPU_TRIANGLES_MAX && material < GPU_TEXTURES_MAX) {
             unsigned i = s_gpuCount++;
-            s_gpuTriangles[i].vertex[0] = a;
-            s_gpuTriangles[i].vertex[1] = b;
-            s_gpuTriangles[i].vertex[2] = c;
+            s_gpuTriangles[i].vertex[0] = *a;
+            s_gpuTriangles[i].vertex[1] = *b;
+            s_gpuTriangles[i].vertex[2] = *c;
             s_gpuTriangles[i].shL[0] = shL[0];
             s_gpuTriangles[i].shL[1] = shL[1];
             s_gpuTriangles[i].shL[2] = shL[2];
@@ -2169,7 +2188,22 @@ static void draw_triangle(Vertex a, Vertex b, Vertex c, Texture *texture, bool *
 #endif
     PbW2_GxSampleEnd(texStart, &PbW2_G3Prof.estTexTicks);
     ++PbW2_G3Prof.trisCpu;
-    raster_cpu_pair(a, b, c, texture, s_polygon, shL, shR);
+    raster_cpu_pair(*a, *b, *c, texture, s_polygon, shL, shR);
+}
+
+/* The viewport transform of one clipped vertex (perspective divide,
+ * DS viewport, depth to [0, 1]); false when w is too small, which drops
+ * the whole triangle. The one definition both the reference loop and
+ * the strip cache use, so their arithmetic is the same instructions. */
+static inline bool viewport_vertex(Vertex *v, unsigned x0, unsigned y0, float sx, float sy) {
+    if (v->w < 0.000001f) return false;
+    v->w = 1.0f / v->w;
+    v->x = (s_width - WIDTH) / 2 + x0 + sx * (v->x * v->w + 1.0f);
+    v->y = HEIGHT - y0 - sy * (v->y * v->w + 1.0f);
+    v->z = (v->z * v->w + 1.0f) * 0.5f;
+    v->s *= v->w; v->t *= v->w;
+    v->r *= v->w; v->g *= v->w; v->b *= v->w;
+    return true;
 }
 
 static void submit_triangle_impl(const ClipVertex *a, const ClipVertex *b, const ClipVertex *c) {
@@ -2180,11 +2214,16 @@ static void submit_triangle_impl(const ClipVertex *a, const ClipVertex *b, const
     }
     Vertex vertices[12], scratch[12];
     Vertex *input = vertices;
-    input[0] = a->vertex;
-    input[1] = b->vertex;
-    input[2] = c->vertex;
     unsigned count = 3;
     unsigned outside = a->outside | b->outside | c->outside;
+    /* gx_fast: an unclipped triangle's screen vertices come from the
+     * strip cache below, so the clip-space copies are not needed. */
+    bool fastScreen = PbW2_G3Fast && !outside;
+    if (!fastScreen) {
+        input[0] = a->vertex;
+        input[1] = b->vertex;
+        input[2] = c->vertex;
+    }
     if (outside) {
         ++PbW2_G3Prof.trisClipped;
         Vertex *output = scratch;
@@ -2214,15 +2253,35 @@ static void submit_triangle_impl(const ClipVertex *a, const ClipVertex *b, const
     unsigned x1 = (s_viewport >> 16) & 255, y1 = (s_viewport >> 24) & 255;
     if (x0 > x1 || y0 > y1) return;
     float sx = (x1 - x0 + 1) * 0.5f, sy = (y1 - y0 + 1) * 0.5f;
-    for (unsigned i = 0; i < count; ++i) {
-        Vertex *v = &input[i];
-        if (v->w < 0.000001f) return;
-        v->w = 1.0f / v->w;
-        v->x = (s_width - WIDTH) / 2 + x0 + sx * (v->x * v->w + 1.0f);
-        v->y = HEIGHT - y0 - sy * (v->y * v->w + 1.0f);
-        v->z = (v->z * v->w + 1.0f) * 0.5f;
-        v->s *= v->w; v->t *= v->w;
-        v->r *= v->w; v->g *= v->w; v->b *= v->w;
+    if (fastScreen) {
+        /* gx_fast: every vertex is a strip slot; take or fill its cached
+         * transform (s_stripScreen). Same helper, same inputs, same bits. */
+        const ClipVertex *slots[3] = {a, b, c};
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned k = (unsigned)(slots[i] - s_strip);
+            if (s_stripScreen[k].state && s_stripScreen[k].viewport == s_viewport &&
+                s_stripScreen[k].width == s_width) {
+                ++PbW2_G3Prof.fastScreenHits;
+#ifdef PBW2_G3_SELFCHECK
+                Vertex ref = slots[i]->vertex;
+                bool ok = viewport_vertex(&ref, x0, y0, sx, sy);
+                ++PbW2_G3SelfCheckRuns;
+                if (ok != (s_stripScreen[k].state == 1) || (ok && memcmp(&ref, &s_stripScreen[k].screen, sizeof ref)))
+                    ++PbW2_G3SelfCheckFails;
+#endif
+            } else {
+                s_stripScreen[k].screen = slots[i]->vertex;
+                s_stripScreen[k].state = viewport_vertex(&s_stripScreen[k].screen, x0, y0, sx, sy) ? 1 : 2;
+                s_stripScreen[k].viewport = s_viewport;
+                s_stripScreen[k].width = s_width;
+            }
+            if (s_stripScreen[k].state != 1) return;
+            input[i] = s_stripScreen[k].screen;
+        }
+    } else {
+        for (unsigned i = 0; i < count; ++i) {
+            if (!viewport_vertex(&input[i], x0, y0, sx, sy)) return;
+        }
     }
     start_frame();
     /* Stereo parallax (SoulSilver's g3soft model): per-vertex eye
@@ -2319,7 +2378,7 @@ static void submit_triangle_impl(const ClipVertex *a, const ClipVertex *b, const
     for (unsigned i = 2; i < count; ++i) {
         const float triL[3] = {shL[0], shL[i - 1], shL[i]};
         const float triR[3] = {shR[0], shR[i - 1], shR[i]};
-        draw_triangle(input[0], input[i - 1], input[i], &texture, &textureReady, triL, triR);
+        draw_triangle(&input[0], &input[i - 1], &input[i], &texture, &textureReady, triL, triR);
     }
 }
 
@@ -2401,6 +2460,7 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
                      | ((v.z < -v.w) << 4) | ((v.z > v.w) << 5);
     ClipVertex *current = &s_strip[s_count & 3];
     *current = (ClipVertex){v, outside};
+    s_stripScreen[s_count & 3].state = 0;
     ++s_count;
     PbW2_GxSampleEnd(vtxStart, &PbW2_G3Prof.estVtxTicks);
     switch (s_primitive) {

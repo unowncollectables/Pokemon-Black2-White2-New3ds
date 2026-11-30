@@ -442,6 +442,9 @@ static void PbW2_BtlDrawEnd(int phase) {
     win->estMtxTicks += now->estMtxTicks - was->estMtxTicks;
     win->estTriTicks += now->estTriTicks - was->estTriTicks;
     win->estTexTicks += now->estTexTicks - was->estTexTicks;
+    win->estCmdMtxTicks += now->estCmdMtxTicks - was->estCmdMtxTicks;
+    win->estCmdVtxTicks += now->estCmdVtxTicks - was->estCmdVtxTicks;
+    win->estCmdOtherTicks += now->estCmdOtherTicks - was->estCmdOtherTicks;
     PbW2_G3Prof.active = 0;
 }
 #define BTLDRAW_BEGIN() PbW2_BtlDrawBegin()
@@ -1727,6 +1730,10 @@ void PbW2_BtlProfEnd(void) {
                              kDrawNames[i], (unsigned)(w->estVtxTicks / n / perUs),
                              (unsigned)(w->estLitTicks / n / perUs), (unsigned)(w->estMtxTicks / n / perUs),
                              (unsigned)(w->estTriTicks / n / perUs), (unsigned)(w->estTexTicks / n / perUs));
+                if (w->vertices)
+                    Log_Line("PERF", "battle draw %s gx cmd est us/frame: mtx=%u vtx=%u other=%u", kDrawNames[i],
+                             (unsigned)(w->estCmdMtxTicks / n / perUs), (unsigned)(w->estCmdVtxTicks / n / perUs),
+                             (unsigned)(w->estCmdOtherTicks / n / perUs));
             }
             memset(sDrawWin, 0, sizeof sDrawWin);
             sDrawSetupTicks = 0;

@@ -43,13 +43,13 @@ typedef struct {
     u64 opaque;
 } GcTile;
 
-typedef struct {
+typedef struct GcQuad {
     short x, y;      /* top-left on the 256x192 screen, may be negative */
     u16 slot;        /* atlas slot */
     u8 hflip, vflip;
 } GcQuad;
 
-typedef struct {
+typedef struct GcAtlas {
     GcTile tiles[GC_ATLAS_SLOTS];
     /* Slot keys for in-build de-duplication: character data address,
      * 4bpp palette row (16 for 8bpp). */
