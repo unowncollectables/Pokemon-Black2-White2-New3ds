@@ -9,6 +9,8 @@ void Pbw2_GspVblank(void) {
 
 #include "log.h"
 #include "pbw2_port.h"
+#include "config.h"
+#include "present_sharp.h"
 #include "settings.h"
 #if defined(PBW2_LINK_GAME)
 #include "ds2d_compose.h"
@@ -881,6 +883,26 @@ static void draw_scaled(gfxScreen_t screen, const u16 *src, unsigned sourceWidth
         for (unsigned x = 0; x < rect.width; ++x) {
             map->sampleX[x] = sample_axis(x, rect.width, sourceWidth, sharp);
             map->nearestX[x] = (2 * x + 1) * sourceWidth / (2 * rect.width);
+        }
+    }
+    if (sharp) {
+        /* Tiled sharp scaler (grok/present-tiled-scaler): same pixels
+         * as the per-column loop below, read row-wise per tile so the
+         * source stays in L1 (present_sharp.h has the why). Setting
+         * present_tiled (DEBUG tab, default on) keeps the old loop one
+         * toggle away for an A/B on hardware: [PRES2] leftdraw= and
+         * rightdraw= are the verdict. */
+        bool tiled = PbW2_ConfigGetBool("present_tiled", true);
+        static int s_loggedTiled = -1;
+        if (s_loggedTiled != (int)tiled) {
+            s_loggedTiled = (int)tiled;
+            Log_Line("PRES", "sharp scaler: %s (setting present_tiled, DEBUG tab)", tiled ? "tiled" : "per-column");
+        }
+        if (tiled) {
+            present_draw_sharp(fb, stride, rect.x, rect.y, rect.width, rect.height, src, map->nearestX,
+                               map->nearestRow);
+            if (ink) draw_native_text(screen, glyphColors, sourceWidth, ink, false);
+            return;
         }
     }
     unsigned offset = (sourceWidth - GAME_WIDTH) / 2;

@@ -20,6 +20,7 @@ static const struct {
     { "gpu_geometry", 0 }, { "gpu_no_edges", 0 }, { "wide_field", 0 },
     { "gpu_async", 0 },
     { "sharp_text", 0 },
+    { "present_tiled", 1 },
     { "gpu_present", 0 },
 };
 

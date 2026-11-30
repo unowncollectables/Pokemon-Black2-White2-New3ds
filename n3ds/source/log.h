@@ -43,6 +43,13 @@ void Log_SafePoint(void);
  * run that never exits cleanly still leaves a log.txt behind without
  * the game thread ever doing time-based SD I/O. */
 void Log_DripFlush(void);
+/* Off-thread drip (io worker, core 2): call every worker poll. The
+ * first call hands every time/threshold flush to the worker; from then
+ * on Log_DripFlush, Log_SafePoint and the near-full intake path only
+ * ask for a flush. Cold-path flushes stay synchronous. */
+void Log_WorkerDrip(void);
+/* The io worker is stopping: flushing returns to the old callers. */
+void Log_WorkerDripEnd(void);
 bool Log_Verbose(void);
 
 void Log_Line(const char *tag, const char *fmt, ...);
