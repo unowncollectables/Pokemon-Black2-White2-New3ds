@@ -57,6 +57,9 @@
 #include "system/text_speed.h"
 #include "system/time_icon.h"
 #include "text/system/name_input.h"
+#ifdef PBW2_N3DS
+#include "btl_prof.h"
+#endif
 
 // The name shown for a link opponent whose name is hidden: the other version's
 #ifdef BLACK2
@@ -1539,14 +1542,18 @@ BOOL BtlMain_MainLoopAlone(BtlMainModule *mainModule) {
     BOOL done = FALSE;
     s32 i;
 
+    BTLPROF_BEGIN();
     BattleServer_Main(mainModule->server);
+    BTLPROF_MARK(BTLPROF_SERVER);
     for (i = 0; i < 4; i++) {
         if (mainModule->clients[i] != NULL && BattleClient_Main(mainModule->clients[i])) {
             BattleClient_GetClientIDList(mainModule->clients[i], &mainModule->clientIdList);
             done = TRUE;
         }
     }
+    BTLPROF_MARK(BTLPROF_CLIENTS);
     BtlvCore_Update(mainModule->viewCore);
+    BTLPROF_END();
     return done;
 }
 
@@ -1562,7 +1569,9 @@ BOOL BtlMain_MainLoopCommServer(BtlMainModule *mainModule) {
     } else if (mainModule->setupFailed) {
         return TRUE;
     }
+    BTLPROF_BEGIN();
     done = BattleServer_Main(mainModule->server);
+    BTLPROF_MARK(BTLPROF_SERVER);
     if (done) {
         BattleServer_GetClientIDList(mainModule->server, &mainModule->clientIdList);
     }
@@ -1575,7 +1584,9 @@ BOOL BtlMain_MainLoopCommServer(BtlMainModule *mainModule) {
         BattleClient_GetClientIDList(mainModule->clients[mainModule->playerClientId], &mainModule->clientIdList);
         done = TRUE;
     }
+    BTLPROF_MARK(BTLPROF_CLIENTS);
     BtlvCore_Update(mainModule->viewCore);
+    BTLPROF_END();
     return done;
 }
 
@@ -1592,13 +1603,16 @@ BOOL BtlMain_MainLoopCommClient(BtlMainModule *mainModule) {
         return TRUE;
     }
     done = FALSE;
+    BTLPROF_BEGIN();
     for (i = 0; i < 4; i++) {
         if (mainModule->clients[i] != NULL && BattleClient_Main(mainModule->clients[i])) {
             BattleClient_GetClientIDList(mainModule->clients[i], &mainModule->clientIdList);
             done = TRUE;
         }
     }
+    BTLPROF_MARK(BTLPROF_CLIENTS);
     BtlvCore_Update(mainModule->viewCore);
+    BTLPROF_END();
     return done;
 }
 

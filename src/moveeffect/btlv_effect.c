@@ -4,6 +4,11 @@
 // GFL_HeapAllocate's asserts. BtlvEffect_Create is swan's name; the rest are ours
 
 #include "moveeffect/btlv_effect.h"
+#ifdef PBW2_N3DS
+#include "btl_prof.h"
+#include "log.h"
+#include <string.h>
+#endif
 #include "types.h"
 #include "battle/btl_main.h"
 #include "battle/btl_pokeparam.h"
@@ -396,25 +401,39 @@ void BtlvEffect_Exit(void) {
 void BtlvEffect_Main(void) {
     if (sBtlvEffect != NULL) {
         sBtlvEffect->executing = BtlvEffvm_Main(sBtlvEffect->effvm);
+        BTLPROF_MARK(BTLPROF_EFFVM);
         BtlvEffect_UpdateIdleEffect();
+        BTLPROF_MARK(BTLPROF_IDLE);
         GFL_TCBMgrUpdate(sBtlvEffect->tcbManager);
+        BTLPROF_MARK(BTLPROF_EFFTCB);
         BtlvMcss_Main(sBtlvEffect->mcss);
+        BTLPROF_MARK(BTLPROF_MCSS);
         BtlvStage_Main(sBtlvEffect->stage);
+        BTLPROF_MARK(BTLPROF_STAGE);
         BtlvField_Main(sBtlvEffect->field);
+        BTLPROF_MARK(BTLPROF_FIELD);
         BtlvCamera_Main(sBtlvEffect->camera);
+        BTLPROF_MARK(BTLPROF_CAMERA);
         BtlvGauge_Update(sBtlvEffect->gauge);
+        BTLPROF_MARK(BTLPROF_GAUGE);
         BtlvClact_Draw(sBtlvEffect->clact);
+        BTLPROF_MARK(BTLPROF_CLACT);
         GFL_G3DSysReset();
         GFL_G3DSysMtxViewFlush();
         BtlvStage_Draw(sBtlvEffect->stage);
+        BTLPROF_MARK(BTLPROF_DRAWSTAGE);
         BtlvField_Draw(sBtlvEffect->field);
+        BTLPROF_MARK(BTLPROF_DRAWFIELD);
         BtlvMcss_Draw(sBtlvEffect->mcss);
+        BTLPROF_MARK(BTLPROF_DRAWMCSS);
         // The game reads the polygon list RAM count before each of these and drops it, likely what is left of a debug
         // print of the counts
         reg_G3X_LISTRAM_COUNT;
         Particle_DrawAndUpdateAll();
         reg_G3X_LISTRAM_COUNT;
+        BTLPROF_MARK(BTLPROF_PARTICLES);
         GFL_G3DSysReqSwapBuffers();
+        BTLPROF_MARK(BTLPROF_SWAP);
     }
 }
 
@@ -1580,3 +1599,54 @@ void BtlvEffect_UpdateTexPaletteFade(BtlvTexPaletteFade *fade) {
         }
     }
 }
+
+#ifdef PBW2_N3DS
+/* Battle per-phase timing (btl_prof.h). Game thread only. */
+uint64_t PbW2_BtlProfLast;
+uint64_t PbW2_BtlProfFrame[BTLPROF_COUNT];
+
+void PbW2_BtlProfEnd(void) {
+    static const char *const kNames[BTLPROF_COUNT] = { "server", "clients", "viewtcb", "effvm", "idle", "efftcb",
+                                                       "mcss", "stage", "field", "camera", "gauge", "clact",
+                                                       "drawstage", "drawfield", "drawmcss", "particles", "swap" };
+    static uint64_t sWin[BTLPROF_COUNT], sWorst[BTLPROF_COUNT], sWorstTotal, sWinTicks;
+    static unsigned sFrames;
+    uint64_t total = 0;
+    unsigned i;
+
+    for (i = 0; i < BTLPROF_COUNT; ++i) {
+        total += PbW2_BtlProfFrame[i];
+        sWin[i] += PbW2_BtlProfFrame[i];
+    }
+    if (total > sWorstTotal) {
+        sWorstTotal = total;
+        memcpy(sWorst, PbW2_BtlProfFrame, sizeof sWorst);
+    }
+    memset(PbW2_BtlProfFrame, 0, sizeof PbW2_BtlProfFrame);
+    sWinTicks += total;
+    ++sFrames;
+    /* Window = 120 battle frames (~4 s at the 30 fps cadence), counted
+     * in frames so a paused or slow battle still reports. */
+    if (sFrames >= 120) {
+        const uint64_t perUs = 268111856ull / 1000000ull; /* ~268 ticks/us */
+        unsigned avg[BTLPROF_COUNT];
+        unsigned dom = 0;
+        for (i = 0; i < BTLPROF_COUNT; ++i) {
+            avg[i] = (unsigned)(sWin[i] / sFrames / perUs);
+            if (sWorst[i] > sWorst[dom]) dom = i;
+        }
+        Log_Line("PERF", "battle phases %u frames avg us: total=%u server=%u clients=%u viewtcb=%u effvm=%u idle=%u "
+                         "efftcb=%u mcss=%u stage=%u field=%u camera=%u gauge=%u clact=%u drawstage=%u drawfield=%u "
+                         "drawmcss=%u particles=%u swap=%u",
+                 sFrames, (unsigned)(sWinTicks / sFrames / perUs), avg[0], avg[1], avg[2], avg[3], avg[4], avg[5],
+                 avg[6], avg[7], avg[8], avg[9], avg[10], avg[11], avg[12], avg[13], avg[14], avg[15], avg[16]);
+        Log_Line("PERF", "battle phases worst frame %u us, dominant %s (%u us)", (unsigned)(sWorstTotal / perUs),
+                 kNames[dom], (unsigned)(sWorst[dom] / perUs));
+        memset(sWin, 0, sizeof sWin);
+        memset(sWorst, 0, sizeof sWorst);
+        sWorstTotal = 0;
+        sWinTicks = 0;
+        sFrames = 0;
+    }
+}
+#endif
