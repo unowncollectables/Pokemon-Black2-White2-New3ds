@@ -8,12 +8,18 @@ the share of the timed total (vtx+lit+mtx+tri). The split also times direct
 (non-FIFO) commands, so its total can exceed the FIFO-only fifo time; when it is
 smaller, the remainder is decoder dispatch and untimed commands. The stage with
 the largest median share is the target.
-Estimates: one call in 64 is timed (btl_prof.h), so read medians, not one window."""
+Estimates: one call in 64 is timed (btl_prof.h), so read medians, not one window.
+mega-perf-3 builds also log "gx fast per frame" (setting gx_fast): the report adds
+the median use of each output-identical fast path (packets dispatched whole, clip
+matrices reused, lit normals and GPU triangles served by their memos). Comparing a
+gx_fast=1 log with a gx_fast=0 log of the same scene gives each stage's saving."""
 import re, statistics, sys
 
 GX = re.compile(r'\[PERF2\] gx per frame: fifo us=(\d+) sends=\d+ words=\d+ vtx=(\d+) tris in=(\d+)')
 SPLIT = re.compile(r'gx split est us/frame: vtx=(\d+) lit=(\d+) mtx=(\d+) tri=(\d+) \(tex\+material=(\d+)\)')
 BDRAW = re.compile(r'battle draw (\w+) per frame: gx-fifo us=(\d+) .*?vtx=(\d+) lit=\d+; tris in=(\d+)')
+FAST = re.compile(r'gx fast per frame: packets=(\d+) of sends=(\d+) clip reuse=(\d+) lit memo=(\d+)/(\d+) '
+                  r'material memo=(\d+)/(\d+)')
 STAGES = ('vtx', 'lit', 'mtx', 'tri', 'tex')
 
 def windows(lines):
@@ -38,10 +44,21 @@ def windows(lines):
 
 def main(paths):
     rows = {}
+    fast = []
     for path in paths:
         with open(path, errors='replace') as f:
-            for key, (fifo, vtx, tris), est in windows(f):
-                rows.setdefault(key, []).append((fifo, vtx, tris, est))
+            lines = f.readlines()
+        for key, (fifo, vtx, tris), est in windows(lines):
+            rows.setdefault(key, []).append((fifo, vtx, tris, est))
+        for line in lines:
+            m = FAST.search(line)
+            if m and int(m.group(2)) > 0:
+                fast.append(tuple(map(int, m.groups())))
+    if fast:
+        med = lambda i: statistics.median(w[i] for w in fast)
+        print(f'== gx fast paths (field main loop, {len(fast)} windows, medians per frame)')
+        print(f'   packets dispatched whole {med(0):.0f} (sends {med(1):.0f}); clip matrices reused {med(2):.0f}')
+        print(f'   lit memo {med(3):.0f} of {med(4):.0f} lit normals; material memo {med(5):.0f} of {med(6):.0f} GPU triangles')
     if not rows:
         print('no gx split windows (needs a mega-perf-2+ build with the verbose log)')
         return 1

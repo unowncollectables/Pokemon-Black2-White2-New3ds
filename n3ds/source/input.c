@@ -15,9 +15,35 @@ static uint32_t s_held;
 static uint32_t s_blocked;
 static uint32_t s_circleDirections;
 static bool s_circleBlocked;
+static uint32_t s_cstickDirections;
+static bool s_cstickBlocked;
+static int s_zlzrMode, s_cstickMode;
 
+void Input_SetModes(int zlzr, int cstick) {
+    if (zlzr < INPUT_ZLZR_OFF || zlzr > INPUT_ZLZR_BY) zlzr = INPUT_ZLZR_OFF;
+    if (cstick < INPUT_CSTICK_OFF || cstick > INPUT_CSTICK_DPAD) cstick = INPUT_CSTICK_OFF;
+    if (zlzr != s_zlzrMode || cstick != s_cstickMode)
+        Log_Line("BTN", "modes: ZL/ZR %s, C-stick %s",
+                 zlzr == INPUT_ZLZR_LR ? "as L/R" : zlzr == INPUT_ZLZR_BY ? "as B/Y" : "off",
+                 cstick == INPUT_CSTICK_DPAD ? "as D-pad" : "off");
+    s_zlzrMode = zlzr;
+    s_cstickMode = cstick;
+}
+
+/* ZL/ZR carry no DS meaning (Pad_FromHid drops them), so a mode only
+ * adds the mapped DS button while the 3DS button is held; blocking
+ * after the settings menu applies to the physical buttons first. */
 uint32_t Input_GameHeld(void) {
-    return (s_held & ~s_blocked) | (s_circleBlocked ? 0 : s_circleDirections);
+    uint32_t held = s_held & ~s_blocked;
+    if (s_zlzrMode == INPUT_ZLZR_LR) {
+        if (held & KEY_ZL) held |= KEY_L;
+        if (held & KEY_ZR) held |= KEY_R;
+    } else if (s_zlzrMode == INPUT_ZLZR_BY) {
+        if (held & KEY_ZL) held |= KEY_B;
+        if (held & KEY_ZR) held |= KEY_Y;
+    }
+    if (s_cstickMode == INPUT_CSTICK_DPAD && !s_cstickBlocked) held |= s_cstickDirections;
+    return held | (s_circleBlocked ? 0 : s_circleDirections);
 }
 
 bool Input_Init(void) {
@@ -89,16 +115,24 @@ void Input_Scan(void) {
         Log_Line("BTN", "ZR up");
     }
     s_blocked &= s_held;
+    circlePosition stick = {0, 0};
+    if (s_irrst) irrstCstickRead(&stick);
+    /* Same thresholds as the Circle Pad (CirclePadDirections). */
+    s_cstickDirections = 0;
+    if (stick.dx > 80) s_cstickDirections |= KEY_DRIGHT;
+    if (stick.dx < -80) s_cstickDirections |= KEY_DLEFT;
+    if (stick.dy > 80) s_cstickDirections |= KEY_DUP;
+    if (stick.dy < -80) s_cstickDirections |= KEY_DDOWN;
+    if (!s_cstickDirections) s_cstickBlocked = false;
     if (Settings_Handle(s_down, s_held)) {
         s_blocked |= s_held;
         s_circleBlocked |= s_circleDirections != 0;
+        s_cstickBlocked |= s_cstickDirections != 0;
     }
 
     if (!s_irrst) {
         return;
     }
-    circlePosition stick;
-    irrstCstickRead(&stick);
     bool live = abs(stick.dx) > 40 || abs(stick.dy) > 40;
     if (live && !s_cstickWasLive) {
         Log_Line("BTN", "c-stick %d %d", stick.dx, stick.dy);

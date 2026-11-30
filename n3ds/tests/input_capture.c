@@ -18,6 +18,12 @@ void Log_Line(const char *tag, const char *format, ...) {
     (void)tag;
     (void)format;
 }
+void Log_Error(const char *tag, const char *format, ...) {
+    (void)tag;
+    (void)format;
+}
+/* The export action is the save module's; this test never arms it. */
+void SaveBackup_RequestExport(void) {}
 
 static u32 scan(u32 held, s16 x, s16 y) {
     s_down = held & ~s_held;
@@ -99,12 +105,59 @@ static const char *check_preferences(void) {
     return NULL;
 }
 
+/* Button modes (grok/mega-perf-3): ZL/ZR add their mapped DS button
+ * only while held, never on their own, off changes nothing, and a
+ * button held through the settings menu stays blocked after close. */
+static const char *check_button_modes(void) {
+    Input_SetModes(INPUT_ZLZR_OFF, INPUT_CSTICK_OFF);
+    if (scan(KEY_ZL | KEY_ZR, 0, 0) != (KEY_ZL | KEY_ZR))
+        return "modes off pass ZL/ZR through untouched";
+    Input_SetModes(INPUT_ZLZR_LR, INPUT_CSTICK_OFF);
+    if (scan(0, 0, 0))
+        return "L/R mode presses nothing by itself";
+    if (scan(KEY_ZL, 0, 0) != (KEY_ZL | KEY_L) || scan(KEY_ZR, 0, 0) != (KEY_ZR | KEY_R))
+        return "ZL/ZR as L/R";
+    Input_SetModes(INPUT_ZLZR_BY, INPUT_CSTICK_OFF);
+    if (scan(KEY_ZL | KEY_DRIGHT, 0, 0) != (KEY_ZL | KEY_B | KEY_DRIGHT) || scan(KEY_ZR, 0, 0) != (KEY_ZR | KEY_Y))
+        return "ZL/ZR as B/Y";
+    if (scan(0, 0, 0))
+        return "B/Y mode releases";
+    /* ZL held while the menu opens and closes stays blocked. */
+    if (scan(KEY_L | KEY_R | KEY_Y, 0, 0) || !Settings_Open())
+        return "opening settings";
+    if (scan(KEY_B | KEY_ZL, 0, 0) || Settings_Open())
+        return "closing settings with ZL held";
+    if (scan(KEY_ZL, 0, 0))
+        return "ZL held through close is blocked";
+    if (scan(0, 0, 0))
+        return "release after close";
+    /* Closing re-applies the stored modes (none stored here). */
+    if (scan(KEY_ZL, 0, 0) != KEY_ZL)
+        return "close applies the stored modes";
+    scan(0, 0, 0);
+    Input_SetModes(INPUT_ZLZR_BY, INPUT_CSTICK_OFF);
+    static char why[64];
+    u32 got = scan(KEY_ZL, 0, 0);
+    if (got != (KEY_ZL | KEY_B)) {
+        snprintf(why, sizeof why, "ZL after release (got %08lx)", (unsigned long)got);
+        return why;
+    }
+    Input_SetModes(7, -1);
+    if (scan(KEY_ZL, 0, 0) != KEY_ZL)
+        return "out-of-range modes fall back to off";
+    Input_SetModes(INPUT_ZLZR_OFF, INPUT_CSTICK_OFF);
+    scan(0, 0, 0);
+    return NULL;
+}
+
 int main(void) {
     archiveMountSdmc();
     FILE *out = fopen("sdmc:/input-capture-test.txt", "w");
     if (out) {
         const char *failure = check();
         fprintf(out, "Circle Pad settings input %s%s\n", failure ? "FAIL " : "PASS", failure ? failure : "");
+        failure = check_button_modes();
+        fprintf(out, "Button modes %s%s\n", failure ? "FAIL " : "PASS", failure ? failure : "");
         failure = check_preferences();
         fprintf(out, "Display preferences %s%s\n", failure ? "FAIL " : "PASS", failure ? failure : "");
         fclose(out);

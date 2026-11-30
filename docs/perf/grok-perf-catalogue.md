@@ -143,7 +143,7 @@ What it says:
 
 ## GX stage candidates (ready for Run 32's `gx split est`)
 
-Run `python3 n3ds/tests/gx_split_report.py LOG.txt` on the Run 32 log; it prints the median us/frame, us per vertex or triangle and share for each stage. Only the stage it ranks first gets worked on. What each stage contains, and the output-identical changes available:
+Run `python3 n3ds/tests/gx_split_report.py LOG.txt` on the Run 32 log; it prints the median us/frame, us per vertex or triangle and share for each stage. Only the stage it ranks first gets worked on. What each stage contains, and the output-identical changes available. Status: vtx, lit, mtx, tri (material memo) and rest are all built in mega-perf-3 behind `gx_fast` (see the next section); Run 32 compares gx_fast on and off:
 
 | Stage | What is timed | Candidate (bit-identical) | Expected scale |
 |---|---|---|---|
@@ -153,6 +153,62 @@ Run `python3 n3ds/tests/gx_split_report.py LOG.txt` on the Run 32 log; it prints
 | tri | `submit_triangle`: clip, viewport, parallax, `draw_triangle` | GPU frames: build only the PICA key instead of the full 224-byte `Texture` by value; copy triangles into the batch without the intermediate Vertex copies | 1,500-2,200 triangles/frame in the field |
 | tex | `texture_state` + `gpu_material` (inside tri) | Run 31: `g3_tex_cache` gave 93% hits and no gain, so this is not expected to rank | - |
 | rest | decoder dispatch (`PbW2_G3FifoWord`) and untimed commands | packet fast path for whole 4-command words (SoulSilver g3packet.c style) | words/frame 7,000-13,000 |
+
+## Mega-perf-3: GX fast paths, button modes, wide survey, compositor atlas (grok/mega-perf-3)
+
+### GX fast paths (setting `gx_fast`, SYSTEM tab, default **on**; off runs the reference code)
+
+All five candidates from "GX stage candidates" are built. Each one gives exactly the result of the code it bypasses. They stack, and Run 32's `gx split est` / `gx fast per frame` lines will show what each one is worth.
+
+| Stage | Fast path | Why the bits are identical | Proof |
+|---|---|---|---|
+| vtx | `g3_fx64_to_float_scaled` (g3_fast.h) replaces `(float)sum * 2^-24` | Integer round-to-nearest-even, like libgcc's `__aeabi_l2f`. The 2^-24 scale is folded into the exponent, which is exact because every result is a normal float. The FPU rounding mode is never consulted | Host: 50M random values + every power of two and rounding tie. ARM11: 4M random values against the real `__aeabi_l2f` |
+| lit | 1-entry lighting memo on NORMAL | Keyed on the normal's 30 bits, the vector matrix's 3x3 part (compared in place) and the light mask. Dropped by every write to the other inputs (DIF_AMB, SPE_EMI, LIGHT_VECTOR, LIGHT_COLOR, SHININESS, Reset, snapshot restore) | Self-check + pixel fuzz |
+| mtx | Per-stack-slot clip-matrix cache on RESTORE / POP | A slot's clip is tagged with an epoch. The epoch moves on any projection load/mult/restore, on replay begin/end (eye shift), on snapshot restore and on init. STORE/PUSH keep the slot's clip only if the current clip is up to date | Self-check (every reuse recomputed with MTX_Concat44) + pixel fuzz |
+| tri | Material memo on GPU frames | Skips texture_state() (224-byte Texture) and gpu_material() when TEXIMAGE_PARAM, PLTT_BASE, VRAMCNT A-G, the global VRAM revision (read before the build) and the material generation all match the last lookup. The memo only learns from a Texture built after its inputs were read. Toon, shadow, fog and batch-full triangles still build the Texture | Self-check (index, s_lastMaterial and list unchanged) + pixel fuzz |
+| rest | Whole-packet dispatch in `PbW2_G3RecordFifo` | While no packet is open, a packed word whose arguments are all in the send runs straight from the buffer. Same commands, same order, same argument words. Split packets use the word decoder as before | Host: 20,000 random streams cut at random points against a copy of the word decoder |
+
+`make test-g3` (built with `PBW2_G3_SELFCHECK`, so every fast result is re-derived by its reference) adds random GX streams: bone stacks with STORE/RESTORE/PUSH/POP, lights, materials, repeated normals, textures, all four primitive types, cut into random sends. Each stream is drawn with gx_fast off and on, then compared frame by frame. Azahar result:
+- CPU rasterizer: 4.70M drawn pixels equal, 68,470 self-checks, 0 disagreements.
+- PICA200: 4.68M equal, 74,936 self-checks, 0 disagreements.
+- Every path was taken: 18,560 whole packets, 3,382 clip reuses, 4,020 lit memo hits, 6,466 material memo hits.
+
+A deliberately broken clip cache (projection epoch not bumped) fails the pixel compare on the first seed.
+
+Note: `test-g3` did not link on main (missing log and park stubs). This PR adds the stubs. "PICA texture eviction re-init" fails on main and on this branch alike; it is not touched here.
+
+Azahar intro scene, gx_fast on (emulator counts, not timings):
+- 5,498 of the frame's packets went through whole-packet dispatch.
+- The material memo served 2,018 of 2,038 GPU triangles.
+- No lit normals or RESTOREs in that scene.
+
+`gx_split_report.py` now prints these medians too.
+
+### Button modes (PLAY tab, both default OFF)
+
+- `zlzr_mode`: OFF / L-R (ZL acts as L, ZR as R) / B-Y (ZL acts as B, so hold it to run; ZR acts as Y, the registered item).
+- `cstick_mode`: OFF / D-PAD (C-stick directions with the Circle Pad's 80 dead zone).
+
+These only add the mapped DS button while the 3DS button is held, so nothing is ever pressed for the player. The settings menu's release-block covers them, and Pad_FromHid already dropped ZL/ZR. The SoulSilver run toggle / auto-run (buttons held for the player) are **not** included: they need the overworld/menu state in input.c (B held in a menu cancels).
+
+`make test-input` adds "Button modes". It also needed two link stubs on main. Its "Display preferences" check fails on main and on this branch alike.
+
+### Wide tables for menus / PC / Pokédex: survey instead of tables
+
+There is no evidence yet for any Pokédex, PC box or other menu table. `wide_layout.c` says the facts are unestablished, the emulator cannot reach those screens without a save, and the hardware logs contain none of their overlays (Pokédex = overlay 302 + 299/300/303/304 sub-screens, from event_field_proclink.c / pokedex.c). So this PR adds a survey rather than guessed tables.
+
+While wide is on and a non-declined 2D screen has no table, `PbW2_WideSurvey` checks whether the 8 edge columns of each row are uniform. It logs once per overlay/screen after 60 frames: `[WIDE] survey overlay N top|bottom (... no table): edge 8 columns uniform in rows L a/192 R b/192`.
+
+A screen showing 192/192 on both sides can take the X menu's FILL table safely. Anything less needs the panel-split survey. The survey is diagnostics only and changes no pixels.
+
+Azahar intro: overlay 264 bottom and overlay 162 bottom are 192/192; their tops are not uniform.
+
+### GPU compositor stage 1 groundwork (no toggle change; gpu_compose is still the census)
+
+- `n3ds/nitro/gc_atlas.[ch]`: a decoded 8x8 tile atlas (texels + opacity bits, de-duplicated per build by character address and 4bpp palette row). It also turns a text BG layer into one quad per 8x8 cell (scroll, 32/64-tile maps, 4bpp/8bpp, H/V flips), plus a reference quad raster (nearest, texel 0 transparent).
+- `ds2d_compose.c` exposes the layer's inputs (`PbW2_ComposeTextBgSource`) and `compose_text_bg` alone as the reference (`PbW2_ComposeTextBgReference`). The compose path does not use either.
+- `make test-g3`, "GPU compose atlas vs text BG": 160 random engine states x 2 engines x 4 BGs = 1,280 layers, 980,974 quads, 48.4M drawn pixels equal to compose_text_bg, 0 atlas overflows.
+- Next (stage 1 proper, its own toggle level, off): upload the atlas as a texture and draw the quads in the game thread's gpu_present frame for census-eligible frames (clean field). Then blending, which battle needs from the start.
 
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 

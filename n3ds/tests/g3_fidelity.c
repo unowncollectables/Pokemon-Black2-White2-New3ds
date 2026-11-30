@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "btl_prof.h"
 #include "ds2d_compose.h"
+#include "g3_fast.h"
+#include "gc_atlas.h"
 #include "g3_intercept.h"
 #include "g3_pica.h"
 #include "g3_raster.h"
@@ -22,6 +25,14 @@ void Log_Error(const char *tag, const char *fmt, ...) {
     (void)tag;
     (void)fmt;
 }
+
+/* Host hooks the renderer reaches in the game build; the test runs
+ * single-threaded with no park requests and no log file. */
+void Log_Flush(void) {}
+bool Log_Verbose(void) { return false; }
+int Pbw2_HostGameParkCount(void) { return 0; }
+int Pbw2_HostGameParkRequested(void) { return 0; }
+void Pbw2_HostParkPoint(void) {}
 
 static void cmd(u32 op, u32 param) {
     PbW2_G3Command(op, &param);
@@ -1517,6 +1528,293 @@ static const char *check_buffer_depth(bool gpu, bool edges) {
     return s_gpuFrames == before + (gpu && !edges ? 4 : 0) ? NULL : "GPU frame count";
 }
 
+/* GX fast paths (gx_fast, grok/mega-perf-3). Two checks:
+ * 1. g3_fx64_to_float_scaled against the real __aeabi_l2f on the ARM11:
+ *    4M random 64-bit sums of every magnitude, bit for bit.
+ * 2. Random GX streams - matrix stacks with STORE / RESTORE / PUSH / POP,
+ *    lights, materials, repeated normals, textures, every primitive kind -
+ *    packed into FIFO sends cut at random points, rendered once with
+ *    gx_fast off and once on. Every frame must match pixel for pixel,
+ *    the self-check (PBW2_G3_SELFCHECK: each fast result re-derived by
+ *    its reference) must count no disagreement, and every fast path
+ *    must have been taken. */
+static u64 s_fuzz;
+static u32 fuzz32(void) {
+    s_fuzz ^= s_fuzz << 13; s_fuzz ^= s_fuzz >> 7; s_fuzz ^= s_fuzz << 17;
+    return (u32)(s_fuzz >> 16);
+}
+static u64 fuzz64(void) { return ((u64)fuzz32() << 32) | fuzz32(); }
+
+static bool check_fast_float(void) {
+    s_fuzz = 0x2545f4914f6cdd1dull;
+    for (unsigned i = 0; i < 4000000; ++i) {
+        s64 v = (s64)(fuzz64() >> (fuzz32() & 63));
+        if (fuzz32() & 1) v = -v;
+        if (i < 64) v = (s64)1 << i;
+        float ref = (float)v * (1.0f / (FX32_ONE * FX32_ONE));
+        float got = g3_fx64_to_float_scaled(v);
+        if (memcmp(&ref, &got, sizeof ref)) return false;
+    }
+    return true;
+}
+
+enum { FUZZ_WORDS = 1 << 15, FUZZ_FRAMES = 24 };
+static u32 s_fuzzList[FUZZ_WORDS];
+static unsigned s_fuzzLen;
+static u32 s_fuzzHash[FUZZ_FRAMES];
+static unsigned long s_fuzzDrawn; /* non-zero pixels compared, proof the frames hold geometry */
+static unsigned s_fuzzGroup, s_fuzzGroupAt;
+
+static const u8 kFuzzArgs[0x73] = {
+    [0x10] = 1, [0x12] = 1, [0x13] = 1, [0x14] = 1,
+    [0x16] = 16, [0x17] = 12, [0x18] = 16, [0x19] = 12, [0x1a] = 9, [0x1b] = 3, [0x1c] = 3,
+    [0x20] = 1, [0x21] = 1, [0x22] = 1, [0x23] = 2, [0x24] = 1, [0x25] = 1,
+    [0x26] = 1, [0x27] = 1, [0x28] = 1, [0x29] = 1, [0x2a] = 1, [0x2b] = 1,
+    [0x30] = 1, [0x31] = 1, [0x32] = 1, [0x33] = 1, [0x34] = 32, [0x40] = 1,
+    [0x50] = 1, [0x60] = 1, [0x70] = 3, [0x71] = 2, [0x72] = 1,
+};
+
+/* Appends one command to the packed list: up to four opcodes share a
+ * word, a group closes at random (the rest of its opcodes stay NOP). */
+static void fuzz_cmd(u32 op, const u32 *args) {
+    if (s_fuzzGroup == 0 || s_fuzzGroup == 4 || fuzz32() % 3 == 0) {
+        s_fuzzGroupAt = s_fuzzLen++;
+        s_fuzzList[s_fuzzGroupAt] = 0;
+        s_fuzzGroup = 0;
+    }
+    s_fuzzList[s_fuzzGroupAt] |= op << (8 * s_fuzzGroup++);
+    for (unsigned i = 0; i < kFuzzArgs[op]; ++i) s_fuzzList[s_fuzzLen++] = args[i];
+}
+static void fuzz_cmd1(u32 op, u32 a) { fuzz_cmd(op, &a); }
+
+static fx32 fuzz_fx(int range) { return (fx32)(fuzz32() % (2u * range + 1)) - range; }
+
+static void fuzz_matrix(unsigned mode) {
+    u32 a[16] = {0};
+    unsigned kind = fuzz32() % 7;
+    if (kind == 0) { fuzz_cmd(0x15, NULL); return; }
+    if (kind == 1 || kind == 2) { /* scale / translate */
+        for (unsigned i = 0; i < 3; ++i) a[i] = kind == 1 ? FX32_ONE + fuzz_fx(1024) : fuzz_fx(1536);
+        fuzz_cmd(kind == 1 ? 0x1b : 0x1c, a);
+        return;
+    }
+    unsigned op = (u32[]){0x16, 0x17, 0x18, 0x19, 0x1a}[fuzz32() % 5];
+    unsigned n = kFuzzArgs[op];
+    for (unsigned i = 0; i < n; ++i) a[i] = fuzz_fx(1024);
+    /* Near-identity rotation part keeps geometry on screen. */
+    unsigned cols = (op == 0x16 || op == 0x18) ? 4 : 3;
+    for (unsigned d = 0; d < 3; ++d) a[d * cols + d] += FX32_ONE;
+    if (cols == 4) {
+        a[15] = FX32_ONE;
+        if (mode != GX_MTXMODE_PROJECTION) a[3] = a[7] = a[11] = 0;
+    }
+    fuzz_cmd(op, a);
+}
+
+static void fuzz_vertex(void) {
+    u32 a[2];
+    unsigned kind = fuzz32() % 8;
+    s16 x = fuzz_fx(3000), y = fuzz_fx(3000), z = fuzz_fx(2000);
+    if (kind < 5) { a[0] = (u16)x | ((u32)(u16)y << 16); a[1] = (u16)z; fuzz_cmd(0x23, a); }
+    else if (kind == 5) fuzz_cmd1(0x24, ((x >> 6) & 1023) | (((y >> 6) & 1023) << 10) | (((z >> 6) & 1023) << 20));
+    else if (kind == 6) fuzz_cmd1(0x25, (u16)x | ((u32)(u16)y << 16));
+    else fuzz_cmd1(0x28, (fuzz32() & 0x3fffffff));
+}
+
+static u32 fuzz_normal(void) {
+    static const u32 normals[] = { 0x000001ff, 0x0007fc00, 0x1ff00000, 0x2ff7fdff, 0x15a56a5a };
+    return fuzz32() % 3 ? normals[fuzz32() % 5] : fuzz32() & 0x3fffffff;
+}
+
+static void fuzz_frame(void) {
+    fuzz_cmd1(0x10, GX_MTXMODE_PROJECTION);
+    fuzz_cmd(0x15, NULL);
+    if (fuzz32() & 1) fuzz_matrix(GX_MTXMODE_PROJECTION);
+    if (fuzz32() % 4 == 0) fuzz_cmd(0x11, NULL);
+    fuzz_cmd1(0x10, GX_MTXMODE_POSITION_VECTOR);
+    fuzz_cmd(0x15, NULL);
+    /* A small bone set stored in slots, as skinned models do. */
+    unsigned bones = 1 + fuzz32() % 6;
+    for (unsigned b = 0; b < bones; ++b) {
+        fuzz_matrix(GX_MTXMODE_POSITION_VECTOR);
+        if (fuzz32() & 1) fuzz_cmd1(0x13, b + 1);
+        else { fuzz_cmd(0x11, NULL); }
+    }
+    for (unsigned l = 0; l < 4; ++l) {
+        fuzz_cmd1(0x32, (l << 30) | (fuzz32() & 0x3fffffff));
+        fuzz_cmd1(0x33, (l << 30) | (fuzz32() & 0x7fff));
+    }
+    unsigned draws = 4 + fuzz32() % 10;
+    for (unsigned d = 0; d < draws; ++d) {
+        unsigned r = fuzz32() % 10;
+        if (r < 4) fuzz_cmd1(0x14, 1 + fuzz32() % bones);
+        else if (r < 5) fuzz_cmd1(0x12, fuzz32() % 3);
+        else if (r < 6) fuzz_matrix(fuzz32() & 1 ? GX_MTXMODE_POSITION : GX_MTXMODE_POSITION_VECTOR);
+        else if (r < 7) { fuzz_cmd1(0x10, GX_MTXMODE_PROJECTION); fuzz_cmd1(0x12, 1); fuzz_cmd1(0x10, GX_MTXMODE_POSITION_VECTOR); }
+        if (fuzz32() % 3 == 0) fuzz_cmd1(0x30, fuzz32() & 0xffff7fff);
+        if (fuzz32() % 4 == 0) fuzz_cmd1(0x31, fuzz32());
+        if (fuzz32() % 8 == 0) { u32 t[32]; for (unsigned i = 0; i < 32; ++i) t[i] = fuzz32(); fuzz_cmd(0x34, t); }
+        if (fuzz32() % 6 == 0) fuzz_cmd1(0x32, ((fuzz32() & 3) << 30) | (fuzz32() & 0x3fffffff));
+        u32 lights = fuzz32() % 4 ? 1 + fuzz32() % 15 : 0;
+        u32 alpha = fuzz32() % 5 ? 31 : 8 + fuzz32() % 20;
+        fuzz_cmd1(0x29, lights | (3u << 6) | (alpha << 16) | ((u32)(fuzz32() % 8 == 0) << 4));
+        u32 tex = 0;
+        switch (fuzz32() % 4) {
+        case 1: tex = (GX_TEXFMT_PLTT16 << 26) | (1u << 20) | (1u << 23); break;
+        case 2: tex = (GX_TEXFMT_PLTT16 << 26) | (2u << 20) | (2u << 23) | 8; break;
+        case 3: tex = (GX_TEXFMT_A5I3 << 26) | (1u << 20) | (1u << 23) | 16; break;
+        }
+        fuzz_cmd1(0x2a, tex);
+        fuzz_cmd1(0x2b, fuzz32() % 2);
+        unsigned prim = fuzz32() % 4;
+        fuzz_cmd1(0x40, prim);
+        unsigned verts = (prim == 1 || prim == 3) ? 4 + 2 * (fuzz32() % 4) : 3 + fuzz32() % 6;
+        u32 normal = fuzz_normal();
+        for (unsigned v = 0; v < verts; ++v) {
+            if (fuzz32() % 4 == 0) fuzz_cmd1(0x14, 1 + fuzz32() % bones);
+            if (lights && fuzz32() % 4) {
+                if (fuzz32() % 3 == 0) normal = fuzz_normal();
+                fuzz_cmd1(0x21, normal);
+            } else if (fuzz32() % 3 == 0) {
+                fuzz_cmd1(0x20, fuzz32() & 0x7fff);
+            }
+            if (tex) fuzz_cmd1(0x22, (fuzz32() & 0x00ff00ff));
+            fuzz_vertex();
+        }
+        fuzz_cmd(0x41, NULL);
+    }
+    fuzz_cmd1(0x50, 0);
+}
+
+static unsigned fuzz_run(bool gpu, bool fast, u32 seed) {
+    memset(pbw2_io, 0, sizeof pbw2_io);
+    PbW2_VramHostInit();
+    PbW2_G3InterceptInit();
+    PbW2_PicaSetOptions(gpu, false);
+    PbW2_G3SetFastPaths(fast);
+    reg_GX_VRAMCNT_A = GX_VRAMCNT(3, 0);
+    reg_GX_VRAMCNT_E = GX_VRAMCNT(3, 0);
+    reg_G3X_CLEAR_DEPTH = 0x7fff;
+    reg_G3X_DISP3DCNT = REG_G3X_DISP3DCNT_ABE_MASK | REG_G3X_DISP3DCNT_TME_MASK;
+    u8 *tiles = PbW2_VramMap((void *)HW_LCDC_VRAM_A);
+    u16 *pal = PbW2_VramMap((void *)HW_LCDC_VRAM_E);
+    s_fuzz = 0x9e3779b97f4a7c15ull ^ seed;
+    for (unsigned i = 0; i < 4096; ++i) tiles[i] = fuzz32();
+    for (unsigned i = 0; i < 64; ++i) pal[i] = fuzz32() & 0x7fff;
+    PbW2_VramNoteLcdcWrite(HW_LCDC_VRAM_A, 4096);
+    PbW2_VramNoteLcdcWrite(HW_LCDC_VRAM_E, 128);
+    for (unsigned f = 0; f < FUZZ_FRAMES; ++f) {
+        s_fuzzLen = 0;
+        s_fuzzGroup = 0;
+        fuzz_frame();
+        /* Random send cuts, mid-packet included. */
+        for (unsigned i = 0; i < s_fuzzLen;) {
+            unsigned len = 1 + fuzz32() % (f & 1 ? 6 : 300);
+            if (len > s_fuzzLen - i) len = s_fuzzLen - i;
+            PbW2_G3RecordFifo(s_fuzzList + i, len);
+            i += len;
+        }
+        PbW2_G3RasterCapture(pixels);
+        u32 h = 2166136261u;
+        for (unsigned i = 0; i < 256 * 192; ++i) {
+            h = (h ^ pixels[i]) * 16777619u;
+            s_fuzzDrawn += fast && (pixels[i] & 0x7fff);
+        }
+        if (!fast) s_fuzzHash[f] = h;
+        else if (s_fuzzHash[f] != h) return f + 1;
+    }
+    return 0;
+}
+
+static const char *check_fast_paths(bool gpu, char *detail, size_t size) {
+    PbW2_G3SelfCheckFails = PbW2_G3SelfCheckRuns = 0;
+    s_fuzzDrawn = 0;
+    PbW2_G3ProfCounters before = PbW2_G3Prof;
+    for (u32 seed = 1; seed <= 12; ++seed) {
+        fuzz_run(gpu, false, seed);
+        unsigned bad = fuzz_run(gpu, true, seed);
+        if (bad) {
+            snprintf(detail, size, "seed %lu frame %u differs", (unsigned long)seed, bad - 1);
+            PbW2_G3SetFastPaths(true);
+            return detail;
+        }
+    }
+    PbW2_G3SetFastPaths(true);
+    const PbW2_G3ProfCounters *now = &PbW2_G3Prof;
+    snprintf(detail, size, "%lu drawn pixels equal; self-checks %u, disagreements %u; packets %lu clip %lu lit %lu material %lu",
+             s_fuzzDrawn, PbW2_G3SelfCheckRuns, PbW2_G3SelfCheckFails, (unsigned long)(now->fastPackets - before.fastPackets),
+             (unsigned long)(now->fastClipHits - before.fastClipHits),
+             (unsigned long)(now->fastLitHits - before.fastLitHits),
+             (unsigned long)(now->fastMatHits - before.fastMatHits));
+    if (PbW2_G3SelfCheckFails || s_fuzzDrawn < 10000) return detail;
+    if (now->fastPackets == before.fastPackets || now->fastClipHits == before.fastClipHits ||
+        now->fastLitHits == before.fastLitHits || (gpu && now->fastMatHits == before.fastMatHits))
+        return detail;
+    return NULL;
+}
+
+/* GPU compositor stage 1 groundwork (gc_atlas.h): random engine states,
+ * every text BG turned into atlas quads and drawn by the reference quad
+ * raster, must equal compose_text_bg's pixels for that layer. */
+static GcAtlas s_atlas;
+static GcQuad s_quads[GC_QUADS_MAX];
+static u16 s_refLayer[256 * 192], s_quadLayer[256 * 192];
+
+static const char *check_gc_atlas(char *detail, size_t size) {
+    unsigned layers = 0, quadsTotal = 0, drawn = 0, overflow = 0;
+    s_fuzz = 0x5851f42d4c957f2dull;
+    for (unsigned state = 0; state < 160; ++state) {
+        memset(pbw2_io, 0, sizeof pbw2_io);
+        PbW2_VramHostInit();
+        u8 *bgVram = PbW2_VramMap((void *)HW_BG_VRAM);
+        u8 *subVram = PbW2_VramMap((void *)HW_DB_BG_VRAM);
+        u16 *pltt = PbW2_VramMap((void *)HW_BG_PLTT);
+        u16 *subPltt = PbW2_VramMap((void *)HW_DB_BG_PLTT);
+        /* Sparse tile data (many transparent texels, some empty tiles). */
+        for (unsigned i = 0; i < 0x30000; ++i) {
+            u8 v = fuzz32() % 3 ? (u8)fuzz32() : 0;
+            bgVram[i] = v;
+            if (i < 0x20000) subVram[i] = v ^ 0x5a;
+        }
+        for (unsigned i = 0; i < 256; ++i) { pltt[i] = fuzz32() & 0x7fff; subPltt[i] = fuzz32() & 0x7fff; }
+        for (int is_sub = 0; is_sub < 2; ++is_sub) {
+            u8 *regs = pbw2_io + (is_sub ? 0x1000 : 0);
+            u32 dc = (1u << 16) | (0xfu << 8); /* graphics display, BG mode 0, all BGs on */
+            if (!is_sub && (fuzz32() & 1)) dc |= 1u << 3; /* BG0 = 3D: skipped by both */
+            if (!is_sub) dc |= (fuzz32() % 2) << 24 | (fuzz32() % 2) << 27; /* char / screen 64K offsets */
+            memcpy(regs, &dc, 4);
+            for (int bg = 0; bg < 4; ++bg) {
+                u16 cnt = (u16)(((fuzz32() % 4) << 14) | ((fuzz32() & 1) << 7) | ((fuzz32() % 4) << 2) |
+                                ((8 + fuzz32() % 16) << 8));
+                u16 hofs = fuzz32() & 0x1ff, vofs = fuzz32() & 0x1ff;
+                memcpy(regs + 8 + bg * 2, &cnt, 2);
+                memcpy(regs + 0x10 + bg * 4, &hofs, 2);
+                memcpy(regs + 0x12 + bg * 4, &vofs, 2);
+            }
+            for (int bg = 0; bg < 4; ++bg) {
+                GcTextBg layer;
+                if (!PbW2_ComposeTextBgSource(regs, is_sub, bg, &layer)) return "text layer not recognised";
+                for (unsigned i = 0; i < 256 * 192; ++i) s_refLayer[i] = s_quadLayer[i] = 0x1234;
+                PbW2_ComposeTextBgReference(regs, is_sub, bg, s_refLayer);
+                PbW2_GcAtlasReset(&s_atlas);
+                int n = PbW2_GcBuildTextBg(&layer, &s_atlas, s_quads, GC_QUADS_MAX);
+                if (n < 0) { ++overflow; continue; }
+                PbW2_GcRasterQuads(&s_atlas, s_quads, (unsigned)n, s_quadLayer);
+                if (memcmp(s_refLayer, s_quadLayer, sizeof s_refLayer)) {
+                    snprintf(detail, size, "state %u engine %d BG%d differs", state, is_sub, bg);
+                    return detail;
+                }
+                ++layers;
+                quadsTotal += (unsigned)n;
+                for (unsigned i = 0; i < 256 * 192; ++i) drawn += s_refLayer[i] != 0x1234;
+            }
+        }
+    }
+    snprintf(detail, size, "%u layers, %u quads, %u drawn pixels equal, %u atlas overflows", layers, quadsTotal, drawn,
+             overflow);
+    return drawn < 100000 ? detail : NULL;
+}
+
 int main(void) {
     gfxInitDefault();
     archiveMountSdmc();
@@ -1555,6 +1853,14 @@ int main(void) {
         fprintf(f, "Overlapping texture banks CPU %s\n", check_overlapping_texture(false) ? "PASS" : "FAIL");
         fprintf(f, "Overlapping texture banks PICA %s\n", check_overlapping_texture(true) ? "PASS" : "FAIL");
         fprintf(f, "Post-VBlank GPU textures %s\n", check_vblank_textures() ? "PASS" : "FAIL");
+        fprintf(f, "GX fast float conversion %s\n", check_fast_float() ? "PASS" : "FAIL");
+        static char detail[160];
+        failure = check_fast_paths(false, detail, sizeof detail);
+        fprintf(f, "GX fast paths CPU %s %s\n", failure ? "FAIL" : "PASS", detail);
+        failure = check_fast_paths(true, detail, sizeof detail);
+        fprintf(f, "GX fast paths PICA200 %s %s\n", failure ? "FAIL" : "PASS", detail);
+        failure = check_gc_atlas(detail, sizeof detail);
+        fprintf(f, "GPU compose atlas vs text BG %s %s\n", failure ? "FAIL" : "PASS", detail);
         fclose(f);
     }
     for (;;)
