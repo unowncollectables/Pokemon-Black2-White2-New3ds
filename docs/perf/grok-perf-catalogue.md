@@ -484,6 +484,33 @@ The run boots with `gpu_compose` 0 and `readback_split` 0. Both are switched on 
   - All earlier GPU-compose checks still pass, and so does "Armed alpha keeps native top and sharp text".
 - **Not done this cycle:** window / OBJ-window clipped passes (windows still veto); brightness effects (BLDY>0; the field's 0x0081 has BG0 as the target, so it stays CPU anyway); further battle decode/vertex wins.
 
+## Mega-perf-10: GPU windows, lighting memo table, battle-bottom wide edge, low notes (grok/mega-perf-10)
+
+### GPU compositor windows (setting `gpu_compose_windows`, SYSTEM, default **off**)
+- **Why:** Run 34-36 census: overlay 149's main engine (3D on BG0 in 214/240 frames) vetoed `window=146 obj-window=118`. Field spotlights, menus and OBJ-window effects all fell to the CPU compose.
+- **Pass:** stencil bits 2-3 = window region (0 WINOUT, 1 OBJ window, 2 WIN1, 3 WIN0; later wins, as `build_window_mask`):
+  - OBJ-window quads (mode-2 OBJs, built by `PbW2_GcBuildObjWindow`; affine OBJ windows veto) and the rectangles (wrapping split into up to four) are drawn stencil-only first.
+  - Each BG/OBJ run, the 3D quad and the first-target blend then draw once per region whose WININ/WINOUT bits enable them, testing bits 2-3 and writing only bit 0. The first-target BG blends only in regions with the effect bit.
+  - A region touching DS column 0 or 255 with a BG0 bit unlike WINOUT's vetoes (`window-edge`): compose's wide margins follow the edge pixel's window.
+  - Without windows the pass is mega-perf-9's, test for test. With the setting off windows still veto.
+- **Flush audit (#51 lesson):** the window pass adds no split; it runs inside `gc_emit_blend` after its `C3D_FrameSplit(GX_CMDLIST_FLUSH)`, and the window vertices are in the same flushed vertex buffer. Every `C3D_FrameSplit`/`C3D_FrameEnd` in g3_pica.c flushes.
+- **Bug found on the way:** citro3d marks a TexEnv stage dirty only in `C3D_GetTexEnv`; restoring the stage through the pointer fetched before a draw silently kept the constant-colour source (the whole picture came out white in test-g3). The restore re-fetches the stage.
+- **Proof (test-g3 "GPU compose windows vs CPU", Azahar):** 24 random frames (wrapping rectangles, OBJ windows in 7, a BG1 alpha blend in 12, random WININ/WINOUT incl. the effect bit), all GPU-composed; every non-blended pixel identical, blended pixels within 1 level. An edge window with its own BG0 bit, and windows with the setting off, stay on the CPU.
+
+### Lighting memo: 256 entries (gx_fast)
+- Run 36 battle: `lit memo=0/658` per frame. Smooth-shaded models never repeat the previous NORMAL, which was all the one-entry memo could hit.
+- Now a 256-entry direct-mapped table keyed on the normal word and light mask, under a generation that moves when the vector matrix changes or any lighting input is written. Same `lit_color` result (test-g3 self-check: 0 disagreements).
+- Gain: unmeasured in Azahar (no lit battle scene). The hardware `[PERF2] gx fast per frame ... lit memo=H/N` line shows the hit rate; each hit skips 9 64-bit products plus the per-light loop.
+
+### Wide edge: battle bottom and overlay 149 bottom
+- `[WIDE] survey` in Runs 34-36: overlay 170 bottom and overlay 149 bottom both "uniform in rows L 192/192 R 192/192" every time. Added to `kEdgeScreens` (main engine on top). test-g3 "Wide edge layouts" checks them.
+- Overlay 74 bottom (L 29/192) and 301 bottom (L 11/192) are not uniform; they would need a real layout table, not done.
+
+### Sound: `audio_low_notes` (SYSTEM, default **off**)
+- wave_out's 4 kHz floor made 111 SE notes in 49 SEs play over 100 cents sharp (section below). With the setting on the floor is 256 Hz (the DS timer minimum is 255.7 Hz), at note-on and on every pitch update.
+- Not touched: `seq_player.c` (Ghost/Muse's SE-rate lane) and the 48 kHz ceiling (bends after note-on decimation need re-decimation mid-note).
+- test-wave: off keeps 4 kHz; on plays 2 kHz at 2 kHz and floors 200 Hz at 256 Hz.
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.

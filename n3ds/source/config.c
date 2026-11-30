@@ -24,6 +24,8 @@ static const struct {
     { "gpu_present", 0 },
     { "g3_tex_cache", 0 },
     { "gpu_compose", 0 },
+    { "gpu_compose_windows", 0 },
+    { "audio_low_notes", 0 },
     { "readback_split", 0 },
     { "battery_warn", 0 },
     { "gx_fast", 1 },

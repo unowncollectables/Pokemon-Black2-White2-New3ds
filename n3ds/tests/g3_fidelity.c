@@ -2389,12 +2389,129 @@ static const char *check_gc_alpha(char *detail, size_t size) {
     return frames == 20 && blendedPixels ? NULL : detail;
 }
 
+/* GPU compositor windows (mega-perf-10): random WIN0/WIN1 rectangles
+ * (wrapping ones too), OBJ windows from mode-2 OBJs, random WININ /
+ * WINOUT layer and effect bits, with and without a BG1 alpha blend.
+ * Every non-blended pixel must equal the CPU native top; blended
+ * pixels may differ by the 8-bit blend rule (at most 2 levels). */
+static const char *check_gc_windows(char *detail, size_t size) {
+    static u8 mask[256 * 192];
+    unsigned frames = 0, refused = 0, blendFrames = 0, owFrames = 0, roundDiffer = 0, maxDelta = 0;
+    s_fuzz = 0x510e527fade682d1ull;
+    PbW2_GpuComposeSetPresentState(true, false);
+    PbW2_GpuComposeSetWindows(true);
+    for (unsigned state = 0; state < 24; ++state) {
+        gc_frame_setup();
+        u16 seed = (u16)fuzz32();
+        bool bg0Everywhere = !(state & 1);
+        unsigned enable = 1 + fuzz32() % 7; /* W0, W1, OW */
+        if (!bg0Everywhere) enable &= 3;
+        if (!enable) enable = 1;
+        reg_GX_DISPCNT |= enable << 13;
+        if (enable & 4) {
+            owFrames++;
+            u16 *oam = PbW2_VramMap((void *)HW_OAM);
+            for (unsigned i = 0; i < 128; ++i)
+                if ((oam[4 * i] & 0x300) != 0x200 && fuzz32() % 3 == 0) oam[4 * i] |= 0x0800;
+        }
+        for (unsigned w = 0; w < 2; ++w) {
+            unsigned l, r, t, b;
+            if (bg0Everywhere) {
+                l = fuzz32() & 255, r = fuzz32() & 255, t = fuzz32() % 200, b = fuzz32() % 200;
+            } else {
+                l = 8 + fuzz32() % 120, r = l + 1 + fuzz32() % 100, t = fuzz32() % 192, b = fuzz32() % 192;
+            }
+            PBW2_VU16(0x04000040 + 2 * w) = (u16)((l << 8) | r);
+            PBW2_VU16(0x04000044 + 2 * w) = (u16)((t << 8) | b);
+        }
+        u16 in = (u16)(fuzz32() & 0x3f3f), out = (u16)(fuzz32() & 0x3f3f);
+        if (bg0Everywhere) in |= 0x0101, out |= 0x0101;
+        PBW2_VU16(0x04000048) = in;
+        PBW2_VU16(0x0400004a) = out;
+        bool blend = (state % 4) >= 2;
+        u16 bldcnt = blend ? (u16)(0x0042 | ((fuzz32() & 0x3d) | 1) << 8) : 0;
+        u16 bldalpha = (u16)((fuzz32() % 17) | ((fuzz32() % 17) << 8));
+        PBW2_VU16(0x04000050) = bldcnt;
+        PBW2_VU16(0x04000052) = bldalpha;
+        PBW2_VU16(0x04000054) = 0;
+        PBW2_VU16(0x0400006c) = 0;
+        u32 alpha3d = state & 2 ? 15 : 31;
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, (u16)(seed ^ 0x5555));
+        PbW2_ComposeScreens(pixels, NULL);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(alpha3d, seed);
+        if (!PbW2_G3PublishedGc() || !gc_take_picture()) {
+            ++refused;
+            continue;
+        }
+        if (!gc_reference(alpha3d, seed)) return "no CPU native reference";
+        const u8 *cpuMask = PbW2_ComposeBlendedMask();
+        if (cpuMask) memcpy(mask, cpuMask, sizeof mask);
+        else memset(mask, 0, sizeof mask);
+        blendFrames += cpuMask != NULL;
+        for (unsigned y = 0; y < 240; ++y)
+            for (unsigned x = 0; x < 400; ++x) {
+                unsigned n = y * 400 + x;
+                u16 a = s_gcRef[n], b = s_gcPic[n];
+                if (a == b) continue;
+                bool blended = x >= 40 && x < 360 && mask[((8 * y + 4) / 10) * 256 + (8 * (x - 40) + 4) / 10];
+                int d[3] = { (a >> 11) - (b >> 11), ((a >> 6) & 31) - ((b >> 6) & 31), (a & 31) - (b & 31) };
+                unsigned m = 0;
+                for (int c = 0; c < 3; ++c) {
+                    unsigned v = (unsigned)(d[c] < 0 ? -d[c] : d[c]);
+                    if (v > m) m = v;
+                }
+                if (m > maxDelta) maxDelta = m;
+                if (!blended || m > 2) {
+                    gc_dump();
+                    snprintf(detail, size,
+                             "state %u (win %u in %04x out %04x bldcnt %04x): (%u,%u) cpu %04x gpu %04x (%s)", state,
+                             enable, in, out, bldcnt, x, y, a, b, blended ? "blended, over 2 levels" : "not blended");
+                    PbW2_GpuComposeSetWindows(false);
+                    return detail;
+                }
+                ++roundDiffer;
+            }
+        ++frames;
+    }
+    /* Must stay on the CPU: window 0 reaching DS column 0 with BG0 off
+     * inside and on outside (the margins follow the edge pixel), and
+     * any window with the setting off. */
+    for (unsigned c = 0; c < 2; ++c) {
+        gc_frame_setup();
+        u16 seed = (u16)fuzz32();
+        reg_GX_DISPCNT |= 1u << 13;
+        PBW2_VU16(0x04000040) = (u16)((0 << 8) | 100);
+        PBW2_VU16(0x04000044) = (u16)((10 << 8) | 150);
+        PBW2_VU16(0x04000048) = c ? 0x3f : 0x3e;
+        PBW2_VU16(0x0400004a) = 0x3f;
+        PBW2_VU16(0x04000050) = 0;
+        PbW2_GpuComposeSetWindows(c == 0);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, seed);
+        if (PbW2_G3PublishedGc()) {
+            PbW2_GpuComposeSetWindows(false);
+            return c ? "windows composed on the GPU with the setting off" : "edge window with its own BG0 bit composed on the GPU";
+        }
+    }
+    PbW2_GpuComposeSetWindows(false);
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    PbW2_GpuComposeSetPresentState(false, false);
+    PbW2_G3SetWide(false);
+    snprintf(detail, size,
+             "%u frames on the GPU (%u OBJ-window, %u blend), %u refused; %u px rounding (max %u); edge/off on CPU",
+             frames, owFrames, blendFrames, refused, roundDiffer, maxDelta);
+    return frames >= 20 ? NULL : detail;
+}
+
 /* Wide edge layouts (mega-perf-7): the surveyed uniform screens get the
  * edge-extension table (centre untouched, strips repeat the edge
  * columns); unsurveyed or non-uniform screens get none. */
 static bool check_wide_edge(char *detail, size_t size) {
     static const struct { uint32_t overlay; int isTop, mainUpper; bool want; } cases[] = {
         {33, 1, 1, true}, {33, 0, 1, true}, {80, 0, 1, true}, {162, 0, 1, true}, {264, 0, 1, true},
+        {170, 0, 1, true}, {149, 0, 1, true}, {170, 1, 1, false}, {170, 0, 0, false},
         {80, 1, 1, false}, {301, 0, 0, false}, {301, 1, 0, false}, {74, 0, 1, false}, {162, 1, 1, false},
         {80, 0, 0, false},
     };
@@ -2631,6 +2748,8 @@ int main(void) {
                 failure ? failure : detail);
         failure = PbW2_PicaEnabled() ? check_gc_alpha(detail, sizeof detail) : "GPU initialization";
         fprintf(f, "GPU compose alpha blend vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
+        failure = PbW2_PicaEnabled() ? check_gc_windows(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose windows vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         fprintf(f, "Wide edge layouts %s %s\n", check_wide_edge(detail, sizeof detail) ? "PASS" : "FAIL", detail);
         fprintf(f, "Readback split identical %s (%u frames compared, %u converted split, %u pixels differ)\n",
                 s_splitChecked == 12 && s_splitRan == 12 && !s_splitDiffer ? "PASS" : "FAIL", s_splitChecked,
