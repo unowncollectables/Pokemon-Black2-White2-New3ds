@@ -51,6 +51,22 @@ def includes() -> list[str]:
     return found
 
 
+# Optional optimisation of chosen library trees (build option, default
+# off). The game and library C is otherwise compiled with no -O flag,
+# i.e. -O0. PBW2_GAME_OPT_LIBS is a comma-separated list of path
+# prefixes (for example "lib/nnsys/src/g3d,lib/nitro/src/fx"); files
+# under them get -O2 plus flags that keep the decomp's C meaning what
+# it meant at -O0: no strict-aliasing assumptions, wrapping signed
+# overflow, and no deletion of null-pointer checks. Unset or empty =
+# every object compiles exactly as before.
+OPT_FLAGS = ["-O2", "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer-checks"]
+
+
+def opt_prefixes() -> list[str]:
+    raw = os.environ.get("PBW2_GAME_OPT_LIBS", "")
+    return [p.strip().strip("/") for p in raw.split(",") if p.strip().strip("/")]
+
+
 def sources(root: Path) -> list[Path]:
     return sorted(path.relative_to(ROOT) for path in root.rglob("*.c"))
 
@@ -70,6 +86,8 @@ def compile_one(cc: str, flags: list[str], source: Path, out: Path) -> tuple[str
         "lib/poke_net/src/poke_net.c",
     ):
         extra.append("-Wno-error=implicit-function-declaration")
+    if any(source.as_posix().startswith(prefix + "/") for prefix in opt_prefixes()):
+        extra += OPT_FLAGS
     extra += [f"-I{source.parent.as_posix()}"]
     if source.parent.parent != ROOT:
         extra.append(f"-I{source.parent.parent.as_posix()}")
@@ -151,7 +169,8 @@ def write_status(counts: dict[str, tuple[int, int, int, int]]) -> None:
         f"#define PBW2_B2_LIB_C_OK {b2[2]}\n"
         f"#define PBW2_B2_LIB_C_TOTAL {b2[3]}\n"
         f"#define PBW2_W2_LIB_C_OK {w2[2]}\n"
-        f"#define PBW2_W2_LIB_C_TOTAL {w2[3]}\n\n"
+        f"#define PBW2_W2_LIB_C_TOTAL {w2[3]}\n"
+        f"#define PBW2_GAME_OPT_LIBS \"{','.join(opt_prefixes()) or 'none'}\"\n\n"
         "#endif\n"
     )
 
@@ -161,6 +180,7 @@ def main() -> int:
     arch_flags = arch(cc)
     print("compiler", cc)
     print("arch", " ".join(arch_flags))
+    print("optimised library trees:", ",".join(opt_prefixes()) or "none")
     counts = {}
     lines = []
     failed_src = False

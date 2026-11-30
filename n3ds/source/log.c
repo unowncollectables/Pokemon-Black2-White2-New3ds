@@ -526,6 +526,8 @@ bool Log_Init(void) {
     health_append("[boot] prev=%s prev_errors=%u mode=%s\n", health_fate, prev_errors,
                   s_verbose ? "verbose" : "quiet");
     Log_Line("3DS", "%s port log (build %d)", PBW2_GAME_NAME, PBW2_BUILD_NUMBER);
+    Log_Line("3DS", "optimised library trees: %s (build option PBW2_GAME_OPT_LIBS; none = all game C at -O0)",
+             PBW2_GAME_OPT_LIBS);
     Log_Line("LOG", "previous run: %s (boot %u)", fate, boots + 1);
     Log_Line("3DS", "logger: %s mode, %u KiB RAM ring, flush at exit/error and every ~10 s",
              s_verbose ? "verbose" : "quiet", LOG_RING_BYTES / 1024u);
