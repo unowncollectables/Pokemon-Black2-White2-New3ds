@@ -202,6 +202,7 @@ static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
     { "DS pitch clock (exp.)", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play sampled music notes at the DS's true sample clock (about 2 cents lower than now). Takes effect at next launch." },
+    { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
 };
 static const RowDef s_debugRows[] = {
     { "FPS counter", "fps_counter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show the measured presentation rate on the top screen." },
@@ -473,6 +474,8 @@ void Settings_Init(const char *dir) {
      * what tells a run log which world it is in. */
     Log_Line("FS", "zone prefetch: %s (setting zone_prefetch, SYSTEM tab)",
              PbW2_ConfigGetBool("zone_prefetch", false) ? "on" : "off");
+    Log_Line("FS", "boot prefetch: %s at boot (setting boot_prefetch, SYSTEM tab; needs zone_prefetch)",
+             PbW2_ConfigGetBool("boot_prefetch", false) ? "on" : "off");
 }
 
 bool Settings_FpsCounterOn(void) {
