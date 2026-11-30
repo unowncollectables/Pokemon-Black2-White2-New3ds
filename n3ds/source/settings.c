@@ -201,6 +201,7 @@ static const RowDef s_playRows[] = {
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
+    { "DS pitch clock (exp.)", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play sampled music notes at the DS's true sample clock (about 2 cents lower than now). Takes effect at next launch." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
 };
 static const RowDef s_debugRows[] = {
@@ -220,6 +221,9 @@ static const RowDef s_debugRows[] = {
     { "Config store", NULL, NULL, 0, ROW_READONLY, ROW_SPECIAL_NONE, "The file that stores the game port preferences." },
     { "Config file reads", NULL, NULL, 0, ROW_READONLY, ROW_SPECIAL_NONE, "Count the times the config store has read its file." },
     { "Display flags", NULL, NULL, 0, ROW_READONLY, ROW_SPECIAL_NONE, "Show the display bit mask currently in use." },
+    /* grok/present-tiled-scaler: appended last so readonly_value's
+     * row indices (4, 5) are untouched. */
+    { "Tiled sharp scaler", "present_tiled", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster sharp-pixel upscale, same picture. Off uses the old per-column loop." },
 };
 
 static const RowDef *tab_def(unsigned tab, unsigned *count) {

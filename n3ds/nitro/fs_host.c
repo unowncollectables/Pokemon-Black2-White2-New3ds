@@ -556,8 +556,12 @@ static char s_pfFpPath[PF_PATH_LEN];
 static volatile int s_pfStartZone = -1; /* worker-written before s_pfOn */
 static int s_pfLzSaved = -1;            /* worker-only */
 static unsigned s_pfBootFetched;        /* staged while in boot mode */
-static uint16_t s_pfPickedFile[PF_BUDGET];
-static uint32_t s_pfPickedBlock[PF_BUDGET];
+/* grok/fs47-fixes: sized past PF_BUDGET because already-resident
+ * blocks are now recorded here too (they are skipped outside
+ * s_pfLock, see pf_stage_one), so they are never re-scanned. */
+enum { PF_PICKED_MAX = 512 };
+static uint16_t s_pfPickedFile[PF_PICKED_MAX];
+static uint32_t s_pfPickedBlock[PF_PICKED_MAX];
 static unsigned s_pfPickedCount;
 
 static uint64_t pf_ticks(uint64_t ms) {
@@ -810,7 +814,15 @@ static bool pf_pick_from_zone(PfZone *z, uint16_t *fileOut, uint32_t *blockOut) 
                 }
             }
             if (staged) continue;
-            if (block_peek(s_pfFiles[range->file].path, blk)) continue; /* already resident */
+            /* Residency is tested by the caller, outside s_pfLock
+             * (grok/fs47-fixes): block_peek is a 256-entry strcmp
+             * walk, and run per candidate under s_pfLock it held the
+             * lock for the whole resident stretch of a zone's
+             * ranges. The game thread takes s_pfLock on every fill
+             * (pf_learn's miss ring), and this worker runs at the
+             * lowest priority on core 2, where compose and audio
+             * preempt it while it holds the lock: a fill on the game
+             * thread could wait out a whole compose. */
             *fileOut = range->file;
             *blockOut = blk;
             return true;
@@ -847,32 +859,47 @@ static bool pf_stage_one(void) {
     uint32_t block = 0, fileSize = 0;
     char path[PF_PATH_LEN];
     bool found = false;
-    __lock_acquire(s_pfLock);
-    if (boot) found = pf_pick_from_zone(&s_pfZones[zone], &file, &block); /* its own blocks first */
-    if (!found) found = pf_pick_from_zone(&s_pfZones[PF_BATTLE_ZONE], &file, &block);
-    if (!found && !boot) {
-        PfZone *rec = &s_pfZones[zone];
-        for (unsigned n = 0; n < rec->nNeigh && !found; ++n)
-            found = pf_pick_from_zone(&s_pfZones[rec->neigh[n]], &file, &block);
-    }
-    if (found) {
-        if (s_pfPickedCount < PF_BUDGET) {
+    /* Pick under s_pfLock (cheap: no cache walk), test residency
+     * outside it. A resident pick is recorded as picked and the next
+     * candidate tried; at most PF_RESIDENT_STEP of them per step so a
+     * fully-resident zone costs one short burst, then a sleep. Boot
+     * mode (boot prefetch) picks the remembered zone's own blocks
+     * first, then the battle pseudo-zone, and no neighbours. */
+    enum { PF_RESIDENT_STEP = 16 };
+    for (unsigned tries = 0;; ++tries) {
+        if (tries >= PF_RESIDENT_STEP) return true; /* sleep briefly, resume next step */
+        found = false;
+        __lock_acquire(s_pfLock);
+        if (s_pfPickedCount < PF_PICKED_MAX) {
+            if (boot) found = pf_pick_from_zone(&s_pfZones[zone], &file, &block); /* its own blocks first */
+            if (!found) found = pf_pick_from_zone(&s_pfZones[PF_BATTLE_ZONE], &file, &block);
+            if (!found && !boot) {
+                PfZone *rec = &s_pfZones[zone];
+                for (unsigned n = 0; n < rec->nNeigh && !found; ++n)
+                    found = pf_pick_from_zone(&s_pfZones[rec->neigh[n]], &file, &block);
+            }
+        }
+        if (found) {
             s_pfPickedFile[s_pfPickedCount] = file;
             s_pfPickedBlock[s_pfPickedCount] = block;
             ++s_pfPickedCount;
+            snprintf(path, sizeof path, "%s", s_pfFiles[file].path);
+            fileSize = s_pfFiles[file].size;
         }
-        snprintf(path, sizeof path, "%s", s_pfFiles[file].path);
-        fileSize = s_pfFiles[file].size;
-    }
-    __lock_release(s_pfLock);
-    if (!found) {
-        static bool bootDoneLogged; /* worker-only */
-        if (boot && !bootDoneLogged) {
-            bootDoneLogged = true;
-            Log_Line("FS", "boot prefetch: zone %d warm, %u blocks staged before the first zone (adopted so far %u)",
-                     zone, s_pfBootFetched, s_pfAdopted);
+        __lock_release(s_pfLock);
+        if (!found) {
+            static bool bootDoneLogged; /* worker-only */
+            if (boot && !bootDoneLogged) {
+                bootDoneLogged = true;
+                Log_Line("FS", "boot prefetch: zone %d warm, %u blocks staged before the first zone (adopted so far %u)",
+                         zone, s_pfBootFetched, s_pfAdopted);
+            }
+            return false;
         }
-        return false;
+        /* Advisory, unlocked (as before): adopt re-checks under
+         * s_cacheLock, so a stale answer costs one wasted read or
+         * one skipped prefetch, never correctness. */
+        if (!block_peek(path, block)) break;
     }
     --s_pfBudget; /* attempts are budgeted, so a bad block cannot spin us */
     PfSlotMeta *meta = &s_pfSlots[slot];
@@ -1285,6 +1312,18 @@ s32 FS_ReadFile(FSFile *file, void *dest, s32 size) {
          * next block; fill it now, at this read's head, if it is
          * still uncached. A want left by a different file is simply
          * dropped — the readahead was speculative. */
+        /* grok/fs47-fixes: with adaptive runs on, the want is NOT
+         * serviced. block_get leaves it at s_raSeqEnd, so servicing it
+         * here entered block_fill_run's doubling branch: a NARC read
+         * member-by-member at random (battle sprites, a/0/0/4 and
+         * kin) paid a speculative 2..16-block (up to 512 KiB) card
+         * read at the head of EVERY next read of the same file,
+         * before its own member — the exact in-frame speculation
+         * perf round 3 removed. A genuinely sequential reader loses
+         * nothing: its next read starts at s_raSeqEnd, misses there,
+         * and the run path doubles as demand. fs_readahead=0 keeps
+         * the old single-block service unchanged. */
+        if (s_raPending && ra_enabled()) s_raPending = false;
         if (s_raPending) {
             bool sameFile = strcmp(s_raPath, file->argument) == 0;
             uint32_t want = s_raBlock;

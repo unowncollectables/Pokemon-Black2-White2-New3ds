@@ -39,6 +39,7 @@
 #include "text/system/battle_view_core.h"
 
 #ifdef PBW2_N3DS
+#include "btl_prof.h"
 #include "log.h"
 #endif
 
@@ -264,6 +265,7 @@ void BtlvCore_Delete(BtlvCore *core) {
 
 void BtlvCore_Update(BtlvCore *core) {
     GFL_TCBExMgrUpdate(core->tcbManager);
+    BTLPROF_MARK(BTLPROF_VIEWTCB);
     BtlvEffect_Main();
 #ifdef PBW2_N3DS
     /* Build 13 battle probe: if a battle ever stops advancing, the

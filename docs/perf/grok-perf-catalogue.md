@@ -1,0 +1,72 @@
+# Grok perf catalogue: SoulSilver items not yet in B2W2 (base: Build 47, 5bc4314ce6)
+
+Short and limited to what is **not** already ported. Build 47 already has adaptive run readahead, the battle pseudo-zone, the resident skip and the persistent worker handle (Ghost), so they are left out here. Statuses: **have** / **partial** / **missing** / **n/a**.
+
+| SoulSilver item (file) | B2W2 status | Evidence / where it stands |
+|---|---|---|
+| Boot prefetch from `lastzone.bin` (romcache3ds.c) | **missing** | No last-zone record or boot-time zone warm-up in `n3ds/nitro/fs_host.c`. Build 47 prefetches on zone change only, and `zone_prefetch` defaults off. This is a candidate once `zone_prefetch` proves itself on hardware. |
+| Worker-side log flushing (logring.c) | **partial → PR #25** | Build 47 flushes on the present loop while holding the intake lock. `grok/log-flush-offthread` moves the flush to the io worker. |
+| GPU 2D compositor (gpucomp.c: tile atlas, engine-A subset) | **missing** | B2W2 composes on the CPU (`ds2d_compose.c`). Too risky to write blind: it needs hardware iteration (see GPU present below). |
+| GPU present/upscale (gpuscale.c) | **rejected, the rejection stands** | See the numbers below. Instead, the CPU scaler is made cache-friendly: PR #26 (`grok/present-tiled-scaler`). |
+| Second raw worker on core 3 (g3thr.c) | **missing, n/a as is** | In B2W2 core 3 *is* the game thread, which owns citro3d. SS's split assumes the render runs on another core. |
+| 0222: bit-exact SPU volume/timer stepping and steady-speed dead band | **partial** | Volume law and sustain table were done in audio rounds 2–3. The timer clock is not bit-exact: +2.09 cents (see Sound). There is no dead band, because B2W2 advances the sequencer on wall clock, which is exact on average. |
+| 0215: sample-exact snapshots | **n/a** | B2W2 has no snapshot/rewind feature. |
+| Data-cache flush skip (dcskip.c) | **have (ahead)** | `DC_FlushRange` is already a no-op on the host. |
+| Heap wait (heapwait3ds.c) | **n/a / partial** | The B2W2 heap is host-backed, and no heap-wait stall shows in `[SPIKE]` attribution. |
+| 0277: OAM priority bucketing | **have** | `ds2d_compose.c` already buckets by priority. |
+| 0278: texture-cache tag pre-filter | **have** | Already present in the texture cache. |
+| SD coalesced reads | **have** | SS's own log shows about 6.7 MB/s even with coalescing, so the B2W2 fill times are in the same class. |
+
+## Streaming double-check of Build 47 → PR #27 (`grok/fs47-fixes`)
+
+Two clear bugs were found and fixed:
+
+1. A deferred readahead want caused a doubling burst of up to 512 KiB at the head of the next random read.
+2. `block_peek` ran under `s_pfLock` on the lowest-priority worker, which caused priority inversion against the game thread's fill path.
+
+Budget notes (not changed):
+- The persistent `s_pfFp` is one more standing FS handle. It is the first suspect if Continue wedges.
+- `s_raBuf` is 512 KiB of Pool C, and one run read can take about 85 ms.
+- The battle zone shares `s_pfBudget`.
+
+## GPU present: numbers for the mutex / C3D-ownership argument
+
+- **What a GPU present would remove:** leftdraw + rightdraw, about 11–12 ms per stereo present. It would cost about 0.5 ms of GPU time.
+- **What it would cost under a mutex:** the game thread holds C3D for render, 13–15 ms of a 33–35 ms frame, which is about 40% duty. A core-0 present that arrives at a random time therefore waits about 0.4 × 7 ≈ **2.8 ms on average**, but up to **about 15 ms** in the worst case. The present loop is vblank-quantized, so it is the tail that drops displayed frames, not the mean. One 15 ms wait pushes the present past a vblank edge.
+- **Verdict:** the rejection stands on tail latency, not on the mean.
+- **The design that would work:** ownership transfer. The game thread draws the present quad *inside its own C3D frame*, with one frame of latency, the same as `gpu_async` already accepts. Core 0 would then only flip.
+  - This removes the CPU upscales (about 11–12 ms stereo) and needs no mutex.
+  - It changes who calls `gfxSwapBuffers` and how the 3D slider and stereo path present.
+  - It needs a guarded render target for teardown, plus hardware iteration. It belongs on its own branch, behind a Settings toggle that is off by default.
+- **Until then:** PR #26 removes the conflict-miss pattern in the sharp CPU scaler. Source rows are 640 B apart and map to 32 L1 sets, so every read in the per-column loop missed. Output is bit-identical. Watch `[PRES2]` leftdraw/rightdraw against Run 27's 5.3–6.1 ms.
+
+## P3: battle render/update
+
+- **Render (13–15 ms):** the remaining time is GX submission plus the two eye renders on the game thread. Pair-async already removed the readback fences.
+- **Update (12–18 ms):** the spikes are pure CPU (animation build and decompression) with no fills, so they are a game-code floor.
+- **SoulSilver:** SS has no equivalent of the B2W2 battle animation path, and no SS item found here would cheapen it.
+- **Verdict:** no safe, blind-measurable win was identified. Next step: per-phase `[PERF2]` timing inside the battle update (anim build vs logic) on hardware before choosing a target.
+
+## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
+
+Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.
+
+1. **The sequencer rate is not the cause.**
+   - `seq_player.c` advances sequence ticks on wall clock: `chunk × tempo × 0.8 × tempoRatio/256`, with dt taken from the ARM11 tick counter. The pump period (about 5 ms) therefore does not enter the rate.
+   - The genuine driver rate is tempo / (240 × 2728·64/33513982 s) = tempo × 0.79982/s.
+   - The port / driver ratio is **1.00023** (0.023%), not 4%. A constant ~4% duration ratio on SEs cannot come from here.
+2. **Every sampled note is +2.09 cents sharp.**
+   - `seq_player.c:651` uses `16777216 / timer`. The DS SPU clock is 33513982/2 = 16756991, which the repo's own `tools/data/swar.py` uses (`TIMER_CLOCK`).
+   - The PSG/noise synth uses an exact 440 Hz reference, while the DS's `SOUND_FREQ` uses 2^24 against the 16756991 clock, so synth voices are also about +2.09 cents.
+   - This is constant and inaudible on its own (about 0.12%). It is not the cause.
+3. **The four brief SEs, by instrument kind:**
+   - `SELECT1` is a sampled ADPCM wave: timer 523, which gives 32040 Hz on DS and 32079 Hz in the port.
+   - `DANSA` and `WALL_HIT` are **PSG square** voices on `PLAYER_SE_PSG`.
+   - `FLD_09` is **noise**.
+   - Three of the four never touch `wave_out.c`'s rate path. Their timing and pitch come from the synth bake in `seq_player.c` (step clock, 32 kHz bake, sweep and bend rendering). That is where the SE-rate measurement should look.
+4. **wave_out rate clamps (4 kHz floor, 48 kHz ceiling at the decimation chosen at note-on):**
+   - Static model: note key, bank base key, and track bends during the note; calls, jumps and random are ignored, so this is a lower bound.
+   - The genuine DS timer range is 255.7 Hz to 1.047 MHz.
+   - **118 of 3,774 sampled SE notes (in 53 of 1,066 SEs) play more than 10 cents off the driver**, and 111 notes in 49 SEs are more than 100 cents off. Examples: `shinka_*` evolution sweeps, `sw_kyurem_*`, `be_se_025`, `exp`, `fld_81`, `fld_128`.
+   - **None of SELECT1, DANSA, WALL_HIT or FLD_09 hit a clamp.**
+   - The 48 kHz ceiling's evidence in `wave_out.c` is an emulator (LLE) probe. A hardware probe of NDSP's maximum rate would settle whether the ceiling can rise.
