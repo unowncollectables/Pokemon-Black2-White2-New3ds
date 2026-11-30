@@ -1393,6 +1393,9 @@ u32 ItemMenuDisp_GetPocketShortcut(s32 pocket) {
     case BAG_POCKET_FREE_SPACE:
         return SHORTCUT_BAG_FREE_SPACE;
     }
+#ifdef PBW2_N3DS
+    return 0; /* -O2 hazard: falling off a non-void function is UB */
+#endif
 }
 
 // Sets the palette of the row under the list's cursor

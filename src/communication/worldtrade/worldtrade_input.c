@@ -605,6 +605,9 @@ static u32 Input_TouchPanelFunc(WorldTradeInputWork *wk, int mode) {
     case INPUT_MODE_NATION_HEAD2:
         return GFL_HIDGetTouchPressedRect(sHead2TouchTbl);
     }
+#ifdef PBW2_N3DS
+    return TOUCH_RECT_NONE; /* -O2 hazard: falling off a non-void function is UB */
+#endif
 }
 
 static u32 Input_WordHeadSelectMain(WorldTradeInputWork *wk, u8 *seeCheck) {

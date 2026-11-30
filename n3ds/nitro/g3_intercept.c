@@ -176,6 +176,23 @@ static void box_test(const u32 *params) {
     if (!outside) reg_G3X_GXSTAT |= REG_G3X_GXSTAT_TR_MASK;
 }
 
+/* ab = a * b for an affine a (column 3 is 0,0,0,FX32_ONE), written into b.
+ * Output-identical to MTX_Concat44(a, b, b): for rows 0-2 the a[r][3]
+ * term is zero, and for row 3 a[3][3] * b[3][j] is b[3][j] << 12, so
+ * floor((x + (b << 12)) / 4096) == (x >> 12) + b exactly. 36 multiplies
+ * instead of 64, and no zero terms (grok/mega-perf). */
+static void concat_affine(const MtxFx44 *a, MtxFx44 *b) {
+    MtxFx44 in = *b;
+    for (unsigned r = 0; r < 4; ++r) {
+        fx32 a0 = a->m[r][0], a1 = a->m[r][1], a2 = a->m[r][2];
+        for (unsigned j = 0; j < 4; ++j) {
+            fx64 sum = (fx64)a0 * in.m[0][j] + (fx64)a1 * in.m[1][j] + (fx64)a2 * in.m[2][j];
+            if (r == 3) sum += (fx64)in.m[3][j] << FX32_SHIFT;
+            b->m[r][j] = (fx32)(sum >> FX32_SHIFT);
+        }
+    }
+}
+
 static void g3_command_impl(u32 opcode, const u32 *p) {
     /* Replay suppression: the test commands must not re-run. BOX_TEST
      * writes GXSTAT bits the game reads back, and under the shifted
@@ -241,7 +258,10 @@ static void g3_command_impl(u32 opcode, const u32 *p) {
         return;
     }
     if (mode != GX_MTXMODE_TEXTURE) s_clipDirty = 1;
+    /* Every MULT except 4x4 is built from the identity, so its column 3
+     * is (0,0,0,1) and the affine concat gives the same bits. */
     if (load) s_matrix[mode] = matrix;
+    else if (opcode != G3OP_MTX_MULT_4x4) concat_affine(&matrix, &s_matrix[mode]);
     else MTX_Concat44(&matrix, &s_matrix[mode], &s_matrix[mode]);
 
     if (s_mode == GX_MTXMODE_POSITION_VECTOR && opcode != G3OP_MTX_SCALE && opcode != G3OP_MTX_TRANS) {
@@ -251,7 +271,7 @@ static void g3_command_impl(u32 opcode, const u32 *p) {
         matrix.m[3][3] = FX32_ONE;
         MtxFx44 *vector = &s_matrix[GX_MTXMODE_POSITION_VECTOR];
         if (load) *vector = matrix;
-        else MTX_Concat44(&matrix, vector, vector);
+        else concat_affine(&matrix, vector); /* column 3 was just set to (0,0,0,1) */
     }
 }
 

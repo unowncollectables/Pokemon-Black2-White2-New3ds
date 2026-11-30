@@ -6,6 +6,7 @@
 
 #include "g3_intercept.h"
 #include "g3_raster.h"
+#include "gpu_compose.h"
 #include "game_text.h"
 #include "log.h"
 #include "scene.h"
@@ -1104,6 +1105,10 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     }
     ObjScene objects;
     prepare_obj_scene(&objects, dc, is_sub);
+    /* GPU compositor stage 0 (setting gpu_compose, default off): count
+     * which frames the GPU path could take. Reads only; one branch
+     * when off. */
+    if (PbW2_GpuComposeEnabled()) PbW2_GpuComposeCensus(regs, is_sub, (dc & 0x1000u) ? objects.oam : NULL);
     u8 *window = build_window_mask(regs, dc, is_sub, &objects);
     u16 bldcnt = reg_u16(regs, 0x50);
     unsigned effect = bldcnt & REG_G2_BLDCNT_EFFECT_MASK;
