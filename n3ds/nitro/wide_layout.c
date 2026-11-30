@@ -156,6 +156,10 @@ static const struct {
     { 80, 0, 1, "overlay 80 bottom (edge)" },
     { 162, 0, 1, "overlay 162 bottom (edge)" },
     { 264, 0, 1, "overlay 264 bottom (edge)" },
+    /* grok/mega-perf-10: battle bottom (overlay 170) and overlay 149's
+     * bottom, uniform 192/192 at both edges in Runs 34-36. */
+    { 170, 0, 1, "overlay 170 bottom (battle, edge)" },
+    { 149, 0, 1, "overlay 149 bottom (edge)" },
 };
 
 static int s_mainUpper = 1;

@@ -74,6 +74,17 @@ static const char *check_waves(void) {
         memcmp(s_queue[0]->data_pcm16, lead, sizeof lead) ||
         memcmp(s_queue[1]->data_pcm16, sustain, sizeof sustain)) return "ADPCM predictor and loop offset";
 
+    /* audio_low_notes (mega-perf-10): off keeps the 4 kHz floor, on
+     * plays down to 256 Hz (the DS timer's own minimum is ~255.7 Hz). */
+    if (!NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM8, pcm, FALSE, 0, 5, 2000, 127, 32768, 64) ||
+        s_rate != 4000.0f) return "low notes off: 4 kHz floor unchanged";
+    PbW2_WaveOutSetLowNotes(true);
+    if (!NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM8, pcm, FALSE, 0, 5, 2000, 127, 32768, 64) ||
+        s_rate != 2000.0f) return "low notes on: 2 kHz plays at 2 kHz";
+    if (!NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM8, pcm, FALSE, 0, 5, 200, 127, 32768, 64) ||
+        s_rate != 256.0f) return "low notes on: 256 Hz floor";
+    PbW2_WaveOutSetLowNotes(false);
+
     NNS_SndWaveOutStop(wave);
     if (s_count || NNS_SndWaveOutIsPlaying(wave)) return "stopped wave";
     NNS_SndWaveOutFreeChannel(wave);

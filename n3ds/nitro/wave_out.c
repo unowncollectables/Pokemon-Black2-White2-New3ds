@@ -215,6 +215,20 @@ void WaveOut_Shutdown(void) {
  * The extreme notes lose the top octaves of the source spectrum, but the
  * pitch — what the ear hears as "in tune" — becomes exact, on real
  * hardware and in the emulator alike. */
+/* Lowest NDSP rate (grok/mega-perf-10, setting audio_low_notes,
+ * default off = the old 4 kHz floor). The floor made notes below
+ * 4 kHz play sharp - up to 48 semitones on end_03 and ~20 on
+ * Kyurem's sw_kyurem_01/03 (n3ds/tests/se_rate_clamps.py). The DSP
+ * resamples any rate below 48 kHz; the DS timer's own minimum is
+ * about 256 Hz, which is the floor with the setting on. */
+static volatile bool s_lowNotes;
+void PbW2_WaveOutSetLowNotes(bool on) {
+    s_lowNotes = on;
+}
+static float wave_rate_floor(void) {
+    return s_lowNotes ? 256.0f : 4000.0f;
+}
+
 static float wave_raw_rate(int sampleRate, int speed) {
     return (float)sampleRate * (float)speed / 32768.0f;
 }
@@ -480,7 +494,7 @@ BOOL NNS_SndWaveOutStart(NNSSndWaveOutHandle handle, NNSSndWaveFormat format, co
      * construction raw/decim <= 48000 here. */
     float playRate = rawRate / (float)decim;
     if (playRate > 48000.0f) playRate = 48000.0f;
-    if (playRate < 4000.0f) playRate = 4000.0f;
+    if (playRate < wave_rate_floor()) playRate = wave_rate_floor();
     ndspChnSetRate(waveOut->ndspCh, playRate);
     wave_set_mix(waveOut);
     memset(&waveOut->buf, 0, sizeof waveOut->buf);
@@ -607,7 +621,7 @@ void NNS_SndWaveOutSetSpeed(NNSSndWaveOutHandle handle, int speed) {
      * and play flat — it divides back into range). */
     float playRate = wave_raw_rate(waveOut->sampleRate, speed) / (float)(waveOut->decim > 0 ? waveOut->decim : 1);
     if (playRate > 48000.0f) playRate = 48000.0f;
-    if (playRate < 4000.0f) playRate = 4000.0f;
+    if (playRate < wave_rate_floor()) playRate = wave_rate_floor();
     ndspChnSetRate(waveOut->ndspCh, playRate);
     LightLock_Unlock(&s_waveLock);
 }

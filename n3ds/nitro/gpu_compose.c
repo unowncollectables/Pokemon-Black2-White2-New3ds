@@ -123,6 +123,18 @@ static int alpha_plan(u32 dc, u16 bldcnt) {
     return shown == 2 ? 1 : shown == 4 ? 2 : 3;
 }
 
+/* Windows on the GPU pass (grok/mega-perf-10, setting
+ * gpu_compose_windows, default off): off keeps the window and
+ * obj-window vetoes exactly as before. */
+static bool s_windowsAllowed;
+void PbW2_GpuComposeSetWindows(bool allowed) {
+    if (allowed != __atomic_load_n(&s_windowsAllowed, __ATOMIC_RELAXED))
+        Log_Line("GPUC", "GPU compositor windows: %s (setting gpu_compose_windows, SYSTEM tab)",
+                 allowed ? "on (window and OBJ-window frames compose on the GPU)" : "off");
+    __atomic_store_n(&s_windowsAllowed, allowed, __ATOMIC_RELAXED);
+    __atomic_store_n(&PbW2_GcObjWindowSkip, allowed, __ATOMIC_RELAXED);
+}
+
 static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d) {
     unsigned vetoes = 0;
     u32 dc = reg32(regs, 0);
@@ -134,7 +146,8 @@ static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d
     unsigned bgmode = dc & 7;
     if ((bgmode >= 1 && (bgOn & 8)) || (bgmode >= 2 && (bgOn & 4)) || bgmode == 6) vetoes |= 1u << VETO_BG_MODE;
     if (dc & 0x40000000u) vetoes |= 1u << VETO_EXT_PALETTE;
-    if (dc & 0xe000u) vetoes |= 1u << VETO_WINDOW;
+    bool windows = __atomic_load_n(&s_windowsAllowed, __ATOMIC_RELAXED);
+    if ((dc & 0xe000u) && !windows) vetoes |= 1u << VETO_WINDOW;
     /* A colour effect vetoes only when compose_engine would act on it
      * (grok/mega-perf-7). Its terms: brightness up/down needs a
      * non-zero BLDY factor (layerBrightness / bg0Brightness); alpha
@@ -166,7 +179,7 @@ static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d
             unsigned mode = (a0 >> 10) & 3;
             if (a0 & 0x100) vetoes |= 1u << VETO_OBJ_AFFINE;
             if (mode == 1) vetoes |= 1u << VETO_OBJ_SEMI;
-            else if (mode == 2) vetoes |= 1u << VETO_OBJ_WINDOW;
+            else if (mode == 2 && !windows) vetoes |= 1u << VETO_OBJ_WINDOW;
             else if (mode == 3) vetoes |= 1u << VETO_OBJ_BITMAP;
         }
     }
@@ -231,11 +244,11 @@ static bool s_presentAllowed, s_presentSharpText;
 
 enum {
     WHY_LEVEL, WHY_PRESENT, WHY_BLANK, WHY_ROUTE, WHY_NO3D, WHY_SUBSET, WHY_NOT_TEXT, WHY_FULL, WHY_TEXT,
-    WHY_BLEND, WHY_COUNT,
+    WHY_BLEND, WHY_WINDOW_EDGE, WHY_COUNT,
 };
 static const char *const kWhyNames[WHY_COUNT] = {
     "level", "present", "blank", "bottom-lcd", "no-3d", "subset", "non-text-bg", "atlas-full", "sharp-text",
-    "blend-unavailable",
+    "blend-unavailable", "window-edge",
 };
 static struct {
     unsigned asked, built, why[WHY_COUNT];
@@ -288,6 +301,71 @@ static bool build_fail(unsigned why) {
     return false;
 }
 
+/* One axis of a window rectangle, as apply_window_rect reads it: [a, b)
+ * or, when a > b, [0, b) and [a, limit). */
+static unsigned window_spans(unsigned a, unsigned b, unsigned limit, short spans[2][2]) {
+    unsigned n = 0;
+    if (a == b) return 0;
+    if (a < b) {
+        if (a < limit) spans[n][0] = (short)a, spans[n][1] = (short)(b < limit ? b : limit), ++n;
+    } else {
+        if (b) spans[n][0] = 0, spans[n][1] = (short)(b < limit ? b : limit), ++n;
+        if (a < limit) spans[n][0] = (short)a, spans[n][1] = (short)limit, ++n;
+    }
+    return n;
+}
+
+/* The frame's window regions (rectangles + OBJ-window quads). False
+ * when a region reaches DS column 0 or 255 and its BG0 bit differs from
+ * the outside's: compose samples the wide margins' 3D through the edge
+ * pixel's window, which the GPU pass does not model. */
+static bool build_windows(GcFrame *frame, const u8 *regs, u32 dc, const GcObjScene *objects) {
+    unsigned enabled = (dc >> 13) & 7;
+    frame->windows = enabled != 0;
+    frame->owCount = frame->rectCount = 0;
+    if (!frame->windows) return true;
+    u16 inside = reg16(regs, 0x48), outside = reg16(regs, 0x4a);
+    frame->regionLayers[0] = outside & 0x3f;
+    frame->regionLayers[1] = (outside >> 8) & 0x3f;
+    frame->regionLayers[2] = (inside >> 8) & 0x3f;
+    frame->regionLayers[3] = inside & 0x3f;
+    frame->regionsUsed = 1;
+    bool edge = false;
+    /* compose builds an OBJ window from OAM even with OBJs off; the GPU
+     * pass needs the readable OBJ scene, so no scene means the CPU. */
+    if ((enabled & 4) && !objects) return false;
+    if ((enabled & 4) && objects) {
+        int n = PbW2_GcBuildObjWindow(objects, &frame->atlas, frame->owQuads, GC_WINDOW_OBJ_QUADS);
+        if (n < 0) return false;
+        frame->owCount = (unsigned)n;
+        frame->regionsUsed |= 2;
+        for (int q = 0; q < n; ++q)
+            if (frame->owQuads[q].x <= 0 || frame->owQuads[q].x + 8 > 255) edge = edge || (frame->regionLayers[1] & 1) != (frame->regionLayers[0] & 1);
+    }
+    for (int w = 1; w >= 0; --w) {
+        if (!(enabled & (1u << w))) continue;
+        unsigned region = w ? 2 : 3;
+        frame->regionsUsed |= (u8)(1u << region);
+        u16 h = reg16(regs, 0x40 + 2 * w), v = reg16(regs, 0x44 + 2 * w);
+        short xs[2][2], ys[2][2];
+        unsigned nx = window_spans(h >> 8, h & 255, 256, xs), ny = window_spans(v >> 8, v & 255, 192, ys);
+        for (unsigned iy = 0; iy < ny; ++iy)
+            for (unsigned ix = 0; ix < nx; ++ix) {
+                if (xs[ix][0] >= xs[ix][1] || ys[iy][0] >= ys[iy][1]) continue;
+                frame->rects[frame->rectCount].x0 = xs[ix][0];
+                frame->rects[frame->rectCount].x1 = xs[ix][1];
+                frame->rects[frame->rectCount].y0 = ys[iy][0];
+                frame->rects[frame->rectCount].y1 = ys[iy][1];
+                frame->rects[frame->rectCount].region = (u8)region;
+                ++frame->rectCount;
+                if ((xs[ix][0] == 0 || xs[ix][1] == 256) &&
+                    (frame->regionLayers[region] & 1) != (frame->regionLayers[0] & 1))
+                    edge = true;
+            }
+    }
+    return !edge;
+}
+
 bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     if (PbW2_GpuComposeLevel() != GPUC_DRAW) return false;
     ++s_draw.asked;
@@ -313,6 +391,8 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     unsigned second = (bldcnt >> 8) & 0x3f;
     frame->blend = blendBg > 0;
     frame->runCount = 0;
+    frame->eva = frame->evb = 0;
+    frame->backdropSecond = frame->bg0Second = 0;
     if (frame->blend) {
         u16 alpha = reg16(regs, 0x52);
         unsigned eva = alpha & 31, evb = (alpha >> 8) & 31;
@@ -341,6 +421,7 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
                 frame->runs[frame->runCount].count = (u16)n;
                 frame->runs[frame->runCount].second = (second >> bg) & 1;
                 frame->runs[frame->runCount].first = bg == blendBg;
+                frame->runs[frame->runCount].layer = (u8)(1u << bg);
                 ++frame->runCount;
             }
             frame->count += (unsigned)n;
@@ -354,11 +435,13 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
                 frame->runs[frame->runCount].count = (u16)n;
                 frame->runs[frame->runCount].second = (second >> 4) & 1;
                 frame->runs[frame->runCount].first = 0;
+                frame->runs[frame->runCount].layer = 0x10;
                 ++frame->runCount;
             }
             frame->count += (unsigned)n;
         }
     }
+    if (!build_windows(frame, regs, dc, haveObjs ? &objects : NULL)) return build_fail(WHY_WINDOW_EDGE);
     const u16 *palette = (const u16 *)PbW2_VramMap((void *)HW_BG_PLTT);
     u16 c = palette[0];
     frame->backdrop = (u16)(((c & 31) << 11) | (((c >> 5) & 31) << 6) | ((c >> 10) & 31));
