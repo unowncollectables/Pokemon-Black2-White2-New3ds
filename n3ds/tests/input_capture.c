@@ -4,6 +4,7 @@
 
 #include <3ds.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
 static u32 s_held, s_down;
 static circlePosition s_circle;
@@ -61,49 +62,56 @@ static void toggle_lcd_fit(void) {
     Settings_Handle(KEY_B, KEY_B);
 }
 
-static const char *check_preferences(void) {
-    const char *path = "sdmc:/display-prefs-test.cfg";
-    const char *pending = "sdmc:/display-prefs-test.cfg.tmp";
-    remove(path);
-    remove(pending);
-    Settings_Init(path);
-    if (Settings_DisplayFlags()) return "missing file uses the defaults";
-    FILE *file = fopen(path, "rb");
+/* Settings persistence (config.txt store, Settings_Init takes the SD
+ * directory): a toggle is committed when
+ * the menu closes, a second toggle restores the old value, and the
+ * retired display.cfg (or its staged .tmp, which wins) migrates once
+ * into an empty store; a truncated display.cfg is ignored. */
+static void write_text(const char *path, const char *text) {
+    FILE *file = fopen(path, "wb");
     if (file) {
+        fputs(text, file);
         fclose(file);
-        return "launch created a preferences file";
     }
+}
 
-    Settings_Handle(KEY_Y, KEY_L | KEY_R | KEY_Y);
-    Settings_Handle(KEY_A, KEY_A);
-    if (!Settings_Open()) return "preferences menu stays open after a toggle";
-    /* Settings are applied and saved when the menu closes (one write per
-     * visit, "settings applied on close"), not on every toggle. */
-    Settings_Handle(KEY_B, KEY_B);
-    Settings_Init(path);
-    if (Settings_DisplayFlags() != DISPLAY_LCD_FIT) return "selection is saved when the menu closes";
+static const char *check_preferences(void) {
+    const char *dir = "sdmc:/prefs-test";
+    const char *cfg = "sdmc:/prefs-test/config.txt";
+    const char *old = "sdmc:/prefs-test/display.cfg";
+    const char *staged = "sdmc:/prefs-test/display.cfg.tmp";
+    mkdir(dir, 0777);
+    remove(cfg);
+    remove(old);
+    remove(staged);
+    Settings_Init(dir);
+    const uint32_t defaults = Settings_DisplayFlags();
+    /* (Launch may write config.txt once: Settings_Init seeds the
+     * stereo_2d default into an empty store.) */
+
     toggle_lcd_fit();
-    Settings_Init(path);
-    if (Settings_DisplayFlags()) return "a new selection replaces old settings";
+    if (Settings_Open()) return "B closes the menu";
+    Settings_Init(dir);
+    if (Settings_DisplayFlags() != (defaults ^ DISPLAY_LCD_FIT)) return "selection is saved when the menu closes";
+    toggle_lcd_fit();
+    Settings_Init(dir);
+    if (Settings_DisplayFlags() != defaults) return "a new selection replaces old settings";
 
-    file = fopen(pending, "wb");
-    if (!file) return "open staged preferences";
-    fputs("PBW2-DISPLAY 1\n84\n", file);
-    if (fclose(file)) return "close staged preferences";
-    Settings_Init(path);
-    if (Settings_DisplayFlags() != DISPLAY_SHARP_PIXELS) return "complete staged preferences supersede the old file";
-    remove(path);
-    Settings_Init(path);
-    if (Settings_DisplayFlags() != DISPLAY_SHARP_PIXELS) return "recover staged data and mask unknown flags";
-    remove(pending);
+    remove(cfg);
+    write_text(old, "PBW2-DISPLAY 1\n00\n");
+    write_text(staged, "PBW2-DISPLAY 1\n84\n");
+    Settings_Init(dir);
+    uint32_t flags = Settings_DisplayFlags();
+    if (!(flags & DISPLAY_SHARP_PIXELS) || (flags & (DISPLAY_LCD_FIT | DISPLAY_TOP_FIT)))
+        return "staged display.cfg migrates into the store";
+    remove(staged);
 
-    file = fopen(path, "wb");
-    if (!file) return "open truncated preferences";
-    fputs("PBW2-DISPLAY 1\n0", file);
-    if (fclose(file)) return "close truncated preferences";
-    Settings_Init(path);
-    if (Settings_DisplayFlags()) return "truncated data uses defaults";
-    remove(path);
+    remove(cfg);
+    write_text(old, "PBW2-DISPLAY 1\n0");
+    Settings_Init(dir);
+    if (Settings_DisplayFlags() != defaults) return "truncated display.cfg uses defaults";
+    remove(old);
+    remove(cfg);
     return NULL;
 }
 
