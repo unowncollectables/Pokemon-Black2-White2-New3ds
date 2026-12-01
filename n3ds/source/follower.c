@@ -703,14 +703,26 @@ static int PbW2_FollowerLoadNative(u16 species, u8 form, u8 sex) {
     return ok;
 }
 
+unsigned PbW2_FollowerEffectiveSlot(const PbW2FollowerFeed *feed) {
+    unsigned lead = feed->leadSlot;
+    int want = PbW2_ConfigGetInt("follower_slot", 0);
+    if (want >= 1 && want <= (int)PBW2_FOLLOWER_PARTY_SLOTS) {
+        unsigned i = (unsigned)(want - 1);
+        const PbW2FollowerPartySlot *s = &feed->party[i];
+        if (s->present && !s->egg && s->hp != 0) return i;
+    }
+    return lead;
+}
+
 /* Resolve the feed's lead identity to a registered strip, on change
  * only. Returns 1 when a sprite is ready to draw. */
 static int follower_resolve_sprite(const PbW2FollowerFeed *feed) {
-    if (feed->leadSlot >= PBW2_FOLLOWER_PARTY_SLOTS) {
+    unsigned slot = PbW2_FollowerEffectiveSlot(feed);
+    if (slot >= PBW2_FOLLOWER_PARTY_SLOTS) {
         s_fol.loaded = 0;
         return 0;
     }
-    const PbW2FollowerPartySlot *lead = &feed->party[feed->leadSlot];
+    const PbW2FollowerPartySlot *lead = &feed->party[slot];
     if (!lead->present || lead->egg || lead->hp == 0) {
         s_fol.loaded = 0;
         return 0;
@@ -885,8 +897,9 @@ void PbW2_FollowerDraw(void) {
      * next talk is the healed reaction, and the respawn below pops
      * with a happy emote -- the Pokemon Center moment. */
     {
+        unsigned slot = PbW2_FollowerEffectiveSlot(feed);
         const PbW2FollowerPartySlot *lead =
-            feed->leadSlot < PBW2_FOLLOWER_PARTY_SLOTS ? &feed->party[feed->leadSlot] : NULL;
+            slot < PBW2_FOLLOWER_PARTY_SLOTS ? &feed->party[slot] : NULL;
         if (lead && lead->present) {
             if (s_fol.seenValid && lead->species == s_fol.seenSpecies &&
                 (s_fol.seenHp < s_fol.seenMaxHp || s_fol.seenStatus != 0) &&

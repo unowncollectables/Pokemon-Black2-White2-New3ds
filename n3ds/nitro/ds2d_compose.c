@@ -1817,8 +1817,15 @@ void PbW2_ComposeSubScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u32
     }
 }
 
+/* Weak so test-g3 (no celebrate.c) still links. The game build
+ * provides Celeb_DrawRgb565. Particles go on the 256x192 DS picture
+ * before wide layouts, so both eyes and the wide centre keep them. */
+void Celeb_DrawRgb565(u16 *img, int width, int height, int eye) __attribute__((weak));
+
 void PbW2_ComposeFinishWide(u16 *top_rgb565, u16 *bottom_rgb565) {
     int main_upper = s_frameMainUpper;
+    if (top_rgb565 && Celeb_DrawRgb565)
+        Celeb_DrawRgb565(top_rgb565, 256, 192, s_eyeShiftSetting);
     apply_wide_layouts(main_upper, main_upper ? top_rgb565 : bottom_rgb565,
                        main_upper ? bottom_rgb565 : top_rgb565);
 }
