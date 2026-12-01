@@ -28,3 +28,6 @@ void PbW2_ConfigSetInt(const char *key, int value);
 void PbW2_ConfigSetBool(const char *key, bool value);
 bool PbW2_ConfigHas(const char *key);
 unsigned PbW2_ConfigFileReads(void);
+/* Copy the raw string value of a key (e.g. birthdays=10-27,03-14).
+ * Returns true if the key is in the file. Does not log the value. */
+bool PbW2_ConfigGetStr(const char *key, char *out, int outN);

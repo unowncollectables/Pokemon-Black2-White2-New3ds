@@ -625,7 +625,13 @@ void GxShim_Present(uint32_t flags) {
                 PbW2_G3ReplaySetArmed(wantStereo);
                 Log_Line("GX", "stereo %s", wantStereo ? "on" : "off");
             }
-            int eyeShift = s_stereoOn ? (int)(6.0f * slider + 0.5f) : 0;
+            /* stereo_strength: 0=1X (unchanged), 1=1.5X, 2=2X. Off/0
+             * keeps the historical 6-pixel shift. */
+            int strength = PbW2_ConfigGetInt("stereo_strength", 0);
+            if (strength < 0) strength = 0;
+            if (strength > 2) strength = 2;
+            float mul = strength == 2 ? 2.0f : strength == 1 ? 1.5f : 1.0f;
+            int eyeShift = s_stereoOn ? (int)(6.0f * slider * mul + 0.5f) : 0;
             /* The parallax transform samples its sd from this
              * present-written value every frame (0 while stereo is
              * off, which keeps the flat path untouched). */

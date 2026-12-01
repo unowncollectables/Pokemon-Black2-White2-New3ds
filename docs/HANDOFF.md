@@ -4,6 +4,49 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Pack A — look and feel (branch grok/qol-pack-a)
+
+Ported from SoulSilver, all in-game Settings, no merge. Base is main
+(72b97ca57c, after #52). Soft reset, overlays, Battle Y, hunt, Mobile
+PC, quick menu, Tap to Fly, Day-Care and roamers are later packs.
+Wide PC / Pokédex / summary / party / HP-box tables and compositor
+stereo / remaining blends are deferred: no `[WIDE]` survey evidence
+for those overlays, and no hardware go-ahead after the #50/#51
+compose freeze.
+
+Settings (LOOK / PLAY):
+
+- `stereo_strength` (LOOK, 1X / 1.5X / 2X, default 1X = unchanged):
+  multiplies the 3D-slider eye shift (historical 6 px at full slide).
+  The slider still has to be up.
+- `sharp_menu_text` (LOOK, default ON): documents the existing native
+  Settings glyph path. Off forces the stretched 8x8 fallback.
+- `follower_slot` (PLAY, LEAD / 1–6, default LEAD): which party member
+  follows. Empty, egg, or fainted slots fall back to the published
+  lead. Port-layer only; the feed is not written.
+- `celebrations` (PLAY, default OFF): holiday and birthday particles
+  on the overworld only (feed `valid` and not `scriptOwnsField`).
+  Public holidays: Jan 1, Feb 14, Mar 17, Jul 1, Oct 31, Dec 25.
+  Birthday dates are `birthdays=MM-DD,...` in config.txt (up to 32);
+  the log records a count, never the dates. `celeb_test=1..7` in
+  config.txt forces an effect for hardware checks. Credit:
+  [THIRD_PARTY.md](../THIRD_PARTY.md). Hook is a weak
+  `Celeb_DrawRgb565` on the 256x192 picture inside
+  `PbW2_ComposeFinishWide` (both eyes, before wide layouts). test-g3
+  does not link celebrate.c.
+
+Screenshot dump is a chord, not a row: L+R+X+Y (Settings closed)
+writes `shot_top.bmp`, `shot_top_right.bmp` (if the right eye exists)
+and `shot_bottom.bmp` to the game SD directory, overwriting, and
+swallows the chord so it cannot open Settings. The log records a
+count, no dates.
+
+Hardware to try: 3D slider at 1X vs 2X; Settings text ON vs OFF;
+follower LEAD vs a later slot (and an empty slot falling back);
+celebrations off vs `celeb_test=7` snow on the field, not in a menu
+or battle; L+R+X+Y BMPs on the SD card; confirm L+R+Y still opens
+Settings and the game is unchanged with every new row at default.
+
 ## Library and game-code optimisation (default on, awaiting hardware playtest)
 
 GPU 2D compositor: stage 0 only (setting `gpu_compose`, SYSTEM tab,

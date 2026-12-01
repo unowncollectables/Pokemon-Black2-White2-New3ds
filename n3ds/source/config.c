@@ -31,6 +31,10 @@ static const struct {
     { "gx_fast", 1 },
     { "zlzr_mode", 0 },
     { "cstick_mode", 0 },
+    { "stereo_strength", 0 },
+    { "sharp_menu_text", 1 },
+    { "follower_slot", 0 },
+    { "celebrations", 0 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };
@@ -199,4 +203,12 @@ void PbW2_ConfigSetBool(const char *key, bool value) {
 
 unsigned PbW2_ConfigFileReads(void) {
     return s_fileReads;
+}
+
+bool PbW2_ConfigGetStr(const char *key, char *out, int outN) {
+    if (outN > 0) out[0] = 0;
+    const char *text = find_value(key);
+    if (!text || outN <= 0) return text != NULL;
+    snprintf(out, (size_t)outN, "%s", text);
+    return true;
 }
