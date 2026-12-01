@@ -80,7 +80,7 @@ static int s_posSlot = -1;
 /* Deferred submission (g3_intercept.h): false whenever s_clip, the
  * texture or the vector matrix may differ from the copy last recorded. */
 static bool s_mtxSent;
-static void defer_apply(void);
+static void defer_init(void);
 
 static void clip_cache_invalidate(void) {
     if (++s_clipEpoch == 0) {
@@ -184,7 +184,7 @@ void PbW2_G3InterceptInit(void) {
     PbW2_G3RasterReset();
     PbW2_G3ReplayInit();
     calibrate_sample_bias();
-    defer_apply();
+    defer_init();
 }
 
 /* Battle draw detail counters (btl_prof.h). Game thread only. */
@@ -294,19 +294,41 @@ static void box_test(const u32 *params) {
  *
  * The queue is a flat array of u32 records, each a header word
  * (kind | opcode << 8 | words << 16) and its payload:
- *   DEFER_CMD     a raster command's arguments, as PbW2_G3Command got them
- *   DEFER_MTX     the clip, texture and vector matrices (48 words)
- *   DEFER_VRAMCNT VRAMCNT A-G (2 words)
- *   DEFER_REGS    PbW2_G3FrameRegs (start_frame's inputs)
+ *   DEFER_CMD      a raster command's arguments, as PbW2_G3Command got them
+ *   DEFER_MTX      the clip, texture and vector matrices (48 words)
+ *   DEFER_VRAMCNT  VRAMCNT A-G (2 words)
+ *   DEFER_REGS     PbW2_G3FrameRegs (start_frame's inputs)
+ *   DEFER_SWAPMODE PbW2_G3RasterDeferSwap(true), no payload
+ *   DEFER_SWAP     SWAP_BUFFERS: its parameter and the capture bit (2 words)
  * A drain replays the records in order into PbW2_G3RasterCommand with
  * the matrices from the last DEFER_MTX, then hands the raster back to
  * the live registers. The records are what the direct path would have
  * passed or read at the same point in the stream, so the raster's
  * output is unchanged; test-g3 runs its whole suite this way too
- * (test-g3-defer). Game thread only in mode 1. */
-enum { DEFER_CMD, DEFER_MTX, DEFER_VRAMCNT, DEFER_REGS, DEFER_WRAP };
+ * (test-g3-defer). Game thread only in mode 1.
+ *
+ * The frame's swap. The main loop opens a swap window with
+ * PbW2_G3RasterDeferSwap(true) before GFL_G3DSysCheckSwapBuffers and
+ * closes it with DeferSwap(false) after the VBlank wait, where a held
+ * GPU swap publishes. Inside the window both the DeferSwap(true) and
+ * the SWAP_BUFFERS are recorded instead of drained, so the runner
+ * finishes the frame while the game thread waits for the VBlank, and
+ * the game thread waits for the runner only when the window closes
+ * (Run 47: the drain at the swap cost 2-3 ms of every frame). A swap
+ * the raster would have published at once (not a held GPU swap)
+ * publishes on the game thread at its next drain, since publish_swap
+ * draws with citro3d. Capture frames and stereo replay frames keep the
+ * synchronous swap. */
+enum { DEFER_CMD, DEFER_MTX, DEFER_VRAMCNT, DEFER_REGS, DEFER_SWAPMODE, DEFER_SWAP, DEFER_WRAP };
 enum { DEFER_WORDS = 1u << 18, DEFER_MASK = DEFER_WORDS - 1 }; /* 1 MiB: several frames of field geometry */
 enum { DEFER_REGS_WORDS = (sizeof(PbW2_G3FrameRegs) + 3) / 4 };
+/* Mode 2 hands records to the worker in batches of this many words,
+ * not one at a time: one release store and at most one wake per batch
+ * instead of per command (Run 47: about 13,000 records a frame). */
+enum { DEFER_BATCH = 512 };
+/* Polls of an empty queue before the worker sleeps (about 50 us), so
+ * the next batch rarely needs a wake. */
+enum { DEFER_SPIN = 4000 };
 #ifndef PBW2_G3_DEFER_DEFAULT
 #define PBW2_G3_DEFER_DEFAULT 0
 #endif
@@ -315,9 +337,10 @@ static u32 *s_deferQueue;
 /* A single-producer ring. s_qHead and s_qTail count words ever written
  * and run (a record's position is its count & DEFER_MASK; a DEFER_WRAP
  * header pads to the end of the array). The game thread writes records
- * and publishes s_qHead with release; the runner (the worker in mode 2,
- * the game thread itself in mode 1) runs them and publishes s_qTail. */
-static u32 s_qHead, s_qTail;
+ * and advances s_qHead; in mode 2 it publishes s_qHead to s_qPub with
+ * release, a batch at a time. The runner (the worker in mode 2, the
+ * game thread itself in mode 1) runs them and publishes s_qTail. */
+static u32 s_qHead, s_qPub, s_qTail;
 static bool s_deferDraining;
 /* Records went out since the last drain, so the raster may still be
  * reading recorded registers instead of the live ones. */
@@ -325,20 +348,33 @@ static bool s_deferDirty;
 static bool s_deferVramSent, s_deferRegsSent;
 static u8 s_deferVramcnt[7];
 static PbW2_G3FrameRegs s_deferRegs;
-/* A swap the raster is holding (DeferSwap): it publishes at the next
- * BEGIN or SWAP, which then run directly so citro3d stays on this thread. */
+/* The raster may hold a swap (a held GPU swap, or a recorded swap
+ * waiting for the game thread to publish it): the next BEGIN or SWAP
+ * drains and runs directly, so citro3d stays on this thread. Exact
+ * after every drain, and set when a swap is recorded. */
 static bool s_deferSwapHeld;
+/* Between DeferSwap(true) and DeferSwap(false) (game thread). */
+static bool s_deferSwapWindow;
+/* Why the game thread waited for the runner. */
+enum { DRAIN_RASTER, DRAIN_FRAME, DRAIN_SWAP, DRAIN_BEGIN, DRAIN_FULL, DRAIN_REASONS };
 static struct {
-    unsigned records, drains, full;
-    u64 waitTicks;
+    unsigned records, swapsQueued;
+    unsigned drains[DRAIN_REASONS];
+    u64 waitTicks[DRAIN_REASONS];
 } s_deferStats;
+/* Microseconds the worker spent running records (it adds, the game
+ * thread reads and clears at the log line). */
+static u32 s_deferBusyUs;
 /* The runner's matrices: the last DEFER_MTX it ran. */
 static MtxFx44 s_runClip, s_runTexture, s_runVector;
 /* Mode 2: the worker, its wake event and its asleep flag. */
 static Worker *s_deferWorker;
 static Handle s_deferEvent;
 static u32 s_deferSleep;
-static __thread bool t_deferWorker;
+/* This thread is running records: the worker, or the game thread in a
+ * mode 1 run. Raster calls made from a record must not drain or
+ * record again. */
+static __thread bool t_deferRunning;
 
 void PbW2_G3SetDeferMode(int mode) {
     if (mode < 0 || mode > 2) mode = 0;
@@ -353,6 +389,8 @@ int PbW2_G3DeferMode(void) {
 /* Run records up to head (the runner only). */
 static void defer_run_until(u32 head) {
     u32 tail = s_qTail;
+    bool wasRunning = t_deferRunning;
+    t_deferRunning = true;
     while (tail != head) {
         u32 pos = tail & DEFER_MASK;
         u32 header = s_deferQueue[pos];
@@ -376,6 +414,12 @@ static void defer_run_until(u32 head) {
             PbW2_G3RasterUseFrameRegs(&regs);
             break;
         }
+        case DEFER_SWAPMODE:
+            PbW2_G3RasterDeferSwap(true);
+            break;
+        case DEFER_SWAP:
+            PbW2_G3RasterQueuedSwap(payload[0], payload[1] != 0);
+            break;
         case DEFER_WRAP:
             words = DEFER_WORDS - pos - 1;
             break;
@@ -383,24 +427,33 @@ static void defer_run_until(u32 head) {
         tail += 1 + words;
         __atomic_store_n(&s_qTail, tail, __ATOMIC_RELEASE);
     }
+    t_deferRunning = wasRunning;
 }
 
-static void defer_wake(void) {
-    if (__atomic_exchange_n(&s_deferSleep, 0, __ATOMIC_SEQ_CST)) svcSignalEvent(s_deferEvent);
+/* Mode 2: hand everything recorded so far to the worker, and wake it
+ * if it sleeps. The SEQ_CST pair (s_qPub here, s_deferSleep in the
+ * worker) means either the worker sees the new head before it sleeps
+ * or this sees its sleep flag. */
+static void defer_flush(void) {
+    if (s_qPub == s_qHead) return;
+    __atomic_store_n(&s_qPub, s_qHead, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_deferSleep, __ATOMIC_SEQ_CST) && __atomic_exchange_n(&s_deferSleep, 0, __ATOMIC_SEQ_CST))
+        svcSignalEvent(s_deferEvent);
 }
 
-/* Game thread: until the runner has run everything published. */
-static void defer_wait_empty(void) {
+/* Game thread: until the runner has run everything recorded. Returns
+ * the ticks it waited. */
+static u64 defer_wait_empty(void) {
     u32 head = s_qHead;
     if (s_defer != 2) {
         defer_run_until(head);
-        return;
+        return 0;
     }
-    if (__atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE) == head) return;
+    defer_flush();
+    if (__atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE) == head) return 0;
     u64 start = svcGetSystemTick();
     bool warned = false;
     unsigned spins = 0;
-    defer_wake();
     while (__atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE) != head) {
         if (++spins < 2000) {
             __asm__ volatile("yield");
@@ -408,27 +461,35 @@ static void defer_wait_empty(void) {
         }
         spins = 0;
         svcSleepThread(20000);
-        defer_wake();
+        if (__atomic_exchange_n(&s_deferSleep, 0, __ATOMIC_SEQ_CST)) svcSignalEvent(s_deferEvent);
         if (!warned && svcGetSystemTick() - start > 2ull * 268111856u) {
             warned = true;
             Log_Error("G3THR", "worker has not finished the queue in 2 s (%u words left); still waiting",
                       head - __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE));
         }
     }
-    s_deferStats.waitTicks += svcGetSystemTick() - start;
+    return svcGetSystemTick() - start;
 }
 
-void PbW2_G3DeferDrain(void) {
-    if (t_deferWorker || s_deferDraining || !s_deferDirty) return;
+static void defer_drain(unsigned reason) {
+    if (t_deferRunning || s_deferDraining || !s_deferDirty) return;
     s_deferDraining = true;
-    ++s_deferStats.drains;
-    defer_wait_empty();
+    ++s_deferStats.drains[reason];
+    s_deferStats.waitTicks[reason] += defer_wait_empty();
     PbW2_G3RasterUseVramcnt(NULL);
     PbW2_G3RasterUseFrameRegs(NULL);
+    /* A recorded swap that would have published at its SWAP_BUFFERS
+     * publishes now, on this thread, before whatever drained. */
+    PbW2_G3RasterPublishQueuedSwap();
+    s_deferSwapHeld = PbW2_G3RasterSwapPending();
     /* The next record starts from nothing: resend every input. */
     s_mtxSent = s_deferVramSent = s_deferRegsSent = false;
     s_deferDirty = false;
     s_deferDraining = false;
+}
+
+void PbW2_G3DeferDrain(void) {
+    defer_drain(DRAIN_RASTER);
 }
 
 /* Space for one record of 1 + words, contiguous. A full queue waits
@@ -439,8 +500,8 @@ static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words) {
     u32 pos = s_qHead & DEFER_MASK;
     u32 pad = pos + need > DEFER_WORDS ? DEFER_WORDS - pos : 0;
     if (DEFER_WORDS - (s_qHead - __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE)) < pad + need) {
-        ++s_deferStats.full;
-        defer_wait_empty();
+        ++s_deferStats.drains[DRAIN_FULL];
+        s_deferStats.waitTicks[DRAIN_FULL] += defer_wait_empty();
     }
     if (pad) {
         s_deferQueue[pos] = DEFER_WRAP;
@@ -453,15 +514,10 @@ static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words) {
     return record + 1;
 }
 
-/* Publish the record defer_reserve gave out. */
+/* Publish the record defer_reserve gave out (mode 2: a batch at a time). */
 static void defer_publish(unsigned words) {
-    u32 head = s_qHead + 1 + words;
-    if (s_defer == 2) {
-        __atomic_store_n(&s_qHead, head, __ATOMIC_SEQ_CST);
-        defer_wake();
-    } else {
-        s_qHead = head;
-    }
+    s_qHead += 1 + words;
+    if (s_defer == 2 && s_qHead - s_qPub >= DEFER_BATCH) defer_flush();
 }
 
 /* Inputs the next raster command will read, recorded only when they
@@ -503,13 +559,47 @@ static void defer_inputs(u32 opcode) {
     }
 }
 
+bool PbW2_G3DeferSwapWindow(bool enabled) {
+    if (t_deferRunning) return false; /* the runner, running DEFER_SWAPMODE */
+    if (!enabled) {
+        /* The window closes: everything recorded runs, then the raster
+         * publishes a held swap (the caller). */
+        s_deferSwapWindow = false;
+        defer_drain(DRAIN_FRAME);
+        return false;
+    }
+    s_deferSwapWindow = s_defer != 0;
+    if (!s_deferSwapWindow) return false;
+    defer_reserve(DEFER_SWAPMODE, 0, 0);
+    defer_publish(0);
+    return true;
+}
+
+/* SWAP_BUFFERS inside the swap window, recorded. Not with a swap
+ * already held (publishing it needs this thread), a capture (the
+ * raster reads its result back at the swap) or stereo replay (the
+ * replay of the closed frame runs right after the swap). */
+static bool defer_queue_swap(const u32 *p) {
+    bool capture = (reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK) != 0;
+    if (!s_deferSwapWindow || s_deferSwapHeld || capture || s_recActive) return false;
+    u32 *out = defer_reserve(DEFER_SWAP, 0x50, 2);
+    out[0] = p[0];
+    out[1] = capture;
+    defer_publish(2);
+    if (s_defer == 2) defer_flush();
+    s_deferSwapHeld = true;
+    ++s_deferStats.swapsQueued;
+    return true;
+}
+
 static void defer_command(u32 opcode, const u32 *p) {
     bool swap = opcode == 0x50;
+    if (swap && defer_queue_swap(p)) return;
     if (swap || (s_deferSwapHeld && opcode == G3OP_BEGIN)) {
         /* The swap, and a BEGIN that publishes a held swap, run on
          * this thread after the queue: publish_swap draws with citro3d
          * and reads the live registers, as it always has. */
-        PbW2_G3DeferDrain();
+        defer_drain(swap ? DRAIN_SWAP : DRAIN_BEGIN);
         PbW2_G3RasterCommand(opcode, p, &s_clip, &s_matrix[GX_MTXMODE_TEXTURE],
                             &s_matrix[GX_MTXMODE_POSITION_VECTOR]);
         s_deferSwapHeld = PbW2_G3RasterSwapPending();
@@ -523,19 +613,28 @@ static void defer_command(u32 opcode, const u32 *p) {
     ++s_deferStats.records;
 }
 
-/* Mode 2's worker: runs whatever is published, and sleeps on the wake
- * event (50 ms at most, so Workers_Shutdown's run flag is seen). */
+/* Mode 2's worker: runs whatever is published, polls an empty queue a
+ * little, then sleeps on the wake event (50 ms at most, so
+ * Workers_Shutdown's run flag is seen). */
 static void defer_worker_main(void *arg) {
     Worker *worker = arg;
-    t_deferWorker = true;
+    unsigned idle = 0;
     while (Worker_Run(worker)) {
-        u32 head = __atomic_load_n(&s_qHead, __ATOMIC_ACQUIRE);
+        u32 head = __atomic_load_n(&s_qPub, __ATOMIC_ACQUIRE);
         if (head != s_qTail) {
+            u64 start = svcGetSystemTick();
             defer_run_until(head);
+            __atomic_fetch_add(&s_deferBusyUs, (u32)((svcGetSystemTick() - start) / 268u), __ATOMIC_RELAXED);
+            idle = 0;
             continue;
         }
+        if (++idle < DEFER_SPIN) {
+            __asm__ volatile("yield");
+            continue;
+        }
+        idle = 0;
         __atomic_store_n(&s_deferSleep, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&s_qHead, __ATOMIC_SEQ_CST) != s_qTail) {
+        if (__atomic_load_n(&s_qPub, __ATOMIC_SEQ_CST) != s_qTail) {
             __atomic_store_n(&s_deferSleep, 0, __ATOMIC_SEQ_CST);
             continue;
         }
@@ -560,7 +659,7 @@ static bool defer_start_worker(void) {
 static void defer_apply(void) {
     int want = __atomic_load_n(&s_deferWant, __ATOMIC_RELAXED);
     if (want != s_defer) {
-        PbW2_G3DeferDrain();
+        defer_drain(DRAIN_RASTER);
         if (want && !s_deferQueue) {
             s_deferQueue = malloc(DEFER_WORDS * sizeof(u32));
             if (!s_deferQueue) {
@@ -575,6 +674,7 @@ static void defer_apply(void) {
         }
         __atomic_store_n(&s_deferWant, want, __ATOMIC_RELAXED);
         s_defer = want;
+        s_qPub = s_qHead;
         s_mtxSent = s_deferVramSent = s_deferRegsSent = false;
         s_deferSwapHeld = PbW2_G3RasterSwapPending();
         static const char *const names[] = {"direct", "deferred on the game thread", "on the g3 worker, core 2"};
@@ -582,14 +682,35 @@ static void defer_apply(void) {
     }
 }
 
-/* At every swap: apply a mode change, and log the queue's use. */
+/* PbW2_G3InterceptInit: the raster was just reset (and drained), so no
+ * swap is held and the window is closed. */
+static void defer_init(void) {
+    s_deferSwapWindow = false;
+    s_deferSwapHeld = PbW2_G3RasterSwapPending();
+    defer_apply();
+}
+
+static unsigned defer_us(u64 ticks) {
+    return (unsigned)(ticks * 1000000ull / 268111856u);
+}
+
+/* At every swap: apply a mode change, and log the queue's use. The
+ * waits are by reason: frame (the swap window closing after the
+ * VBlank wait), swap and begin (a synchronous swap), raster (any
+ * other raster call) and full (no room in the queue). */
 static void defer_frame_end(void) {
     defer_apply();
     static unsigned frames;
     if (s_defer && ++frames >= 600) {
-        Log_Line("G3THR", "%u frames: %u commands deferred, %u drains (%llu us waiting), %u full-queue waits",
-                 frames, s_deferStats.records, s_deferStats.drains,
-                 (unsigned long long)(s_deferStats.waitTicks * 1000000ull / 268111856u), s_deferStats.full);
+        const unsigned *n = s_deferStats.drains;
+        const u64 *t = s_deferStats.waitTicks;
+        Log_Line("G3THR",
+                 "%u frames: %u commands deferred, %u swaps queued; waits frame %u (%u us) swap %u (%u us) "
+                 "begin %u (%u us) raster %u (%u us) full %u (%u us); worker busy %u us",
+                 frames, s_deferStats.records, s_deferStats.swapsQueued, n[DRAIN_FRAME], defer_us(t[DRAIN_FRAME]),
+                 n[DRAIN_SWAP], defer_us(t[DRAIN_SWAP]), n[DRAIN_BEGIN], defer_us(t[DRAIN_BEGIN]), n[DRAIN_RASTER],
+                 defer_us(t[DRAIN_RASTER]), n[DRAIN_FULL], defer_us(t[DRAIN_FULL]),
+                 __atomic_exchange_n(&s_deferBusyUs, 0, __ATOMIC_RELAXED));
         frames = 0;
         memset(&s_deferStats, 0, sizeof s_deferStats);
     }
