@@ -13,6 +13,8 @@
 #include "save_shim.h"
 #include "settings.h"
 #include "soft_reset.h"
+#include "companion.h"
+#include "hunt.h"
 #include "speedcheck.h"
 #ifdef PBW2_GPU_GEOMETRY
 #include "g3_pica.h"
@@ -158,6 +160,7 @@ void PbW2_RequestSoftReset(uint32_t param) {
         return;
     }
     Log_Line("3DS", "soft reset requested (param %u)", param);
+    PbW2_HuntSoftReset();
     Log_Flush();
 }
 
@@ -435,6 +438,7 @@ int main(int argc, char **argv) {
     aptHook(&s_aptCookie, apt_hook, NULL);
     Save_Init();
     Settings_Init(PBW2_SD_DIR);
+    Companion_Init();
     /* Measure the 804 MHz speed-up main asked for above (the log line
      * only ever said "requested"); config is live from Settings_Init. */
     PbW2_SpeedCheck();
@@ -518,6 +522,9 @@ int main(int argc, char **argv) {
          * owns the top-left, so they never overlap). */
         if ((flags & PBW2_SCREEN_TOP) && !Settings_Open() && PbW2_GameHasPresented()) {
             PbW2_FollowerTalkOverlay();
+        }
+        if ((flags & PBW2_SCREEN_TOP) && !Settings_Open() && PbW2_GameHasPresented()) {
+            Companion_Draw();
         }
         u64 flushStart = svcGetSystemTick();
 #endif

@@ -3,6 +3,9 @@
 
 #include "log.h"
 #include "settings.h"
+#if defined(PBW2_LINK_GAME)
+#include "companion.h"
+#endif
 
 #include <3ds.h>
 #include <stdio.h>
@@ -129,6 +132,13 @@ void Input_Scan(void) {
         s_circleBlocked |= s_circleDirections != 0;
         s_cstickBlocked |= s_cstickDirections != 0;
     }
+#if defined(PBW2_LINK_GAME)
+    else if (Companion_Handle(s_down, s_held)) {
+        s_blocked |= s_held;
+        s_circleBlocked |= s_circleDirections != 0;
+        s_cstickBlocked |= s_cstickDirections != 0;
+    }
+#endif
 
     if (!s_irrst) {
         return;
