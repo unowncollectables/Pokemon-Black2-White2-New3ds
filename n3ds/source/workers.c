@@ -27,6 +27,10 @@ static Worker s_workers[PBW2_WORKER_MAX];
 static int s_count;
 
 bool Workers_Start(const char *name, ThreadFunc fn, int prio, int core, Worker **out) {
+    return Workers_StartStack(name, fn, prio, core, 32 * 1024, out);
+}
+
+bool Workers_StartStack(const char *name, ThreadFunc fn, int prio, int core, size_t stack, Worker **out) {
     if (s_count >= PBW2_WORKER_MAX || s_count + 1 >= PBW2_THREAD_BUDGET) {
         Log_Line("3DS", "refused worker %s (budget %d)", name, PBW2_THREAD_BUDGET);
         return false;
@@ -35,11 +39,11 @@ bool Workers_Start(const char *name, ThreadFunc fn, int prio, int core, Worker *
     worker->run = true;
     worker->name = name;
     worker->core = core;
-    worker->thread = threadCreate(fn, worker, 32 * 1024, prio, core, false);
+    worker->thread = threadCreate(fn, worker, stack, prio, core, false);
     if (!worker->thread && core != 0) {
         Log_Line("3DS", "core %d refused for %s, using core 0", core, name);
         worker->core = 0;
-        worker->thread = threadCreate(fn, worker, 32 * 1024, prio, 0, false);
+        worker->thread = threadCreate(fn, worker, stack, prio, 0, false);
     }
     if (!worker->thread) {
         Log_Error("3DS", "threadCreate failed for %s", name);
