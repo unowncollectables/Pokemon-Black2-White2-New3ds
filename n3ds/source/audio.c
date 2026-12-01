@@ -28,6 +28,11 @@ static struct {
 
 static bool s_ndsp;
 static s16 *s_pcm;
+/* NNS_SndSetMonoFlag / NNS_SndSetMasterVolume (were link stubs that did
+ * nothing): the game's Options "Sound: Mono" and its mute/unmute calls
+ * now reach NDSP. Remembered so a call made before ndspInit applies. */
+static volatile bool s_mono;
+static volatile int s_masterVolume = 127;
 
 bool Audio_StreamStart(const char *archive, unsigned stream, unsigned offsetMs) {
     if (!s_request.ready || !archive || strlen(archive) >= sizeof s_request.archive) return false;
@@ -209,7 +214,8 @@ void Audio_Start(void) {
         return;
     }
     WaveOut_Init();
-    ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+    ndspSetOutputMode(s_mono ? NDSP_OUTPUT_MONO : NDSP_OUTPUT_STEREO);
+    ndspSetMasterVol((float)s_masterVolume / 127.0f);
     LightLock_Init(&s_request.lock);
     s_request.ready = Workers_Start("audio", Audio_Thread, 0x20, 2, NULL);
     if (s_request.ready) SeqPlayer_SetAudioThreadTick(true);
@@ -232,3 +238,22 @@ void Audio_NdspExit(void) {
     }
 #endif
 }
+
+#ifdef PBW2_LINK_GAME
+/* Nitro: "puts every channel in the centre". NDSP's mono output mode
+ * downmixes every voice the same way, so the in-game Mono option works. */
+void NNS_SndSetMonoFlag(int flag) {
+    bool mono = flag != 0;
+    if (mono != s_mono) Log_Line("AUDIO", "output %s (game Options sound setting)", mono ? "mono" : "stereo");
+    s_mono = mono;
+    if (s_ndsp) ndspSetOutputMode(mono ? NDSP_OUTPUT_MONO : NDSP_OUTPUT_STEREO);
+}
+
+/* Nitro master volume 0..127, linear on the whole mix. */
+void NNS_SndSetMasterVolume(int volume) {
+    if (volume < 0) volume = 0;
+    if (volume > 127) volume = 127;
+    s_masterVolume = volume;
+    if (s_ndsp) ndspSetMasterVol((float)volume / 127.0f);
+}
+#endif

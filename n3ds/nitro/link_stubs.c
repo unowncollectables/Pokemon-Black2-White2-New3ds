@@ -32,8 +32,6 @@ void NNS_SndArcSetLoadBlockSize(void) { PBW2_STUB_LOG("link", "NNS_SndArcSetLoad
  * NOT stubbed here: the real lib/nnsys/src/snd/snd_heap.c is linked
  * (closure INCLUDE via lib_nnsys_path_ok). Do not re-add them. */
 void NNS_SndInit(void) { PBW2_STUB_LOG("link", "NNS_SndInit"); }
-void NNS_SndSetMasterVolume(void) { PBW2_STUB_LOG("link", "NNS_SndSetMasterVolume"); }
-void NNS_SndSetMonoFlag(void) { PBW2_STUB_LOG("link", "NNS_SndSetMonoFlag"); }
 void NNS_SndUpdateDriverInfo(void) { PBW2_STUB_LOG("link", "NNS_SndUpdateDriverInfo"); }
 void OS_DestroyThread(void) { PBW2_STUB_LOG("link", "OS_DestroyThread"); }
 void OS_DisableIrqMask(void) { PBW2_STUB_LOG("link", "OS_DisableIrqMask"); }
