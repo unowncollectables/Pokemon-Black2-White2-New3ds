@@ -53,6 +53,13 @@ enum Pbw2GamePhase {
     PBW2_PHASE_FS_READ, /* card read (FS_ReadFile head) */
     PBW2_PHASE_PARKED
 };
+/* Frame pacing marks (game_present.c): OS_WaitIrq's vblank wait
+ * begins / its handler ran; the main loop defers "done" past its
+ * post-vblank render. */
+void Pbw2_FramePaceWaitBegin(void);
+void Pbw2_FramePaceVblankDone(void);
+void Pbw2_FramePaceDeferDone(void);
+void Pbw2_FramePaceFrameDone(void);
 void Pbw2_HostGamePhaseSet(int phase);
 int Pbw2_HostGamePhase(void);
 const char *Pbw2_HostGamePhaseName(int phase);

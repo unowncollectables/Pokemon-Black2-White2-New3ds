@@ -23,8 +23,8 @@
 #include "system/main.h"
 
 #ifdef PBW2_N3DS
-#include "fs_prefetch.h"
 #include "btl_prof.h"
+#include "fs_prefetch.h"
 #include "g3_raster.h"
 #include "host.h"
 #include "log.h"
@@ -91,12 +91,13 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
     profile.render += finish - transferEnd;
     ++profile.samples;
     {
-        u64 phases[5] = { updateEnd - start, swapEnd - updateEnd, waitEnd - swapEnd,
-                          transferEnd - waitEnd, finish - transferEnd };
+        u64 phases[5] = { updateEnd - start, swapEnd - updateEnd, waitEnd - swapEnd, transferEnd - waitEnd,
+                          finish - transferEnd };
         u64 total = finish - start;
         if (total > profile.worstTotal) {
             profile.worstTotal = total;
-            for (unsigned i = 0; i < 5; ++i) profile.worst[i] = phases[i];
+            for (unsigned i = 0; i < 5; ++i)
+                profile.worst[i] = phases[i];
             profile.worstFillCount = frameFillCount;
             profile.worstFillUsec = frameFillUsec;
         }
@@ -108,13 +109,14 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
          * SD stall from game CPU inside update=. */
         u32 fillCount = 0, fillUsec = 0;
         PbW2_FsTakeFillStats(&fillCount, &fillUsec);
-        Log_Line("PERF2", "main-loop %u samples avg us: update=%u submit=%u wait+irq=%u transfers=%u render=%u fills=%u fillms=%u",
-                 profile.samples, (unsigned)(OS_TicksToMicroSeconds(profile.update) / profile.samples),
-                 (unsigned)(OS_TicksToMicroSeconds(profile.submit) / profile.samples),
-                 (unsigned)(OS_TicksToMicroSeconds(profile.wait) / profile.samples),
-                 (unsigned)(OS_TicksToMicroSeconds(profile.transfers) / profile.samples),
-                 (unsigned)(OS_TicksToMicroSeconds(profile.render) / profile.samples),
-                 fillCount, fillUsec / 1000);
+        Log_Line(
+            "PERF2",
+            "main-loop %u samples avg us: update=%u submit=%u wait+irq=%u transfers=%u render=%u fills=%u fillms=%u",
+            profile.samples, (unsigned)(OS_TicksToMicroSeconds(profile.update) / profile.samples),
+            (unsigned)(OS_TicksToMicroSeconds(profile.submit) / profile.samples),
+            (unsigned)(OS_TicksToMicroSeconds(profile.wait) / profile.samples),
+            (unsigned)(OS_TicksToMicroSeconds(profile.transfers) / profile.samples),
+            (unsigned)(OS_TicksToMicroSeconds(profile.render) / profile.samples), fillCount, fillUsec / 1000);
         /* GX share of the same window (grok/field-perf): the time
          * inside the 3D FIFO decoder (part of update=) and the
          * geometry it produced, per main-loop frame. The field had no
@@ -177,16 +179,20 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                 static const char *const stageNames[5] = { "update", "submit", "wait+irq", "transfers", "render" };
                 unsigned dom = 0;
                 for (unsigned i = 1; i < 5; ++i) {
-                    if (profile.worst[i] > profile.worst[dom]) dom = i;
+                    if (profile.worst[i] > profile.worst[dom])
+                        dom = i;
                 }
                 if (fillCount) {
-                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); frame fills=%u fillms=%u; window fills=%u fillms=%u, slowest %s block %u (%u ms)",
+                    Log_Line("SPIKE",
+                             "worst frame %u ms, dominant %s (%u ms); frame fills=%u fillms=%u; window fills=%u "
+                             "fillms=%u, slowest %s block %u (%u ms)",
                              (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
-                             (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000),
-                             profile.worstFillCount, profile.worstFillUsec / 1000,
-                             fillCount, fillUsec / 1000, slowPath, slowBlock, slowUsec / 1000);
+                             (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000), profile.worstFillCount,
+                             profile.worstFillUsec / 1000, fillCount, fillUsec / 1000, slowPath, slowBlock,
+                             slowUsec / 1000);
                 } else {
-                    Log_Line("SPIKE", "worst frame %u ms, dominant %s (%u ms); no FS fills this window (worst frame included)",
+                    Log_Line("SPIKE",
+                             "worst frame %u ms, dominant %s (%u ms); no FS fills this window (worst frame included)",
                              (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
                              (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000));
                 }
@@ -246,6 +252,9 @@ void main(void) {
         if (!OS_IsThreadTerminated(&g_GFLSndThread)) {
             OS_SleepThreadDirect(&g_GFLSndThread, NULL);
         }
+#ifdef PBW2_N3DS
+        Pbw2_FramePaceDeferDone();
+#endif
         OS_WaitIrq(TRUE, OS_IE_V_BLANK);
 #ifdef PBW2_N3DS
         u64 waitEnd = OS_GetTick();
@@ -256,6 +265,7 @@ void main(void) {
         Pbw2_HostGamePhaseSet(PBW2_PHASE_RENDER);
         PbW2_G3RasterDeferSwap(false);
         LogFramePhases(phaseStart, updateEnd, swapEnd, waitEnd, transferEnd, OS_GetTick());
+        Pbw2_FramePaceFrameDone();
 #endif
         if (!OS_IsThreadTerminated(&g_GFLSndThread)) {
             OS_WakeupThreadDirect(&g_GFLSndThread);
