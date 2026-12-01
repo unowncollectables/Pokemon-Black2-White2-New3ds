@@ -4,6 +4,7 @@
  * rules this file lives by (read-only mood model, port-authored
  * lines, reaction events instead of gameplay writes). */
 #include "follower_behaviour.h"
+#include "follower.h"
 
 #include <3ds.h>
 #include <stdio.h>
@@ -58,11 +59,12 @@ static void stage_line(const char *text) {
 /* ------------------------- reaction selection ------------------------- */
 
 int PbW2_FollowerBehaviourTalk(const PbW2FollowerFeed *feed, int healedPending, int findPending) {
-    if (feed->leadSlot >= PBW2_FOLLOWER_PARTY_SLOTS) {
+    unsigned slot = PbW2_FollowerEffectiveSlot(feed);
+    if (slot >= PBW2_FOLLOWER_PARTY_SLOTS) {
         stage_line("... ... ...?");
         return PBW2_FOL_EMOTE_CALM;
     }
-    const PbW2FollowerPartySlot *lead = &feed->party[feed->leadSlot];
+    const PbW2FollowerPartySlot *lead = &feed->party[slot];
 
     /* One-shot event reactions first (SS5B.1): the heal and the
      * find outrank every ambient read. */
