@@ -402,6 +402,10 @@ static struct {
 static u32 s_gpuSourceBanks;
 static bool s_gpuFrame;
 static bool s_deferSwap, s_pendingSwap;
+/* The pending swap is one the g3_thread runner reached that the
+ * direct path would have published at its SWAP_BUFFERS (not a held
+ * GPU swap): the game thread publishes it at its next drain. */
+static bool s_pendingSwapDirect;
 /* Sampled-timing counters for the [PERF2] gx split (btl_prof.h). */
 static u32 s_triSample, s_texSample, s_vtxSample, s_litSample;
 static u32 s_pendingSwapFlags;
@@ -486,7 +490,7 @@ void PbW2_G3RasterReset(void) {
     s_sceneSwaps = 0;
     s_sceneSnap.taken = false;
     ++s_materialGen;
-    s_deferSwap = s_pendingSwap = false;
+    s_deferSwap = s_pendingSwap = s_pendingSwapDirect = false;
 #endif
     s_count = 0;
     memset(s_stripScreen, 0, sizeof s_stripScreen);
@@ -736,11 +740,7 @@ void PbW2_G3RasterUseVramcnt(const u8 *vramcnt) {
 }
 
 bool PbW2_G3RasterSwapPending(void) {
-#ifdef PBW2_GPU_GEOMETRY
     return s_pendingSwap;
-#else
-    return false;
-#endif
 }
 
 /* VRAMCNT A-G (bank 0-6) as the raster should see it. */
@@ -1855,6 +1855,14 @@ static float repeat_shift(float a, float b, float c, float period) {
  * only). A textured room is hundreds; the flat "playdoh" look is a few
  * dozen. Trace frames only. */
 static void log_shown_variety(unsigned frame) {
+    /* A GPU-composed frame read nothing back, so s_display still holds
+     * an older image, often a fade's single colour (Run 47: "1 colours"
+     * on every composed frame in Floccesy Town). */
+    if (__atomic_load_n(&s_publishedGc, __ATOMIC_RELAXED) && !(s_nativeFrame && s_haveNative)) {
+        Log_Line("GPU", "scene frame %u: 3D layer on screen was composed on the GPU and not read back; no colour count",
+                 frame);
+        return;
+    }
     static u32 seen[32768 / 32];
     memset(seen, 0, sizeof seen);
     unsigned colours = 0, opaque = 0, pixels = s_width * HEIGHT;
@@ -3134,16 +3142,45 @@ bool PbW2_G3PublishedGc(void) {
 }
 
 void PbW2_G3RasterDeferSwap(bool enabled) {
+    /* g3_thread: opening the window is recorded, and closing it runs
+     * the queue first (g3_intercept.c). */
+    if (PbW2_G3DeferSwapWindow(enabled)) return;
     PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
 #ifdef PBW2_GPU_GEOMETRY
     s_deferSwap = enabled;
     if (!enabled && s_pendingSwap) {
-        s_pendingSwap = false;
-        publish_swap(s_pendingSwapFlags, true);
+        bool direct = s_pendingSwapDirect;
+        s_pendingSwap = s_pendingSwapDirect = false;
+        publish_swap(s_pendingSwapFlags, !direct);
     }
 #else
     (void)enabled;
 #endif
+}
+
+/* SWAP_BUFFERS as the g3_thread runner reaches it (DEFER_SWAP): the
+ * 0x50 case below, with the capture bit the game thread saw, except
+ * that it never publishes. A swap the direct path would have held is
+ * held as usual; any other is held for the game thread too, marked to
+ * publish at its next drain as at a SWAP_BUFFERS (PbW2_G3RasterPublish-
+ * QueuedSwap). The game thread records a swap only with none pending,
+ * so there is nothing to publish first. */
+void PbW2_G3RasterQueuedSwap(u32 flags, bool capture) {
+#ifdef PBW2_GPU_GEOMETRY
+    s_pendingSwapDirect = !(s_deferSwap && s_gpuFrame && s_frameStarted && s_gpuCount && !capture);
+#else
+    (void)capture;
+    s_pendingSwapDirect = true;
+#endif
+    s_pendingSwap = true;
+    s_pendingSwapFlags = flags;
+    s_inPrimitive = 0;
+}
+
+void PbW2_G3RasterPublishQueuedSwap(void) {
+    if (!s_pendingSwap || !s_pendingSwapDirect) return;
+    s_pendingSwap = s_pendingSwapDirect = false;
+    publish_swap(s_pendingSwapFlags, false);
 }
 
 void PbW2_G3RasterCommand(u32 op, const u32 *p, const MtxFx44 *clip,
