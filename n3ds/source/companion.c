@@ -19,14 +19,6 @@ void Companion_Init(void) {
     s_page = PAGE_NONE;
 }
 
-void Companion_NoteWild(u16 species, int shiny, u8 level) {
-    PbW2_HuntNoteWildStart(species, shiny, level);
-}
-
-void Companion_ClearBattle(void) {
-    if (s_page == PAGE_BATTLE) s_page = PAGE_NONE;
-}
-
 static void draw_text(u16 *fb, unsigned stride, unsigned x, unsigned y, const char *text, u16 color) {
     const ConsoleFont *font = &consoleGetDefault()->font;
     for (; *text; ++text, x += 8) {
@@ -55,10 +47,6 @@ static void draw_lines(const char *const *lines, int n) {
             draw_text(fb, stride, 8, top + (unsigned)i * 12, lines[i], 0xffff);
         }
     }
-}
-
-int Companion_PageOpen(void) {
-    return s_page != PAGE_NONE;
 }
 
 int Companion_Handle(uint32_t down, uint32_t held) {
