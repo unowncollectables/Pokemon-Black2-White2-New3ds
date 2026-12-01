@@ -240,10 +240,44 @@ static const char *check_track_snapshot(void) {
     return NULL;
 }
 
+static const char *check_envelope_db(void) {
+    SeqSlot *slot = &s_slots[0];
+    SeqTrack *track = &slot->tracks[0];
+    SeqNote *note = &track->notes[0];
+    struct NNSSndWaveOut voice = {0};
+    slot->volume = slot->fadeVol = s_playerVolume[0] = 127;
+    track->volume = track->expression = 127;
+    note->wave = &voice;
+    note->velocity = 127;
+    note->enveloped = true;
+    note->modVolDb = 0;
+    /* The driver adds the envelope (1/1280 dB >> 7) to the decibel sum
+     * before the volume conversion, so a -40 dB release keeps a data
+     * shift and a fine 7-bit volume instead of rounding to 1 step. */
+    note->env.amp = -400.0f * 128.0f;
+    seq_apply_note_volume(slot, track, note);
+    if (voice.volume != SND_CalcChannelVolume(-400) || !(voice.volume >> 8) || (voice.volume & 127) < 16)
+        return "envelope level joins the decibel sum";
+    note->modVolDb = -60;
+    seq_apply_note_volume(slot, track, note);
+    if (voice.volume != SND_CalcChannelVolume(-460)) return "volume LFO joins the decibel sum";
+    note->modVolDb = 0;
+    note->env.amp = -SEQ_ENV_AMP_RANGE;
+    seq_apply_note_volume(slot, track, note);
+    if (voice.volume & 127) return "envelope floor is silence";
+    note->env.amp = 0.0f;
+    seq_apply_note_volume(slot, track, note);
+    if (voice.volume != 127) return "full envelope is full volume";
+    note->wave = NULL;
+    note->enveloped = false;
+    return NULL;
+}
+
 int main(void) {
     archiveMountSdmc();
     const char *failure = check_voices();
     if (!failure) failure = check_mix();
+    if (!failure) failure = check_envelope_db();
     if (!failure) failure = check_tied_sample();
     if (!failure) failure = check_synth_release();
     if (!failure) failure = check_overflow_pool();

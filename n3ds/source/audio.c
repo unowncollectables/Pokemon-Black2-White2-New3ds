@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "audio.h"
 
+#include "config.h"
 #include "log.h"
 #include "workers.h"
 
@@ -8,6 +9,8 @@
 
 #if defined(PBW2_LINK_GAME)
 
+#include "types.h"
+#include "nitro/snd.h"
 #include "seq_player.h"
 #include "strm_pcm.h"
 #include "wave_out.h"
@@ -33,6 +36,45 @@ static s16 *s_pcm;
  * now reach NDSP. Remembered so a call made before ndspInit applies. */
 static volatile bool s_mono;
 static volatile int s_masterVolume = 127;
+/* Setting audio_dsp_limiter (SYSTEM, default off). libctru starts the
+ * DSP in NDSP_CLIP_SOFT, a limiter that rides the gain of the whole
+ * mix: a loud sound pulls the music down with it. The DS has no such
+ * stage, only a plain clamp, so the port runs NDSP_CLIP_NORMAL. The
+ * SoulSilver port found the dip on hardware (Azahar does not emulate
+ * the limiter). On = the old soft mode, for a side-by-side listen. */
+static volatile bool s_dspLimiter;
+
+static void apply_clipping(void) {
+    static int logged = -1;
+    ndspSetClippingMode(s_dspLimiter ? NDSP_CLIP_SOFT : NDSP_CLIP_NORMAL);
+    if (logged != (int)s_dspLimiter) {
+        logged = (int)s_dspLimiter;
+        Log_Line("AUDIO", "dsp clipping %s (setting audio_dsp_limiter)",
+                 s_dspLimiter ? "SOFT: the 3DS limiter rides the whole mix (old behaviour)"
+                              : "NORMAL: plain clamp like the DS");
+    }
+}
+
+void Audio_SetDspLimiter(bool on) {
+    s_dspLimiter = on;
+    if (s_ndsp) apply_clipping();
+}
+
+/* The stream's gain as the NNS stream player sets it: the fader
+ * (127 -> 0 over a fade, linear in its 0..127 index) and the archive
+ * volume each go through SNDi_DecibelTable, their sum through
+ * SND_CalcChannelVolume (a 7-bit volume, 127 counting as 128, and a
+ * data shift of 1, 2, 4 or 16). A stereo stream pans its channels
+ * hard left and right (full level on each side); a mono one plays
+ * centred, which is half level on each side. */
+static float stream_gain(unsigned fader, unsigned volume, unsigned channels) {
+    static const unsigned divisors[] = {1, 2, 4, 16};
+    u16 packed = SND_CalcChannelVolume(SNDi_DecibelTable[fader & 127] + SNDi_DecibelTable[volume & 127]);
+    unsigned level = packed & 127;
+    if (level == 127) level = 128;
+    float gain = (float)level / (128.0f * (float)divisors[(packed >> 8) & 3]);
+    return channels == 1 ? gain * 0.5f : gain;
+}
 
 bool Audio_StreamStart(const char *archive, unsigned stream, unsigned offsetMs) {
     if (!s_request.ready || !archive || strlen(archive) >= sizeof s_request.archive) return false;
@@ -81,7 +123,7 @@ static void Audio_Thread(void *arg) {
     StrmPcm *stream = NULL;
     unsigned writeIndex = 0, rate = 0, baseMs = 0;
     u64 framesQueued = 0, fadeBegin = 0, fadeEnd = 0;
-    float volume = 0;
+    unsigned volume = 0, channels = 2;
     bool eof = false;
     ndspChnSetFormat(STREAM_CHANNEL, NDSP_FORMAT_STEREO_PCM16);
     ndspChnSetInterp(STREAM_CHANNEL, NDSP_INTERP_LINEAR);
@@ -114,9 +156,10 @@ static void Audio_Thread(void *arg) {
             if (stream) {
                 rate = StrmPcm_Rate(stream);
                 baseMs = offsetMs;
-                volume = StrmPcm_Volume(stream) / 127.0f;
+                volume = StrmPcm_Volume(stream);
+                channels = StrmPcm_Channels(stream);
                 ndspChnSetRate(STREAM_CHANNEL, rate);
-                set_mix(volume);
+                set_mix(stream_gain(127, volume, channels));
                 Log_Line("AUDIO", "stream %u started at %u Hz", id, rate);
             } else {
                 Log_Line("AUDIO", "stream %u unavailable", id);
@@ -133,7 +176,8 @@ static void Audio_Thread(void *arg) {
                 StrmPcm_Close(stream);
                 stream = NULL;
             } else {
-                set_mix(volume * (float)(fadeEnd - now) / (float)(fadeEnd - fadeBegin));
+                unsigned fader = (unsigned)(127 * (fadeEnd - now) / (fadeEnd - fadeBegin));
+                set_mix(stream_gain(fader, volume, channels));
             }
         }
 
@@ -215,6 +259,8 @@ void Audio_Start(void) {
     }
     WaveOut_Init();
     ndspSetOutputMode(s_mono ? NDSP_OUTPUT_MONO : NDSP_OUTPUT_STEREO);
+    s_dspLimiter = PbW2_ConfigGetBool("audio_dsp_limiter", false);
+    apply_clipping();
     ndspSetMasterVol((float)s_masterVolume / 127.0f);
     LightLock_Init(&s_request.lock);
     s_request.ready = Workers_Start("audio", Audio_Thread, 0x20, 2, NULL);

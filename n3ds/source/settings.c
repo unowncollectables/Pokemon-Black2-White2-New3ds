@@ -2,6 +2,7 @@
 #include "settings.h"
 
 #include "../build_number.h"
+#include "audio.h"
 #include "config.h"
 #include "input.h"
 #include "log.h"
@@ -226,8 +227,9 @@ static const RowDef s_systemRows[] = {
     { "Frame pacing", "frame_pacing", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show each finished game frame exactly once, never a half-updated one. Smoother movement. Off presents on every LCD refresh, as before." },
     { "Soft reset", "soft_reset", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "L+R+START+SELECT relaunches the game, as on the DS. Off keeps the old hang. This does not add SELECT=reset or skip the intro." },
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
-    { "DS pitch clock (exp.)", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play sampled music notes at the DS's true sample clock (about 2 cents lower than now). Takes effect at next launch." },
-    { "Low notes in tune (exp.)", "audio_low_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play very low sampled notes (Kyurem's roars, some sweeps) at their true pitch instead of clamping them up to 4 kHz." },
+    { "DS pitch clock", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play music and sound effects at the DS's true sample clock. Off plays everything about 2 cents sharp, as before. Takes effect at next launch." },
+    { "Low notes in tune", "audio_low_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play very low sampled notes (Kyurem's roars, some sweeps) at their true pitch instead of clamping them up to 4 kHz." },
+    { "3DS sound limiter", "audio_dsp_limiter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Off clamps loud peaks like the DS. On uses the 3DS's own limiter, which turns the music down while a loud sound plays (old behaviour, for comparison)." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
     { "GPU compositor (exp.)", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
@@ -403,7 +405,8 @@ static void apply_display(void) {
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 0));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 0));
     PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", false));
-    PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", false));
+    PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", true));
+    Audio_SetDspLimiter(PbW2_ConfigGetBool("audio_dsp_limiter", false));
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", false));
 #endif

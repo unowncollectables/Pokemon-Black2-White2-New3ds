@@ -220,7 +220,7 @@ void WaveOut_Shutdown(void) {
  * pitch — what the ear hears as "in tune" — becomes exact, on real
  * hardware and in the emulator alike. */
 /* Lowest NDSP rate (grok/mega-perf-10, setting audio_low_notes,
- * default off = the old 4 kHz floor). The floor made notes below
+ * default on; off = the old 4 kHz floor). The floor made notes below
  * 4 kHz play sharp - up to 48 semitones on end_03 and ~20 on
  * Kyurem's sw_kyurem_01/03 (n3ds/tests/se_rate_clamps.py). The DSP
  * resamples any rate below 48 kHz; the DS timer's own minimum is
