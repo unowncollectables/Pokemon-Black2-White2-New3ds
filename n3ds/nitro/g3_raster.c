@@ -459,10 +459,12 @@ static void unlock_display(void) {
 }
 
 void PbW2_G3RasterSetWBuffer(bool enabled) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
     s_requestedWBuffer = enabled;
 }
 
 void PbW2_G3RasterReset(void) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
     s_requestedWBuffer = false;
     lock_display();
     memset(s_display, 0, sizeof s_display);
@@ -558,6 +560,7 @@ size_t PbW2_G3RasterStateSize(void) {
 }
 
 void PbW2_G3RasterStateSave(void *dst) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
     RasterState *state = dst;
     state->width = s_width;
     state->frameCapture = s_frameCapture;
@@ -606,6 +609,7 @@ void PbW2_G3RasterStateSave(void *dst) {
 }
 
 void PbW2_G3RasterStateRestore(const void *src) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
     const RasterState *state = src;
     s_width = state->width;
     s_frameCapture = state->frameCapture;
@@ -663,6 +667,7 @@ void PbW2_G3RasterStateRestore(const void *src) {
  * the generation the live pass just published. Called by g3_replay.c
  * only, after a recorded stream has been re-executed. */
 void PbW2_G3RasterPublishReplay(void) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
     start_frame();
     apply_edge_colors();
     apply_fog();
@@ -688,6 +693,7 @@ static float software_clear_depth(void) {
 }
 
 void PbW2_G3RasterTraceScene(void) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
 #ifdef PBW2_GPU_GEOMETRY
     s_sceneSwaps = 0;
     s_sceneSnap.taken = false;
@@ -713,29 +719,93 @@ static void clear_software_frame(void) {
     }
 }
 
+/* Deferred submission's copies (g3_raster.h); NULL = live. */
+static PbW2_G3FrameRegs s_deferRegs;
+static bool s_deferRegsOn;
+static u8 s_deferVramcnt[7];
+static bool s_deferVramcntOn;
+
+void PbW2_G3RasterUseFrameRegs(const PbW2_G3FrameRegs *regs) {
+    s_deferRegsOn = regs != NULL;
+    if (regs) s_deferRegs = *regs;
+}
+
+void PbW2_G3RasterUseVramcnt(const u8 *vramcnt) {
+    s_deferVramcntOn = vramcnt != NULL;
+    if (vramcnt) memcpy(s_deferVramcnt, vramcnt, sizeof s_deferVramcnt);
+}
+
+bool PbW2_G3RasterSwapPending(void) {
+#ifdef PBW2_GPU_GEOMETRY
+    return s_pendingSwap;
+#else
+    return false;
+#endif
+}
+
+/* VRAMCNT A-G (bank 0-6) as the raster should see it. */
+static inline u8 vram_ctl(unsigned bank) {
+    if (s_deferVramcntOn) return s_deferVramcnt[bank];
+    return PBW2_VU8(0x04000240 + bank); /* VRAMCNT_A-G are 0x240-0x246 */
+}
+
+/* Everything start_frame samples from outside the raster: the 3D
+ * registers, the scene notes and the display settings. Reads only;
+ * the field-note comparison stays in start_frame. */
+void PbW2_G3RasterCaptureFrameRegs(PbW2_G3FrameRegs *r) {
+    memset(r, 0, sizeof *r);
+    r->wide = PbW2_G3WideCamera();
+    r->capture = (reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK) != 0;
+    r->clearColor = reg_G3X_CLEAR_COLOR;
+    r->clearDepth = reg_G3X_CLEAR_DEPTH & 0x7fff;
+    r->disp3dcnt = reg_G3X_DISP3DCNT;
+    r->alphaRef = PBW2_VU16(0x04000340) & 31;
+    for (unsigned i = 0; i < 32; ++i) r->toon[i] = PBW2_VU16(0x04000380 + 2 * i) & 0x7fff;
+    for (unsigned i = 0; i < 8; ++i) r->edge[i] = PBW2_VU16(0x04000330 + 2 * i) & 0x7fff;
+    r->fogOffset = reg_G3X_FOG_OFFSET & 0x7fff;
+    r->fogColor = reg_G3X_FOG_COLOR;
+    for (unsigned i = 0; i < 32; ++i) r->fogDensity[i] = PBW2_VU8(0x04000360 + i) & 127;
+    r->battle = s_battleNote != 0;
+    r->fieldNotes = s_fieldFrameNotes;
+    r->stereo2d = (u8)__atomic_load_n(&s_stereo2dMode, __ATOMIC_RELAXED);
+    r->parallax = __atomic_load_n(&s_parallaxEnabled, __ATOMIC_RELAXED) != 0;
+    r->stereoShift = __atomic_load_n(&s_stereoShiftPx, __ATOMIC_RELAXED);
+    r->replaying = PbW2_G3ReplayReplaying();
+#ifdef PBW2_GPU_GEOMETRY
+    r->pica = PbW2_PicaEnabled();
+    r->picaSkipEdges = PbW2_PicaSkipEdges();
+#endif
+}
+
 static void start_frame(void) {
     if (s_frameStarted) return;
-    s_width = PbW2_G3WideCamera() ? WIDE_WIDTH : WIDTH;
-    s_frameCapture = (reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK) != 0;
-    s_clearColor = reg_G3X_CLEAR_COLOR;
-    s_clearDepth = reg_G3X_CLEAR_DEPTH & 0x7fff;
-    u16 control = reg_G3X_DISP3DCNT;
+    PbW2_G3FrameRegs live;
+    const PbW2_G3FrameRegs *r = &s_deferRegs;
+    if (!s_deferRegsOn) {
+        PbW2_G3RasterCaptureFrameRegs(&live);
+        r = &live;
+    }
+    s_width = r->wide ? WIDE_WIDTH : WIDTH;
+    s_frameCapture = r->capture;
+    s_clearColor = r->clearColor;
+    s_clearDepth = r->clearDepth;
+    u16 control = r->disp3dcnt;
     s_alphaTest = (control & REG_G3X_DISP3DCNT_ATE_MASK) != 0;
-    s_alphaRef = s_alphaTest ? PBW2_VU16(0x04000340) & 31 : 0;
+    s_alphaRef = s_alphaTest ? r->alphaRef : 0;
     s_highlight = (control & REG_G3X_DISP3DCNT_THS_MASK) != 0;
-    for (unsigned i = 0; i < 32; ++i) s_toon[i] = PBW2_VU16(0x04000380 + 2 * i) & 0x7fff;
+    for (unsigned i = 0; i < 32; ++i) s_toon[i] = r->toon[i];
     s_edgeEnabled = (control & REG_G3X_DISP3DCNT_EME_MASK) != 0;
     if (s_edgeEnabled) {
-        for (unsigned i = 0; i < 8; ++i) s_edgeColors[i] = PBW2_VU16(0x04000330 + 2 * i) & 0x7fff;
+        for (unsigned i = 0; i < 8; ++i) s_edgeColors[i] = r->edge[i];
     }
     s_fog.enabled = false;
     if (control & REG_G3X_DISP3DCNT_FME_MASK) {
         s_fog.alphaOnly = (control & REG_G3X_DISP3DCNT_FMOD_MASK) != 0;
         s_fog.shift = (control & REG_G3X_DISP3DCNT_FOG_SHIFT_MASK) >> REG_G3X_DISP3DCNT_FOG_SHIFT_SHIFT;
-        s_fog.offset = (reg_G3X_FOG_OFFSET & 0x7fff) << 9;
-        s_fog.color = reg_G3X_FOG_COLOR;
+        s_fog.offset = r->fogOffset << 9;
+        s_fog.color = r->fogColor;
         for (unsigned i = 0; i < 32; ++i) {
-            s_fog.density[i] = PBW2_VU8(0x04000360 + i) & 127;
+            s_fog.density[i] = r->fogDensity[i];
             s_fog.enabled |= s_fog.density[i] != 0;
         }
     }
@@ -751,21 +821,20 @@ static void start_frame(void) {
      * projection; shifting them again would double the disparity).
      * The scene class is sampled unconditionally: it is published
      * with the frame for the compositor's stereo_2d gate. */
-    s_frameBattle = s_battleNote != 0;
+    s_frameBattle = r->battle;
     if (s_frameBattle) {
         s_frameScene = PBW2_G3_SCENE_BATTLE;
-    } else if (s_fieldFrameNotes != s_fieldNotesSeen) {
+    } else if (r->fieldNotes != s_fieldNotesSeen) {
         s_frameScene = PBW2_G3_SCENE_FIELD;
     } else {
         s_frameScene = PBW2_G3_SCENE_OTHER;
     }
-    s_fieldNotesSeen = s_fieldFrameNotes;
-    s_frameStereo2d = __atomic_load_n(&s_stereo2dMode, __ATOMIC_RELAXED);
+    s_fieldNotesSeen = r->fieldNotes;
+    s_frameStereo2d = r->stereo2d;
     s_frameSd = 0;
     s_frameStereoActive = false;
-    if (__atomic_load_n(&s_parallaxEnabled, __ATOMIC_RELAXED) && !s_frameCapture &&
-        !PbW2_G3ReplayReplaying()) {
-        int sd = __atomic_load_n(&s_stereoShiftPx, __ATOMIC_RELAXED);
+    if (r->parallax && !s_frameCapture && !r->replaying) {
+        int sd = r->stereoShift;
         if (sd > 0) {
             s_frameSd = sd;
             s_frameStereoActive = true;
@@ -773,8 +842,8 @@ static void start_frame(void) {
     }
 #ifdef PBW2_GPU_GEOMETRY
     s_reusedFrame = false;
-    s_gpuFrame = PbW2_PicaEnabled();
-    if (s_gpuFrame && s_edgeEnabled && !PbW2_PicaSkipEdges()) {
+    s_gpuFrame = r->pica;
+    if (s_gpuFrame && s_edgeEnabled && !r->picaSkipEdges) {
         report_gpu_fallback(GPU_FALLBACK_EDGE, "edge marking");
         s_gpuFrame = false;
     }
@@ -806,7 +875,7 @@ static void add_texture_bank(TextureSlot *slot, const u8 *bank) {
 }
 
 static void bind_texture(Texture *t) {
-    const u8 texBanks[] = {reg_GX_VRAMCNT_A, reg_GX_VRAMCNT_B, reg_GX_VRAMCNT_C, reg_GX_VRAMCNT_D};
+    const u8 texBanks[] = {vram_ctl(0), vram_ctl(1), vram_ctl(2), vram_ctl(3)};
     for (unsigned bank = 0; bank < 4; ++bank) {
         u8 control = texBanks[bank];
         if ((control & 0x87) == 0x83) {
@@ -814,11 +883,11 @@ static void bind_texture(Texture *t) {
                              PbW2_VramMap((void *)(uintptr_t)(HW_LCDC_VRAM_A + bank * 0x20000)));
         }
     }
-    if ((reg_GX_VRAMCNT_E & 0x87) == 0x83) {
+    if ((vram_ctl(4) & 0x87) == 0x83) {
         const u8 *base = PbW2_VramMap((void *)HW_LCDC_VRAM_E);
         for (unsigned i = 0; i < 4; ++i) add_texture_bank(&t->palette[i], base + 0x4000 * i);
     }
-    const u8 palBanks[] = {reg_GX_VRAMCNT_F, reg_GX_VRAMCNT_G};
+    const u8 palBanks[] = {vram_ctl(5), vram_ctl(6)};
     for (unsigned bank = 0; bank < 2; ++bank) {
         u8 control = palBanks[bank];
         if ((control & 0x87) == 0x83) {
@@ -831,7 +900,7 @@ static void bind_texture(Texture *t) {
 #ifdef PBW2_GPU_GEOMETRY
     if (s_gpuFrame) {
         const u8 regs[] = {texBanks[0], texBanks[1], texBanks[2], texBanks[3],
-                           reg_GX_VRAMCNT_E, palBanks[0], palBanks[1]};
+                           vram_ctl(4), palBanks[0], palBanks[1]};
         for (unsigned bank = 0; bank < 7; ++bank) {
             if ((regs[bank] & 0x87) == 0x83) {
                 t->key.banks |= (((regs[bank] >> 3) & 3) | 4) << (4 * bank);
@@ -903,8 +972,8 @@ static Texture texture_state(void) {
         s_texStateCache.valid = false;
         return texture_state_uncached();
     }
-    const u8 vramcnt[7] = {reg_GX_VRAMCNT_A, reg_GX_VRAMCNT_B, reg_GX_VRAMCNT_C, reg_GX_VRAMCNT_D,
-                           reg_GX_VRAMCNT_E, reg_GX_VRAMCNT_F, reg_GX_VRAMCNT_G};
+    const u8 vramcnt[7] = {vram_ctl(0), vram_ctl(1), vram_ctl(2), vram_ctl(3),
+                           vram_ctl(4), vram_ctl(5), vram_ctl(6)};
 #ifdef PBW2_GPU_GEOMETRY
     bool gpu = s_gpuFrame;
 #else
@@ -1666,6 +1735,7 @@ static CompressedPaletteSpan s_paletteSpans[GPU_TEXTURES_MAX];
  * but REQ-18 proved RasterReset never runs per entry -- its only
  * caller is PbW2_G3InterceptInit (boot-time). */
 void PbW2_G3RasterInvalidateZone(void) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_PicaDropPending();
     memset(s_paletteSpans, 0, sizeof s_paletteSpans);
@@ -2276,13 +2346,7 @@ static void material_inputs(MaterialInputs *in) {
     in->gen = s_materialGen;
     in->texture = s_texture;
     in->palette = s_palette;
-    in->vramcnt[0] = reg_GX_VRAMCNT_A;
-    in->vramcnt[1] = reg_GX_VRAMCNT_B;
-    in->vramcnt[2] = reg_GX_VRAMCNT_C;
-    in->vramcnt[3] = reg_GX_VRAMCNT_D;
-    in->vramcnt[4] = reg_GX_VRAMCNT_E;
-    in->vramcnt[5] = reg_GX_VRAMCNT_F;
-    in->vramcnt[6] = reg_GX_VRAMCNT_G;
+    for (unsigned bank = 0; bank < 7; ++bank) in->vramcnt[bank] = vram_ctl(bank);
 }
 #endif
 
@@ -3070,6 +3134,7 @@ bool PbW2_G3PublishedGc(void) {
 }
 
 void PbW2_G3RasterDeferSwap(bool enabled) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
 #ifdef PBW2_GPU_GEOMETRY
     s_deferSwap = enabled;
     if (!enabled && s_pendingSwap) {
@@ -3441,6 +3506,7 @@ void PbW2_G3RasterCapture(u16 *rgb555) {
 }
 
 void PbW2_G3RasterBeforeLcdcWrite(u32 address, u32 bytes) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
 #ifdef PBW2_GPU_GEOMETRY
     /* The CPU backend samples at submission. Resolve queued geometry while
      * its original texture bytes are still present. */
