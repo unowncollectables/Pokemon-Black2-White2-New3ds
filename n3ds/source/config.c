@@ -40,6 +40,9 @@ static const struct {
     { "text_hold_b", 0 },
     { "text_auto", 0 },
     { "auto_run", 0 },
+    { "hunt_counter", 0 },
+    { "hunt_stats", 0 },
+    { "catch_overlay", 0 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };

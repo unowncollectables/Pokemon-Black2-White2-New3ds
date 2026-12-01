@@ -4,6 +4,32 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Pack C — hunt + a first Battle Y page (branch grok/qol-pack-c)
+
+Stacked on pack B (`grok/qol-pack-b` / #54). Do not merge.
+
+Settings (all default OFF):
+
+- `hunt_counter` (BATTLE): count wild encounters, shinies and soft
+  resets in `hunt.txt` (sidecar, never the save). Off = no file I/O.
+- `hunt_stats` (BATTLE): ZR opens a top-screen hunt page in the field.
+  Ignored when `zlzr_mode` remaps ZR. Close with ZR or B.
+- `catch_overlay` (BATTLE): Y in a wild battle opens a read-only info
+  overlay (species, level, shiny flag, hunt counts). Off = Y is
+  unchanged. Catch odds, damage check and trainer-party pages are
+  deferred.
+
+Mobile PC after the Hall of Fame is deferred: it needs a party-menu
+chip, a box-app launch and a game-clear sidecar, which is too much
+to invent safely in this pack. Type hints / IV-EV stay deferred
+with that same feed work.
+
+Hardware to try: turn hunt_counter on, enter a wild battle, confirm
+`hunt.txt` appears and does not touch the `.sav`; ZR page in the
+field; Y in a wild battle (and Y still unused in the field); soft
+reset increments the hunt's reset count; every new row off leaves
+battles and ZR unchanged.
+
 ## Pack B — soft reset and play QoL (branch grok/qol-pack-b)
 
 Stacked on pack A (`grok/qol-pack-a` / #53). Do not merge. Audio rows
