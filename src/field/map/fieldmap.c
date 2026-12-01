@@ -257,6 +257,13 @@ Field *Field_Create(GameSystem *gsys, HeapID heapId) {
     field->gameSystem = gsys;
     field->gameData = GSYS_GetGameData(gsys);
     field->zoneId = PlayerState_GetZoneID(GSYS_GetPlayerState(gsys));
+#ifdef PBW2_N3DS
+    /* Zone prefetch: note the new zone before the init routines load
+     * its files, so the learning window sees those loads. Noted only
+     * at the first field update (below), it opened after them and
+     * learned nothing (Run 47: "learned 0 blocks" at every change). */
+    PbW2_PrefetchNoteZone(field->zoneId);
+#endif
     areaId = ZoneData_GetAreaID(field->zoneId);
     if (AreaData_HasSeasons(areaId)) {
         season = GameSystem_GetSeason(gsys);
@@ -666,7 +673,8 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
     /* Zone prefetch (prefetch-audit.md SS2.1): note the zone at the
      * same publication point — the first field frame after any
      * Field_Create carries the new zone, so walking transitions and
-     * warps are both covered — and adopt staged blocks on this
+     * warps are both covered (Field_Create notes it first, before the
+     * loads) — and adopt staged blocks on this
      * per-field-frame cadence. Publish-only, like the follower feed:
      * no game state is written. Both calls are inert while the
      * feature's toggle is off. */
