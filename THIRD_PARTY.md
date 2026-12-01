@@ -17,3 +17,14 @@ GPL-3.0-or-later). Particles are visual only: they do not write the party, the
 event work, or the `.sav`. This port drops SoulSilver's map-id tables,
 variant bitmap, and achievements, and draws field-wide on Unova. Birthday
 dates live only in `config.txt` and are never written to the log.
+
+
+## Soft reset (B2W2 New 3DS port)
+
+The host-thread relaunch in `n3ds/source/main.c` (`PbW2_PrepareSoftResetRelaunch`)
+follows **P3DS_SoftReset** in the SoulSilver New 3DS port
+([unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds),
+GPL-3.0-or-later): CIA titles use `aptSetChainloaderToSelf`, a 3dsx under
+Luma's homebrew loader sets `hb:ldr` to this path, then the existing
+Shutdown path tears the process down. This port does not write a skip-intro
+marker and does not add SELECT=reset.

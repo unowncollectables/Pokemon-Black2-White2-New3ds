@@ -170,6 +170,7 @@ static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
 static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
 static const char *const kStereoStrengthLabels[] = { "1X", "1.5X", "2X" };
 static const char *const kFollowerSlotLabels[] = { "LEAD", "1", "2", "3", "4", "5", "6" };
+static const char *const kFastTextLabels[] = { "OFF", "FAST", "INSTANT" };
 static const char *const kExportLabels[] = { "A: EXPORT", "EXPORT ON CLOSE" };
 static const char *const kLogModeLabels[] = { "QUIET", "VERBOSE" };
 static const char *const kZlzrLabels[] = { "OFF", "L / R", "B / Y" };
@@ -212,9 +213,14 @@ static const RowDef s_playRows[] = {
     { "C-Stick", "cstick_mode", kCstickLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Let the C-Stick move like the D-Pad." },
     { "Follower slot", "follower_slot", kFollowerSlotLabels, 7, ROW_VALUE, ROW_SPECIAL_NONE, "Which party member follows you. LEAD is unchanged. Empty, egg, or fainted slots fall back to the lead." },
     { "Special date effects", "celebrations", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Holiday and birthday particles on the overworld. Off = no draw. Birthday dates go in config.txt as birthdays=MM-DD,... and are never written to the log." },
+    { "Auto-run", "auto_run", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Run by default when you have the running shoes. B walks. Off = B still runs, unchanged." },
+    { "Fast text", "fast_text", kFastTextLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "Print more letters each frame than the in-game text-speed option. Off uses the game's own speed." },
+    { "Hold B to skip text", "text_hold_b", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Holding B prints the current text box instantly and advances finished boxes. It does not pick yes/no or menu choices." },
+    { "Auto-advance text", "text_auto", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Finished text boxes continue after a short pause, without a button. Off = unchanged." },
 };
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
+    { "Soft reset", "soft_reset", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "L+R+START+SELECT relaunches the game, as on the DS. Off keeps the old hang. This does not add SELECT=reset or skip the intro." },
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
     { "DS pitch clock (exp.)", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play sampled music notes at the DS's true sample clock (about 2 cents lower than now). Takes effect at next launch." },
     { "Low notes in tune (exp.)", "audio_low_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play very low sampled notes (Kyurem's roars, some sweeps) at their true pitch instead of clamping them up to 4 kHz." },
@@ -725,6 +731,15 @@ bool Settings_Handle(uint32_t down, uint32_t held) {
         if (held & s_releaseMask) return true;
         s_waitRelease = false;
     }
+    /* The game's own soft-reset combo must reach OS_ResetSystem.
+     * Do not treat it as the FPS or scale hotkey, and do not
+     * swallow the buttons. Off, the combo is still swallowed by
+     * those hotkeys and the hang remains if the game does see it. */
+    if (!s_open && PbW2_ConfigGetBool("soft_reset", true) &&
+        (held & (KEY_L | KEY_R | KEY_START | KEY_SELECT)) ==
+            (KEY_L | KEY_R | KEY_START | KEY_SELECT)) {
+        return false;
+    }
     /* L+R+X+Y dumps the LCDs and is swallowed so it cannot also
      * open or close Settings (that chord is L+R+Y). */
     if ((held & KEY_L) && (held & KEY_R) && (held & KEY_X) && (held & KEY_Y) &&
@@ -744,8 +759,9 @@ bool Settings_Handle(uint32_t down, uint32_t held) {
     /* Hotkeys: L+R held + an edge press, only while Settings is
      * closed. Returning true swallows the whole held set, so the
      * game never sees START/SELECT leak through (input.c's blocked
-     * mask is sticky while held). Soft reset is deliberately NOT
-     * here - the game never resets itself. */
+     * mask is sticky while held). The four-button soft-reset combo
+     * is handled above and never reaches these. SELECT=reset is
+     * not added. */
     if (!s_open && (held & KEY_L) && (held & KEY_R)) {
         if (down & KEY_START) {
             s_fpsOverride = Settings_FpsCounterOn() ? 0 : 1;
