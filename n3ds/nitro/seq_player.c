@@ -161,13 +161,14 @@
  * sequence note 1200*log2(16777216/16756991) = +2.09 cents sharp
  * against the DS, while the cry path (wave_out speed) already plays
  * at the true clock. Setting audio_ds_clock (SYSTEM tab, default
- * OFF until heard on hardware) selects the DS clock. Read once:
+ * on since the owner ran it on hardware, build 47) selects the DS
+ * clock for sampled notes and the PSG/noise synth. Read once:
  * takes effect at the next launch. Pitch only - every rate still
  * goes to NDSP, so audio stays on the DSP clock. */
 static u32 seq_timer_clock(void) {
     static int s_dsClock = -1;
     if (s_dsClock < 0) {
-        s_dsClock = PbW2_ConfigGetBool("audio_ds_clock", false) ? 1 : 0;
+        s_dsClock = PbW2_ConfigGetBool("audio_ds_clock", true) ? 1 : 0;
         Log_Line("AUDIO", "sample clock: %s (setting audio_ds_clock, SYSTEM tab)",
                  s_dsClock ? "DS 16756991 Hz (true DS pitch)" : "16777216 Hz (+2.09 cents, legacy)");
     }
@@ -363,6 +364,7 @@ typedef struct {
     int modPitch;     /* type 0 term, 1/64 semitones */
     int modPan;       /* type 2 term, pan units */
     float modVolMul;  /* type 1 term as a gain multiplier */
+    int modVolDb;     /* type 1 term in tenths of a dB, as the driver sums it */
     float appliedVolMul;
     int appliedModPan;
     int sweepPitch;   /* glide offset at note-on, 1/64 semitones */
@@ -874,11 +876,15 @@ static int seq_volume_attenuation(unsigned volume) {
     return s_seqSustainSquareDb[volume > 127 ? 127 : volume];
 }
 
+/* The sequence volume stack in tenths of a dB (the SDK's decibel unit). */
+static int seq_volume_db(SeqSlot *slot, SeqTrack *track, int velocity) {
+    return seq_volume_attenuation(velocity) + seq_volume_attenuation(track->volume) +
+           seq_volume_attenuation(track->expression) + seq_volume_attenuation(slot->volume) +
+           seq_volume_attenuation(s_playerVolume[slot->playerNo]) + seq_volume_attenuation(slot->fadeVol);
+}
+
 static int seq_final_volume(SeqSlot *slot, SeqTrack *track, int velocity) {
-    int attenuation = seq_volume_attenuation(velocity) + seq_volume_attenuation(track->volume) +
-                      seq_volume_attenuation(track->expression) + seq_volume_attenuation(slot->volume) +
-                      seq_volume_attenuation(s_playerVolume[slot->playerNo]) + seq_volume_attenuation(slot->fadeVol);
-    return SND_CalcChannelVolume(attenuation);
+    return SND_CalcChannelVolume(seq_volume_db(slot, track, velocity));
 }
 
 /* The one place a sounding note's channel volume is written: the
@@ -892,15 +898,22 @@ static int seq_final_volume(SeqSlot *slot, SeqTrack *track, int velocity) {
 static void seq_apply_note_volume(SeqSlot *slot, SeqTrack *track, SeqNote *note) {
     int volume;
     if (!note->wave) return;
-    volume = seq_final_volume(slot, track, note->velocity);
     if (note->enveloped) {
-        /* The type-1 (volume) LFO term multiplies in with the
-         * envelope gain — the driver adds its tenths-of-a-dB term
-         * to the channel's volume sum, which is the same product
-         * in this linear domain. */
-        int scaled = (int)((float)(volume & 127) * note->envLevel * note->modVolMul + 0.5f);
-        if (scaled > 127) scaled = 127;
-        volume = (volume & ~127) | scaled;
+        /* The driver adds the envelope level (its 1/1280 dB units
+         * >> 7) and the type-1 (volume) LFO term (tenths of a dB)
+         * to the channel's decibel sum, and only then converts the
+         * sum to a 7-bit volume and a data shift. Scaling the
+         * already-converted 7-bit volume instead (the old code)
+         * left quiet notes and release tails in coarse steps that
+         * reached 0 early: a -40 dB tail of a full-volume note was
+         * 127 * 0.01 = 1 step, where the driver's data shift
+         * (1/16) keeps it at 20 steps. */
+        int db = seq_volume_db(slot, track, note->velocity);
+        if (note->env.amp <= -SEQ_ENV_AMP_RANGE) db = -32768;
+        else db += (int)floorf(note->env.amp / 128.0f) + note->modVolDb;
+        volume = SND_CalcChannelVolume(db);
+    } else {
+        volume = seq_final_volume(slot, track, note->velocity);
     }
     note->appliedVolMul = note->modVolMul;
     NNS_SndWaveOutSetVolume(note->wave, volume);
@@ -1048,6 +1061,7 @@ static void seq_note_start_mod(SeqTrack *track, SeqNote *voice, u32 durationTick
     voice->modPitch = 0;
     voice->modPan = 0;
     voice->modVolMul = 1.0f;
+    voice->modVolDb = 0;
     voice->appliedVolMul = 1.0f;
     voice->appliedModPan = 0;
     voice->sweepPitch = track->sweepPitch;
@@ -1092,6 +1106,7 @@ static void seq_mod_step(SeqTrack *track, SeqNote *note) {
     note->modPitch = 0;
     note->modPan = 0;
     note->modVolMul = 1.0f;
+    note->modVolDb = 0;
     if (modulating) {
         int param = seq_cnv_sine(note->modCounter >> 8) * (int)note->modRange * (int)note->modDepth;
         u32 counter;
@@ -1103,7 +1118,10 @@ static void seq_mod_step(SeqTrack *track, SeqNote *note) {
          * (audio-round3.md Target 3b): pitch mod ran 6.8% hot,
          * volume mod 6.3% shallow; pan was already right. */
         case 0: note->modPitch = (param * 60) >> 14; break;
-        case 1: note->modVolMul = powf(10.0f, (float)(param >> 8) / 200.0f); break;
+        case 1:
+            note->modVolDb = param >> 8;
+            note->modVolMul = powf(10.0f, (float)note->modVolDb / 200.0f);
+            break;
         case 2: note->modPan = param >> 8; break;
         default: break;
         }
@@ -1157,7 +1175,12 @@ static int seq_synth_sweep_offset(int total, u32 len, BOOL manual, int drvTick,
 static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSeconds,
                           int sweepTotal, u32 sweepLen, BOOL sweepManual,
                           float seqTickSeconds, float *releaseSeconds) {
-    float freq = 440.0f * powf(2.0f, (float)((note - 69) * 64 + pitch) / (12 * 64));
+    /* SOUND_FREQ(440*8) is a timer of 2^24 / 3520 ticks, but the DS
+     * timer counts at 16756991 Hz, so key 69 really sounds 2.09 cents
+     * under 440 Hz. With the DS clock on, the synth follows it like
+     * the sampled notes do; off, it keeps the exact 440 Hz. */
+    const float clockScale = (float)seq_timer_clock() / 16777216.0f;
+    float freq = 440.0f * clockScale * powf(2.0f, (float)((note - 69) * 64 + pitch) / (12 * 64));
     /* The baked envelope is the driver envelope (SeqEnv), stepped
      * at the driver's tick: the gate spans a whole number of
      * ticks, then the release falls from the level the gate
@@ -1227,7 +1250,7 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
              * driver tick. Without a sweep this is the old constant
              * rate, bit-identical. */
             stepTick = tickIdx;
-            stepRate = 8.0f * 440.0f *
+            stepRate = 8.0f * 440.0f * clockScale *
                        powf(2.0f, (float)((note - 69) * 64 + pitch +
                                           seq_synth_sweep_offset(sweepTotal, sweepLen,
                                                                  sweepManual, tickIdx, t,
