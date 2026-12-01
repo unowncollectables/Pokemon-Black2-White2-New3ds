@@ -124,6 +124,10 @@ unsigned StrmPcm_Volume(const StrmPcm *stream) {
     return stream->volume;
 }
 
+unsigned StrmPcm_Channels(const StrmPcm *stream) {
+    return stream->channels;
+}
+
 static int refill(StrmPcm *stream) {
     uint32_t block = stream->position / stream->blockFrames;
     uint32_t within = stream->position % stream->blockFrames;

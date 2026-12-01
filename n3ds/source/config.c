@@ -11,7 +11,8 @@
  * from this table resolves to the caller's fallback. GPU geometry,
  * widescreen 3D and sharp game text default on: they are the owner's
  * everyday hardware setup (Run 38), as SoulSilver ships its proven
- * display path on. A key already
+ * display path on. The DS pitch clock and low notes in tune default
+ * on too: the owner runs both on hardware (build 47 logs). A key already
  * in config.txt keeps its value; a key never written takes the new
  * default. */
 static const struct {
@@ -29,7 +30,9 @@ static const struct {
     { "gpu_compose_windows", 0 },
     { "bottom_fill", 1 },
     { "frame_pacing", 1 },
-    { "audio_low_notes", 0 },
+    { "audio_low_notes", 1 },
+    { "audio_ds_clock", 1 },
+    { "audio_dsp_limiter", 0 },
     { "readback_split", 0 },
     { "battery_warn", 0 },
     { "gx_fast", 1 },
