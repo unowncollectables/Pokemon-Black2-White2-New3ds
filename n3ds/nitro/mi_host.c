@@ -31,6 +31,40 @@ static void pbw2_note_lcdc(const void *mapped, u32 size) {
     if (PbW2_VramResolveArm(mapped, &arm)) PbW2_VramNoteLcdcWrite(arm, size);
 }
 
+/* A fill into VRAM, split by PbW2_VramFillRanges so a fill through a
+ * closed LCDC window writes nothing, as on a DS. The field's building
+ * fade-in clears 0x06800000 (bank A's window) after mapping only bank D
+ * to LCDC; on hardware that clear lands nowhere, but here it wiped the
+ * room's textures in bank A about a second after entering (Run 47,
+ * Floccesy Pokemon Center: 42 of 44 textures flat from scene frame 60).
+ * Copies are not split: the port's own uploads write through closed
+ * windows on purpose. */
+static void pbw2_fill(void *dest, u32 size, u32 value, unsigned unit) {
+    u8 *d = pbw2_map_ptr(dest);
+    u32 arm;
+    u32 starts[9], lengths[9];
+    unsigned n = 1;
+    if (PbW2_VramResolveArm(d, &arm)) n = PbW2_VramFillRanges(arm, size, starts, lengths);
+    else {
+        arm = 0;
+        starts[0] = 0;
+        lengths[0] = size;
+    }
+    for (unsigned r = 0; r < n; ++r) {
+        u8 *p = d + (starts[r] - arm);
+        u32 bytes = lengths[r];
+        pbw2_prepare_lcdc(p, bytes);
+        if (unit == 4) {
+            for (u32 i = 0; i + 4 <= bytes; i += 4) *(u32 *)(p + i) = value;
+        } else if (unit == 2) {
+            for (u32 i = 0; i + 2 <= bytes; i += 2) *(u16 *)(p + i) = (u16)value;
+        } else {
+            memset(p, (u8)value, bytes);
+        }
+        pbw2_note_lcdc(p, bytes);
+    }
+}
+
 static void pbw2_note_copy(void *dest, u32 size) {
     if ((u32)(uintptr_t)dest >= 0x05000000u && (u32)(uintptr_t)dest < 0x08000000u) {
         PbW2_VramNoteLoad(size);
@@ -56,11 +90,8 @@ void MI_CpuCopy8(const void *src, void *dest, u32 size) {
 void MI_CpuFill8(void *dest, u8 value, u32 size) {
     if (size && dest) {
 #if defined(PBW2_LINK_GAME)
-        void *d = pbw2_map_ptr(dest);
         pbw2_note_copy(dest, size);
-        pbw2_prepare_lcdc(d, size);
-        memset(d, value, size);
-        pbw2_note_lcdc(d, size);
+        pbw2_fill(dest, size, value, 1);
 #else
         memset(dest, value, size);
 #endif
@@ -101,17 +132,14 @@ void MIi_CpuCopy32(const void *src, void *dest, u32 size) {
 
 void MIi_CpuClear32(u32 value, void *dest, u32 size) {
 #if defined(PBW2_LINK_GAME)
-    dest = pbw2_map_ptr(dest);
-    pbw2_prepare_lcdc(dest, size);
-#endif
+    pbw2_fill(dest, size & ~3u, value, 4);
+#else
     u32 *p = dest;
     u32 words = size / 4u;
     u32 i;
     for (i = 0; i < words; i++) {
         p[i] = value;
     }
-#if defined(PBW2_LINK_GAME)
-    pbw2_note_lcdc(p, size);
 #endif
 }
 
@@ -194,18 +222,15 @@ void MIi_CpuCopy16(const void *src, void *dest, u32 size) {
 }
 
 void MIi_CpuClear16(u16 value, void *dest, u32 size) {
-    u32 i;
 #if defined(PBW2_LINK_GAME)
-    dest = pbw2_map_ptr(dest);
-    pbw2_prepare_lcdc(dest, size);
-#endif
+    pbw2_fill(dest, size & ~1u, value, 2);
+#else
+    u32 i;
     u16 *p = dest;
     u32 words = size / 2u;
     for (i = 0; i < words; i++) {
         p[i] = value;
     }
-#if defined(PBW2_LINK_GAME)
-    pbw2_note_lcdc(p, size);
 #endif
 }
 
