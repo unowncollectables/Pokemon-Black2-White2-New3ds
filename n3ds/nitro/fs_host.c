@@ -644,7 +644,12 @@ static void pf_learn(const char *path, uint32_t block, uint32_t fileSize) {
  * inside the window) — so the worker keeps them resident for the
  * next encounter. SoulSilver files the identical ring at the
  * identical moment (battleLearn in romcache3ds.c). */
+#if defined(PBW2_LINK_GAME)
 extern bool PbW2_G3RasterInBattle(void);
+#else
+/* The default shell links no rasterizer and never battles. */
+static bool PbW2_G3RasterInBattle(void) { return false; }
+#endif
 static void pf_battle_file(void) {
     bool inBattle = PbW2_G3RasterInBattle();
     if (inBattle == s_pfWasBattle) return;

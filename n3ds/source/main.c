@@ -438,7 +438,9 @@ int main(int argc, char **argv) {
     aptHook(&s_aptCookie, apt_hook, NULL);
     Save_Init();
     Settings_Init(PBW2_SD_DIR);
-    Companion_Init();
+#if defined(PBW2_LINK_GAME)
+    Companion_Init(); /* companion.c is linked with the game only */
+#endif
     /* Measure the 804 MHz speed-up main asked for above (the log line
      * only ever said "requested"); config is live from Settings_Init. */
     PbW2_SpeedCheck();
