@@ -39,8 +39,8 @@ void PbW2_G3SetFastPaths(bool enabled);
  * BOX_TEST and the matrix reads the game makes stay on the game
  * thread; every command the rasterizer runs is recorded instead, with
  * the matrices, 3D registers and VRAMCNT it will read, and run later
- * at a drain point (the swap, a VRAM upload, a full queue, any raster
- * call from outside). 0 = off (direct, as before). 1 = deferred on the
+ * at a drain point (the end of the frame, after the VBlank wait; a
+ * VRAM upload; a full queue; any raster call from outside). 0 = off (direct, as before). 1 = deferred on the
  * game thread itself: no speed-up, but every frame takes the record
  * path, so test-g3 and a hardware run can prove the records carry all
  * the raster reads. Applies at the next swap. */
@@ -49,6 +49,11 @@ int PbW2_G3DeferMode(void);
 /* Run every recorded command now (game thread; no-op when nothing is
  * queued or while a drain is already running). */
 void PbW2_G3DeferDrain(void);
+/* PbW2_G3RasterDeferSwap's g3_thread side (game thread). Opening the
+ * swap window (true) is recorded when deferring, and then returns true:
+ * the runner applies it in order. Closing it (false) runs the queue and
+ * returns false, so the raster publishes a held swap. */
+bool PbW2_G3DeferSwapWindow(bool enabled);
 extern unsigned char PbW2_G3Fast;
 #ifdef PBW2_G3_SELFCHECK
 /* Fast results that disagreed with their reference (test builds). */

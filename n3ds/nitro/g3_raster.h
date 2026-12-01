@@ -70,8 +70,14 @@ void PbW2_G3RasterCaptureFrameRegs(PbW2_G3FrameRegs *out);
 void PbW2_G3RasterUseFrameRegs(const PbW2_G3FrameRegs *regs);
 /* The seven VRAMCNT A-G bytes, or NULL for the live registers. */
 void PbW2_G3RasterUseVramcnt(const u8 *vramcnt);
-/* A GPU swap held by DeferSwap and not yet published. */
+/* A swap held by DeferSwap, or by the g3_thread runner, and not yet
+ * published. */
 bool PbW2_G3RasterSwapPending(void);
+/* SWAP_BUFFERS run by the g3_thread runner (never publishes), and the
+ * game thread's publish of one that the direct path would have
+ * published at once (after every drain). */
+void PbW2_G3RasterQueuedSwap(u32 flags, bool capture);
+void PbW2_G3RasterPublishQueuedSwap(void);
 /* The single presenter can borrow the native frame until it finishes composing. */
 /* eyeShiftPx (stereo, present-driven): 0 = flat (the historical path,
  * byte-identical). >0 = right eye, <0 = left eye; magnitude is the
