@@ -4,6 +4,15 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Display defaults and rules alignment (branch claude/project-thread-w35d58)
+
+Base: main c1401a221 (#58). Goal: the SoulSilver port's standard.
+
+- **Defaults:** `gpu_geometry`, `wide_field` and `sharp_text` now default **on** in `kCfgDefaults` (config.c), the owner's everyday setup in Run 38. A key already in `config.txt` keeps its value, and a migrated `display.cfg` writes every row, so only rows never set change. The interior flat-texture bug (#58) is on the GPU path, so until it is fixed SYSTEM → GPU geometry off is the workaround.
+- **Rules:** AGENTS.md, PLAN.md and §1 here now say the repo is public on purpose, `soft_reset` (default on) is the player's reset, a toggle proven on hardware becomes the default, and White 2 playtesting follows Black 2's as HeartGold followed SoulSilver.
+
+Hardware to check: on a fresh `config.txt`, the field draws on the GPU, wide, with sharp text; L+R+Y shows those three rows on.
+
 ## Playdoh interiors: diagnostics round (branch grok/playdoh-interiors)
 
 Base: main d98c4b3130 (#57). Symptom: every building interior has looked flat or untextured since the port started. In Run 38's Pokémon Center photo, the Nurse and player sprites are also missing. Nate's clue: "I see them for a sec then it flashes away".
@@ -328,7 +337,7 @@ counters emit through boot. Field timing still needs a route capture.
 
 ## Widescreen 3D
 
-L+R+Y opens Display settings. Widescreen 3D defaults off. For a full top-screen
+L+R+Y opens Display settings. Widescreen 3D defaults on. For a full top-screen
 viewport it expands the horizontal clip volume by 25 percent. The CPU and
 PICA200 renderers can draw 32 extra columns on each side. The compositor keeps
 the original 256 columns for HUD placement and DS display capture. Eligible
@@ -340,7 +349,7 @@ The compositor masks BG0 in the center and at the screen edges. Sharp
 glyphs follow the same window visibility as their source layer.
 Layer blending and capture can still
 use centered 4:3 presentation. Display toggles are saved when changed.
-The default-off Sharp game text option draws eligible glyphs in scaled DS BG windows at one LCD pixel per font pixel, including foreground
+The default-on Sharp game text option draws eligible glyphs in scaled DS BG windows at one LCD pixel per font pixel, including foreground
 text over native 3D. It restores the recorded opaque background during
 presentation and keeps DS window data intact. Glyph pixels with transparent
 backgrounds, incompatible effects or clipping use the existing sampling path.
@@ -1156,8 +1165,10 @@ Hard rules (do not break these):
   must not create one and must not write one on boot, exit, or from a
   settings toggle.
 - Every new gameplay feature is a toggle in the in-game Settings screen
-  (L+R+Y). Risky ones default **off**. No randomizer, cheats, or
-  fast-forward. The game does not reset or relaunch itself.
+  (L+R+Y). Risky ones default **off**; a toggle proven on hardware
+  becomes the default. No randomizer, cheats, or fast-forward. The game
+  never resets on its own; L+R+START+SELECT (`soft_reset`) is the
+  player's reset.
 - Credit reused GPL work in `n3ds/THIRD_PARTY.md`.
 - Do not build or commit a CIA. The user builds installers with their own
   Builder (see §11).
@@ -1446,7 +1457,7 @@ so a swap cannot reveal an older boot framebuffer.
 6. **Quality-of-life features**, each a default-off Settings toggle.
    Port ideas from the sister New 3DS repos first (see §12).
 
-Do not start a randomizer, fast-forward, or any self-reset path.
+Do not start a randomizer, fast-forward, or any automatic reset path.
 
 ## 9. CI
 
