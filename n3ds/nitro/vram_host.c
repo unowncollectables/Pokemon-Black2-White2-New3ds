@@ -4,6 +4,7 @@
 #if defined(PBW2_LINK_GAME)
 
 #include "types.h"
+#include "log.h"
 #include "nitro/gx.h"
 #include <stdint.h>
 #include <string.h>
@@ -70,6 +71,52 @@ void PbW2_VramNoteLcdcWrite(u32 address, u32 bytes) {
             __atomic_store_n(&s_lcdcRevision[bank], revision, __ATOMIC_RELEASE);
         }
     }
+}
+
+unsigned PbW2_VramFillRanges(u32 address, u32 bytes, u32 *starts, u32 *lengths) {
+    static const u32 boundary[] = {
+        HW_LCDC_VRAM_A, HW_LCDC_VRAM_B, HW_LCDC_VRAM_C, HW_LCDC_VRAM_D,
+        HW_LCDC_VRAM_E, HW_LCDC_VRAM_F, HW_LCDC_VRAM_G, HW_LCDC_VRAM_H,
+    };
+    static unsigned s_dropLogs;
+    u64 end = (u64)address + bytes;
+    if (!bytes || address >= HW_LCDC_VRAM_H || end <= HW_LCDC_VRAM_A) {
+        starts[0] = address;
+        lengths[0] = bytes;
+        return bytes ? 1 : 0;
+    }
+    unsigned n = 0;
+    u32 at = address;
+    if (at < HW_LCDC_VRAM_A) {
+        starts[n] = at;
+        lengths[n++] = HW_LCDC_VRAM_A - at;
+        at = HW_LCDC_VRAM_A;
+    }
+    for (unsigned bank = 0; bank < 7 && at < end; ++bank) {
+        if (at >= boundary[bank + 1]) continue;
+        u32 stop = end < boundary[bank + 1] ? (u32)end : boundary[bank + 1];
+        u8 control = PBW2_VU8(0x04000240 + bank);
+        if ((control & 0x87) == 0x80) {
+            if (n && starts[n - 1] + lengths[n - 1] == at) lengths[n - 1] += stop - at;
+            else {
+                starts[n] = at;
+                lengths[n++] = stop - at;
+            }
+        } else if (s_dropLogs < 16) {
+            ++s_dropLogs;
+            Log_Line("VRAM", "fill of %u bytes at 0x%08x skips bank %c (VRAMCNT 0x%02x, LCDC window closed), as on a DS",
+                     (unsigned)(stop - at), (unsigned)at, 'A' + bank, control);
+        }
+        at = stop;
+    }
+    if (at < end) {
+        if (n && starts[n - 1] + lengths[n - 1] == at) lengths[n - 1] += (u32)(end - at);
+        else {
+            starts[n] = at;
+            lengths[n++] = (u32)(end - at);
+        }
+    }
+    return n;
 }
 
 u32 PbW2_VramBankRevision(unsigned bank) {

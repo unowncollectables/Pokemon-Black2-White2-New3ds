@@ -1363,6 +1363,17 @@ literal `0x06000000` in a way that folds into a `R_ARM_ABS32` reloc
 subtype 15. The compare uses a split `arm_base` (`0x05000000+0x01000000`).
 Always run `scripts/n3ds_check_3dsx_reloc.py` after 3dsxtool.
 
+The host keeps every bank's bytes behind the LCDC window (`s_lcdc`)
+whatever VRAMCNT says, but a DS writes through `0x06800000+` only into
+banks that are enabled with MST 0. CPU and DMA fills (`MIi_CpuClear32`,
+`MIi_CpuClear16`, `MI_CpuFill8`, `PbW2_TryDmaFill32`) are split with
+`PbW2_VramFillRanges` and skip banks whose window is closed, logging the
+first 16 as `[VRAM] fill of N bytes ... skips bank X`. This fixed the flat
+Pokémon Center: the building fade-in maps only bank D to LCDC and then
+clears `0x06800000` (bank A's window), which wiped the room's textures
+about a second after entering. Copies are not split, because the port's
+own uploads and `g3_fidelity` write through closed windows.
+
 CDEMO (overlay 264): display mode 5, BG2/BG3 16bpp DC bitmaps 256×256.
 BG2 base `0x00000`, BG3 `0x20000`. Frames are LZ11 (type `0x11`),
 uncompressed `0x20000`; `CDemo_LoadMovieFrame` DMAs the first `0x18000`

@@ -84,13 +84,19 @@ BOOL PbW2_TryDmaFill32(void *dest, u32 data, u32 size) {
         return FALSE;
     }
     PbW2_VramNoteLoad(size);
-    p = PbW2_VramMap((void *)(uintptr_t)darm);
-    words = size / 4u;
-    PbW2_G3RasterBeforeLcdcWrite(darm, size);
-    for (i = 0; i < words; i++) {
-        p[i] = data;
+    /* Only the banks whose LCDC window is open take the fill, as on a DS
+     * (see pbw2_fill in mi_host.c). */
+    u32 starts[9], lengths[9];
+    unsigned n = PbW2_VramFillRanges(darm, size & ~3u, starts, lengths);
+    for (unsigned r = 0; r < n; ++r) {
+        p = PbW2_VramMap((void *)(uintptr_t)starts[r]);
+        words = lengths[r] / 4u;
+        PbW2_G3RasterBeforeLcdcWrite(starts[r], lengths[r]);
+        for (i = 0; i < words; i++) {
+            p[i] = data;
+        }
+        PbW2_VramNoteLcdcWrite(starts[r], lengths[r]);
     }
-    PbW2_VramNoteLcdcWrite(darm, size);
     return TRUE;
 }
 
