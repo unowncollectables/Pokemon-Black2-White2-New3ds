@@ -437,7 +437,6 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
                 return build_fail(WHY_NOT_TEXT);
             }
             if (n < 0) return build_fail(WHY_FULL);
-            if (atlas->text) return build_fail(WHY_TEXT);
             if (n && frame->runCount < sizeof frame->runs / sizeof frame->runs[0]) {
                 frame->runs[frame->runCount].start = (u16)frame->count;
                 frame->runs[frame->runCount].count = (u16)n;
@@ -464,6 +463,11 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
         }
     }
     if (!build_windows(frame, regs, dc, haveObjs ? &objects : NULL)) return build_fail(WHY_WINDOW_EDGE);
+    /* Sharp text: drawn at DS resolution here; the present stamps the
+     * native glyphs over it (PbW2_GcText). Until then such frames
+     * stayed on the CPU (cpu because: sharp-text), which in battle
+     * was nearly every frame. */
+    frame->text = atlas->text;
     const u16 *palette = (const u16 *)PbW2_VramMap((void *)HW_BG_PLTT);
     u16 c = palette[0];
     frame->backdrop = (u16)(((c & 31) << 11) | (((c >> 5) & 31) << 6) | ((c >> 10) & 31));

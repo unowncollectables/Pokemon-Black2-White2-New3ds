@@ -230,6 +230,9 @@ const uint16_t *PbW2_GcAcquire(int set, uint32_t seq);
 /* The MASTER_BRIGHT value the set's frame was built with (read after a
  * successful acquire). */
 uint16_t PbW2_GcBright(int set);
+/* Whether the set's frame shows sharp-text glyph tiles (GcFrame.text):
+ * the present then stamps the native glyphs over the picture. */
+bool PbW2_GcText(int set);
 void PbW2_GcRelease(void);
 void PbW2_GcCounters(unsigned *emitted, unsigned *fenced, unsigned *recomposed, unsigned *refused);
 
