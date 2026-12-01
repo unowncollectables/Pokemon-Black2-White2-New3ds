@@ -14,6 +14,7 @@
 #include "nitro/fx.h"
 #include "nitro/gx.h"
 #include "nnsys/g3d.h"
+#include "btl_prof.h"
 
 // How a ground's animation runs
 enum {

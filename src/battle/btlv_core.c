@@ -34,12 +34,12 @@
 #include "moveeffect/btlv_effect.h"
 #include "nitro/gx.h"
 #include "nitro/hw.h"
-#include "pbw2_prof.h"
 #include "pml/move.h"
 #include "system/gf_font.h"
 #include "text/system/battle_view_core.h"
 
 #ifdef PBW2_N3DS
+#include "btl_prof.h"
 #include "log.h"
 #endif
 
