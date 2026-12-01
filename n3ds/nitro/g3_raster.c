@@ -1762,9 +1762,19 @@ static unsigned gpu_material(const Texture *texture) {
     return i;
 }
 
+/* The whole number of repeat periods that brings a triangle's smallest
+ * coordinate into [0, period). Negative coordinates were always moved up
+ * (the DS floor rule for negative texels); large positive ones are now
+ * moved down as well. The sampled texel is the same either way -- a
+ * whole period of a repeating or mirrored axis -- but the PICA's texture
+ * unit keeps far fewer bits of a large coordinate than the host GPU
+ * Azahar renders with, so map geometry whose UVs sit many periods from
+ * zero sampled one texel per triangle on hardware (the flat "playdoh"
+ * interiors) while every emulator frame looked right. */
 static float repeat_shift(float a, float b, float c, float period) {
     float min = fminf(a, fminf(b, c));
-    return min < 0.0f ? ceilf(-min / period) * period : 0.0f;
+    if (min >= 0.0f && min < period) return 0.0f;
+    return -floorf(min / period) * period;
 }
 
 /* Scene diagnostics for the "playdoh interiors" hunt: which scene
