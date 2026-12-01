@@ -334,11 +334,13 @@ int PbW2_G3DeferMode(void) {
 
 static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words);
 
-void PbW2_G3DeferDrain(void) {
-    if (s_deferDraining || !s_deferLen) return;
-    s_deferDraining = true;
-    ++s_deferStats.drains;
-    MtxFx44 clip, texture, vector;
+/* The runner's matrices: the last DEFER_MTX run. They outlive a run,
+ * because a full queue runs mid-stream (defer_reserve). */
+static MtxFx44 s_runClip, s_runTexture, s_runVector;
+
+/* Run every queued record; the raster keeps the recorded inputs. */
+static void defer_run(void) {
+    MtxFx44 *clip = &s_runClip, *texture = &s_runTexture, *vector = &s_runVector;
     u32 offset = 0;
     while (offset < s_deferLen) {
         u32 header = s_deferQueue[offset++];
@@ -346,12 +348,12 @@ void PbW2_G3DeferDrain(void) {
         const u32 *payload = s_deferQueue + offset;
         switch (header & 0xff) {
         case DEFER_CMD:
-            PbW2_G3RasterCommand((header >> 8) & 0xff, payload, &clip, &texture, &vector);
+            PbW2_G3RasterCommand((header >> 8) & 0xff, payload, clip, texture, vector);
             break;
         case DEFER_MTX:
-            memcpy(&clip, payload, sizeof clip);
-            memcpy(&texture, payload + 16, sizeof texture);
-            memcpy(&vector, payload + 32, sizeof vector);
+            memcpy(clip, payload, sizeof *clip);
+            memcpy(texture, payload + 16, sizeof *texture);
+            memcpy(vector, payload + 32, sizeof *vector);
             break;
         case DEFER_VRAMCNT:
             PbW2_G3RasterUseVramcnt((const u8 *)payload);
@@ -366,6 +368,13 @@ void PbW2_G3DeferDrain(void) {
         offset += words;
     }
     s_deferLen = 0;
+}
+
+void PbW2_G3DeferDrain(void) {
+    if (s_deferDraining || !s_deferLen) return;
+    s_deferDraining = true;
+    ++s_deferStats.drains;
+    defer_run();
     PbW2_G3RasterUseVramcnt(NULL);
     PbW2_G3RasterUseFrameRegs(NULL);
     /* The next record starts from nothing: resend every input. */
@@ -375,8 +384,10 @@ void PbW2_G3DeferDrain(void) {
 
 static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words) {
     if (s_deferLen + 1 + words > DEFER_WORDS) {
+        /* Make room without a drain: the records still to come rely on
+         * the inputs already sent (the matrices, VRAMCNT, registers). */
         ++s_deferStats.full;
-        PbW2_G3DeferDrain();
+        defer_run();
     }
     u32 *record = s_deferQueue + s_deferLen;
     record[0] = kind | (opcode << 8) | (words << 16);
