@@ -90,8 +90,12 @@ static void *s_pcm[WAVE_HOST_CHANNELS];
  * buffer layout handed to NDSP are unchanged. Budget: 99% of the
  * ROM's 8,714 waves decode to <= 67 KiB, 8,709 to <= 256 KiB, the
  * largest (GF logo) to 452 KiB; 22 voices of typical waves plus one
- * or two large ones fit in 2 MiB. All of this is under s_waveLock. */
-#define WAVE_ARENA_BYTES (2u * 1024u * 1024u)
+ * or two large ones fit in 2 MiB. All of this is under s_waveLock.
+ * Run 37 filled 2 MiB once on the title screen (1939 KiB live) and a
+ * slot fell back to its own buffer, allocated on the audio thread; the
+ * arena is now 3 MiB (linear free stays above 20 MiB in every scene)
+ * so that fallback is not taken in normal play. */
+#define WAVE_ARENA_BYTES (3u * 1024u * 1024u)
 #define WAVE_BLOCK_ALIGN 128u
 static u8 *s_arena;
 static u32 s_blockOff[WAVE_HOST_CHANNELS], s_blockSize[WAVE_HOST_CHANNELS];

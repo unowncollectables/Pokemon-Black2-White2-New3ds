@@ -511,6 +511,12 @@ The run boots with `gpu_compose` 0 and `readback_split` 0. Both are switched on 
 - Not touched: `seq_player.c` (Ghost/Muse's SE-rate lane) and the 48 kHz ceiling (bends after note-on decimation need re-decimation mid-note).
 - test-wave: off keeps 4 kHz; on plays 2 kHz at 2 kHz and floors 200 Hz at 256 Hz.
 
+## Run 37 bug-fix pass (grok/bugfix-run37)
+
+- **Frame pacing** (`frame_pacing`, SYSTEM, default on): one present per finished game frame. Run 37 field: LCD 60 distinct pictures vs main-loop ~46 game frames/s (l.1467-1535), so presents were not tied to game frames. Cost: the host sleeps (LightEvent) up to 12 ms after a vblank for the frame's transfers and render (field render ~3.4 ms); no game-thread wait. `[PACE]` line every 8 s.
+- **Bottom fill** (`bottom_fill`, LOOK, default on): 256x192 to 320x240 in every scene; the wide-bottom 1:1 blit is skipped while it is on.
+- **Wave arena** 2 to 3 MiB (Run 37 l.293: one fallback on the title screen).
+
 ## Sound: independent findings, measured (no fix, per steering; Ghost's round 6 owns the SE-rate fix)
 
 Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT from `extract/` plus `res/sound`.

@@ -120,7 +120,7 @@ static const char *check_waves(void) {
 }
 
 /* Wave PCM arena (grok/linear-budget): 23 voices of 200,000-sample
- * waves overflow the 2 MiB arena; the overflow voices fall back to their
+ * waves overflow the 3 MiB arena; the overflow voices fall back to their
  * own buffers and every voice still gets its exact PCM. A larger wave
  * after all voices finished is served by reclaiming idle blocks. */
 static s8 s_big[300000];

@@ -14,6 +14,8 @@ void GxShim_Present(uint32_t flags);
 void Present_Clear(uint32_t flags);
 void Present_DrawBottomCached(const u16 *src, uint32_t options, const u32 *ink);
 void Present_Flush(void);
+/* Setting bottom_fill (LOOK, default on): bottom scaled to fill the LCD. */
+bool Present_BottomFill(void);
 bool Present_TouchToGame(uint16_t px, uint16_t py, uint16_t *x, uint16_t *y);
 void Present_DrawGame(gfxScreen_t screen, const uint16_t *src, uint32_t options);
 void Present_DrawGameWithText(gfxScreen_t screen, const uint16_t *src, uint32_t options, const u32 *ink);

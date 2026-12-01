@@ -185,7 +185,7 @@ enum {
      * past index 7 into the next tab's stage cells. */
     MAX_ROWS = 16,
 };
-static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
+__attribute__((unused)) static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
 
 /* Rehousing map (menu-parity.md SS4.1): display rows -> LOOK, Export
  * save -> SYSTEM #1 (SS's SYSTEM export slot), FPS counter -> DEBUG
@@ -196,7 +196,7 @@ static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SY
  * must-NOT-copy list binds (no SELECT=reset, no skip-intro, no shiny
  * odds, no no-wild-battles). PLAY row #1 is the follower toggle
  * (Followers Stage 1); further PLAY rows arrive with their features. */
-static RowDef s_lookRows[ROWS + 4];
+static RowDef s_lookRows[ROWS + 5];
 static const RowDef s_battleRows[] = {
     { "Battle Y info", "catch_overlay", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Press Y in a wild battle for a read-only info overlay (species, level, hunt counts). Catch odds, damage and trainer pages are not in this pack. Off = unchanged." },
     { "Hunt counter", "hunt_counter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Count wild encounters, shinies and soft resets in hunt.txt in the game SD directory. Never writes the save. Off = no file I/O." },
@@ -222,6 +222,7 @@ static const RowDef s_playRows[] = {
 };
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
+    { "Frame pacing", "frame_pacing", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show each finished game frame exactly once, never a half-updated one. Smoother movement. Off presents on every LCD refresh, as before." },
     { "Soft reset", "soft_reset", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "L+R+START+SELECT relaunches the game, as on the DS. Off keeps the old hang. This does not add SELECT=reset or skip the intro." },
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
     { "DS pitch clock (exp.)", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play sampled music notes at the DS's true sample clock (about 2 cents lower than now). Takes effect at next launch." },
@@ -261,7 +262,7 @@ static const RowDef s_debugRows[] = {
 
 static const RowDef *tab_def(unsigned tab, unsigned *count) {
     switch (tab) {
-    case TAB_LOOK: *count = ROWS + 4; return s_lookRows;
+    case TAB_LOOK: *count = ROWS + 5; return s_lookRows;
     case TAB_BATTLE: *count = sizeof s_battleRows / sizeof s_battleRows[0]; return s_battleRows;
     case TAB_PLAY: *count = sizeof s_playRows / sizeof s_playRows[0]; return s_playRows;
     case TAB_SYSTEM: *count = sizeof s_systemRows / sizeof s_systemRows[0]; return s_systemRows;
@@ -475,6 +476,13 @@ void Settings_Init(const char *dir) {
     s_lookRows[ROWS + 3].kind = ROW_VALUE;
     s_lookRows[ROWS + 3].special = ROW_SPECIAL_NONE;
     s_lookRows[ROWS + 3].description = "Draw Settings labels with native game glyphs when the font is ready. Off falls back to stretched 8x8 text.";
+    s_lookRows[ROWS + 4].label = "Bottom screen fill";
+    s_lookRows[ROWS + 4].key = "bottom_fill";
+    s_lookRows[ROWS + 4].labels = kBoolLabels;
+    s_lookRows[ROWS + 4].nLabels = 2;
+    s_lookRows[ROWS + 4].kind = ROW_VALUE;
+    s_lookRows[ROWS + 4].special = ROW_SPECIAL_NONE;
+    s_lookRows[ROWS + 4].description = "Scale the lower game screen to fill the whole bottom LCD in every scene (no black bars). Off = the old size and wide bottom layouts.";
 
     snprintf(s_cfgPath, sizeof s_cfgPath, "%s/config.txt", dir);
     snprintf(s_loggerPath, sizeof s_loggerPath, "%s/logger.cfg", dir);
