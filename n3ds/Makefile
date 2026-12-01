@@ -32,6 +32,9 @@ CFLAGS := -DPBW2_BUILD_COMMIT=\"$(PBW2_BUILD_COMMIT)\" -g -O2 -Wall -Wno-unused-
 	-iquote$(CURDIR)/../include -I$(CURDIR)/../lib/nitro/include -I$(CURDIR)/../lib/twl/include \
 	-I$(CTRULIB)/include $(PBW2_EXTRA_INC)
 LDFLAGS := -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections
+# The b2 / w2 targets pass BUILD; a test target run on its own
+# (make test-input) builds into build/test.
+BUILD ?= build/test
 ifeq ($(PBW2_LINK_GAME),1)
 endif
 LIBPATHS := -L$(CTRULIB)/lib
