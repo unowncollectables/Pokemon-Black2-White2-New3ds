@@ -101,6 +101,67 @@ int PbW2_GcBuildTextBg(const GcTextBg *bg, GcAtlas *atlas, GcQuad *quads, unsign
     return (int)count;
 }
 
+/* A bitmap tile: the 8x8 texels from (tx, ty) of the bitmap, keyed by
+ * the address of its first texel (keys 64 direct, 65 indexed: apart
+ * from the BG keys 0-16 and the OBJ keys 32-48). */
+static int bitmap_slot(GcAtlas *atlas, const GcBitmapBg *bg, unsigned tx, unsigned ty) {
+    unsigned bytes = bg->direct ? 2 : 1;
+    const u8 *source = bg->bitmap + ((size_t)ty * bg->width + tx) * bytes;
+    bool fresh;
+    int found = atlas_lookup(atlas, source, bg->direct ? 64 : 65, &fresh);
+    if (found < 0 || !fresh) return found;
+    GcTile *t = &atlas->tiles[found];
+    t->opaque = 0;
+    for (unsigned y = 0; y < 8; ++y) {
+        const u8 *row = source + (size_t)y * bg->width * bytes;
+        for (unsigned x = 0; x < 8; ++x) {
+            u16 color = 0;
+            if (bg->direct) {
+                u16 c;
+                memcpy(&c, row + x * 2, 2);
+                if (c & 0x8000) {
+                    color = (u16)(((c & 31) << 11) | (((c >> 5) & 31) << 6) | ((c >> 10) & 31));
+                    t->opaque |= 1ull << (y * 8 + x);
+                }
+            } else if (row[x]) {
+                color = bg->colors[row[x]];
+                t->opaque |= 1ull << (y * 8 + x);
+            }
+            t->texel[y * 8 + x] = color;
+        }
+    }
+    return found;
+}
+
+int PbW2_GcBuildBitmapBg(const GcBitmapBg *bg, GcAtlas *atlas, GcQuad *quads, unsigned max) {
+    if (!bg->enabled) return 0;
+    if (bg->pa != 0x100 || bg->pb || bg->pc || bg->pd != 0x100) return -2;
+    /* Identity: screen (x, y) shows texel (x + ox, y + oy), as
+     * map_bitmap_uv computes it. The bitmap's 8x8 tiles then land on
+     * the screen whole, at (T - ox, U - oy) for tile corners T, U that
+     * are multiples of 8; sizes are multiples of 8, so a tile is wholly
+     * inside or wholly outside the bitmap, and wrapping (sizes are
+     * powers of two) keeps it whole. */
+    int ox = bg->rx >> 8, oy = bg->ry >> 8;
+    unsigned count = 0;
+    for (int u = oy & ~7; u < oy + 192; u += 8) {
+        int ty = u;
+        if (bg->wrap) ty &= (int)bg->height - 1;
+        else if (ty < 0 || ty >= (int)bg->height) continue;
+        for (int t = ox & ~7; t < ox + 256; t += 8) {
+            int tx = t;
+            if (bg->wrap) tx &= (int)bg->width - 1;
+            else if (tx < 0 || tx >= (int)bg->width) continue;
+            int slot = bitmap_slot(atlas, bg, (unsigned)tx, (unsigned)ty);
+            if (slot < 0) return -1;
+            if (!atlas->tiles[slot].opaque) continue;
+            if (count == max) return -1;
+            quads[count++] = (GcQuad){ (short)(t - ox), (short)(u - oy), (u16)slot, 0, 0 };
+        }
+    }
+    return (int)count;
+}
+
 /* An OBJ tile: rows at (start + row * rowBytes) & 0x3ffff, the address
  * draw_obj_tile_row computes for each row (the wrap can fall inside a
  * tile). Key: the masked start and the palette (32 + row for 4bpp, 48
