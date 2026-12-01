@@ -362,6 +362,9 @@ static struct {
     unsigned drains[DRAIN_REASONS];
     u64 waitTicks[DRAIN_REASONS];
 } s_deferStats;
+/* Every wait above, never reset (the SPIKE line takes per-frame
+ * differences). */
+static u64 s_deferWaitTotal;
 /* Microseconds the worker spent running records (it adds, the game
  * thread reads and clears at the log line). */
 static u32 s_deferBusyUs;
@@ -475,7 +478,11 @@ static void defer_drain(unsigned reason) {
     if (t_deferRunning || s_deferDraining || !s_deferDirty) return;
     s_deferDraining = true;
     ++s_deferStats.drains[reason];
-    s_deferStats.waitTicks[reason] += defer_wait_empty();
+    {
+        u64 waited = defer_wait_empty();
+        s_deferStats.waitTicks[reason] += waited;
+        s_deferWaitTotal += waited;
+    }
     PbW2_G3RasterUseVramcnt(NULL);
     PbW2_G3RasterUseFrameRegs(NULL);
     /* A recorded swap that would have published at its SWAP_BUFFERS
@@ -486,6 +493,10 @@ static void defer_drain(unsigned reason) {
     s_mtxSent = s_deferVramSent = s_deferRegsSent = false;
     s_deferDirty = false;
     s_deferDraining = false;
+}
+
+uint64_t PbW2_G3DeferWaitTicks(void) {
+    return s_deferWaitTotal;
 }
 
 void PbW2_G3DeferDrain(void) {
@@ -501,7 +512,9 @@ static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words) {
     u32 pad = pos + need > DEFER_WORDS ? DEFER_WORDS - pos : 0;
     if (DEFER_WORDS - (s_qHead - __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE)) < pad + need) {
         ++s_deferStats.drains[DRAIN_FULL];
-        s_deferStats.waitTicks[DRAIN_FULL] += defer_wait_empty();
+        u64 waited = defer_wait_empty();
+        s_deferStats.waitTicks[DRAIN_FULL] += waited;
+        s_deferWaitTotal += waited;
     }
     if (pad) {
         s_deferQueue[pos] = DEFER_WRAP;
