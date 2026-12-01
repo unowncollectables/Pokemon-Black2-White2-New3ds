@@ -38,7 +38,9 @@ static bool s_logged;
  * s_stereoOn mirrors the libctru 3D state so gfxSet3D is only called
  * when the 3D slider crosses zero. */
 static gfx3dSide_t s_drawSide = GFX_LEFT;
-static bool s_stereoOn;
+#if defined(PBW2_LINK_GAME)
+static bool s_stereoOn; /* the stereo path is game-only */
+#endif
 enum { GAME_WIDTH = 256, GAME_HEIGHT = 192 };
 
 typedef struct {
