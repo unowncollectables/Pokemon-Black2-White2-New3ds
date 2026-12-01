@@ -168,6 +168,8 @@ static const char *const kBoolLabels[] = { "OFF", "ON" };
 static const char *const kGpuComposeLabels[] = { "OFF", "CENSUS", "DRAW" };
 static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
 static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
+static const char *const kStereoStrengthLabels[] = { "1X", "1.5X", "2X" };
+static const char *const kFollowerSlotLabels[] = { "LEAD", "1", "2", "3", "4", "5", "6" };
 static const char *const kExportLabels[] = { "A: EXPORT", "EXPORT ON CLOSE" };
 static const char *const kLogModeLabels[] = { "QUIET", "VERBOSE" };
 static const char *const kZlzrLabels[] = { "OFF", "L / R", "B / Y" };
@@ -177,8 +179,8 @@ enum {
     TAB_LOOK = 0, TAB_BATTLE = 1, TAB_PLAY = 2, TAB_SYSTEM = 3, TAB_DEBUG = 4,
     TAB_COUNT = 5,
     /* Capacity for the widest tab's staged values. LOOK is the
-     * widest (ROWS display rows + Scale + the stereo_2d row = 11
-     * with GPU geometry); the old 8 silently aliased LOOK's rows
+     * widest (ROWS display rows + Scale + stereo_2d + 3D strength
+     * + sharp menu text); the old 8 silently aliased LOOK's rows
      * past index 7 into the next tab's stage cells. */
     MAX_ROWS = 16,
 };
@@ -193,7 +195,7 @@ static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SY
  * must-NOT-copy list binds (no SELECT=reset, no skip-intro, no shiny
  * odds, no no-wild-battles). PLAY row #1 is the follower toggle
  * (Followers Stage 1); further PLAY rows arrive with their features. */
-static RowDef s_lookRows[ROWS + 2];
+static RowDef s_lookRows[ROWS + 4];
 static const RowDef s_battleRows[] = {
     { "Battle settings come later", NULL, NULL, 0, ROW_NOTE, ROW_SPECIAL_NONE, "This build has no battle toggles." },
 };
@@ -208,6 +210,8 @@ static const RowDef s_playRows[] = {
      * presses, never presses of their own; both default OFF. */
     { "ZL / ZR buttons", "zlzr_mode", kZlzrLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "Let ZL and ZR work as L and R, or as B (hold to run) and Y (registered item)." },
     { "C-Stick", "cstick_mode", kCstickLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Let the C-Stick move like the D-Pad." },
+    { "Follower slot", "follower_slot", kFollowerSlotLabels, 7, ROW_VALUE, ROW_SPECIAL_NONE, "Which party member follows you. LEAD is unchanged. Empty, egg, or fainted slots fall back to the lead." },
+    { "Special date effects", "celebrations", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Holiday and birthday particles on the overworld. Off = no draw. Birthday dates go in config.txt as birthdays=MM-DD,... and are never written to the log." },
 };
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
@@ -249,7 +253,7 @@ static const RowDef s_debugRows[] = {
 
 static const RowDef *tab_def(unsigned tab, unsigned *count) {
     switch (tab) {
-    case TAB_LOOK: *count = ROWS + 2; return s_lookRows;
+    case TAB_LOOK: *count = ROWS + 4; return s_lookRows;
     case TAB_BATTLE: *count = sizeof s_battleRows / sizeof s_battleRows[0]; return s_battleRows;
     case TAB_PLAY: *count = sizeof s_playRows / sizeof s_playRows[0]; return s_playRows;
     case TAB_SYSTEM: *count = sizeof s_systemRows / sizeof s_systemRows[0]; return s_systemRows;
@@ -449,6 +453,20 @@ void Settings_Init(const char *dir) {
     s_lookRows[ROWS + 1].kind = ROW_VALUE;
     s_lookRows[ROWS + 1].special = ROW_SPECIAL_NONE;
     s_lookRows[ROWS + 1].description = "Depth for 2D layers in stereo: off, gentle, or foe-deeper (SoulSilver's shipped mode).";
+    s_lookRows[ROWS + 2].label = "3D strength";
+    s_lookRows[ROWS + 2].key = "stereo_strength";
+    s_lookRows[ROWS + 2].labels = kStereoStrengthLabels;
+    s_lookRows[ROWS + 2].nLabels = 3;
+    s_lookRows[ROWS + 2].kind = ROW_VALUE;
+    s_lookRows[ROWS + 2].special = ROW_SPECIAL_NONE;
+    s_lookRows[ROWS + 2].description = "How far the 3D slider shifts the two eyes: 1X is unchanged, 1.5X or 2X is stronger. The slider still has to be up.";
+    s_lookRows[ROWS + 3].label = "Sharp menu text";
+    s_lookRows[ROWS + 3].key = "sharp_menu_text";
+    s_lookRows[ROWS + 3].labels = kBoolLabels;
+    s_lookRows[ROWS + 3].nLabels = 2;
+    s_lookRows[ROWS + 3].kind = ROW_VALUE;
+    s_lookRows[ROWS + 3].special = ROW_SPECIAL_NONE;
+    s_lookRows[ROWS + 3].description = "Draw Settings labels with native game glyphs when the font is ready. Off falls back to stretched 8x8 text.";
 
     snprintf(s_cfgPath, sizeof s_cfgPath, "%s/config.txt", dir);
     snprintf(s_loggerPath, sizeof s_loggerPath, "%s/logger.cfg", dir);
@@ -615,12 +633,106 @@ static void switch_tab(unsigned tab) {
     s_top = 0;
 }
 
+
+#if defined(PBW2_LINK_GAME)
+/* L+R+X+Y screenshot: dump the current LCD framebuffers as 24-bit
+ * BMPs in the game SD directory (shot_top.bmp, shot_top_right.bmp
+ * when stereo is on, shot_bottom.bmp). Fixed names, overwrite, no
+ * dates in the filename or the log. Swallowed so the chord cannot
+ * also open Settings. */
+static void put_le16(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v & 255);
+    p[1] = (unsigned char)((v >> 8) & 255);
+}
+static void put_le32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v & 255);
+    p[1] = (unsigned char)((v >> 8) & 255);
+    p[2] = (unsigned char)((v >> 16) & 255);
+    p[3] = (unsigned char)((v >> 24) & 255);
+}
+
+static int write_lcd_bmp(const char *path, gfxScreen_t screen, gfx3dSide_t side) {
+    u16 stride = 0, land_h = 0;
+    const u16 *fb = (const u16 *)gfxGetFramebuffer(screen, side, &stride, &land_h);
+    if (!fb || stride == 0 || land_h == 0) return 0;
+    unsigned w = land_h, h = stride;
+    unsigned rowBytes = (w * 3 + 3u) & ~3u;
+    unsigned dataSize = rowBytes * h;
+    unsigned fileSize = 54 + dataSize;
+    unsigned char hdr[54];
+    memset(hdr, 0, sizeof hdr);
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    put_le32(hdr + 2, fileSize);
+    put_le32(hdr + 10, 54);
+    put_le32(hdr + 14, 40);
+    put_le32(hdr + 18, w);
+    put_le32(hdr + 22, h);
+    put_le16(hdr + 26, 1);
+    put_le16(hdr + 28, 24);
+    put_le32(hdr + 34, dataSize);
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    if (fwrite(hdr, 1, 54, f) != 54) {
+        fclose(f);
+        return 0;
+    }
+    unsigned char row[400 * 3 + 4];
+    if (rowBytes > sizeof row) {
+        fclose(f);
+        return 0;
+    }
+    memset(row, 0, rowBytes);
+    /* Column-major LCD: landscape (sx, sy) is fb[sx*stride+(stride-1-sy)].
+     * BMP is bottom-up, so file row 0 is sy = h-1. */
+    for (int y = (int)h - 1; y >= 0; --y) {
+        for (unsigned x = 0; x < w; ++x) {
+            u16 p = fb[x * stride + (stride - 1u - (unsigned)y)];
+            unsigned r = ((p >> 11) & 31) * 255 / 31;
+            unsigned g = ((p >> 5) & 63) * 255 / 63;
+            unsigned b = (p & 31) * 255 / 31;
+            unsigned o = x * 3;
+            row[o] = (unsigned char)b;
+            row[o + 1] = (unsigned char)g;
+            row[o + 2] = (unsigned char)r;
+        }
+        if (fwrite(row, 1, rowBytes, f) != rowBytes) {
+            fclose(f);
+            return 0;
+        }
+    }
+    fclose(f);
+    return 1;
+}
+
+static void dump_screenshots(void) {
+    char path[256];
+    int n = 0;
+    snprintf(path, sizeof path, "%s/shot_top.bmp", PBW2_SD_DIR);
+    n += write_lcd_bmp(path, GFX_TOP, GFX_LEFT);
+    snprintf(path, sizeof path, "%s/shot_top_right.bmp", PBW2_SD_DIR);
+    n += write_lcd_bmp(path, GFX_TOP, GFX_RIGHT);
+    snprintf(path, sizeof path, "%s/shot_bottom.bmp", PBW2_SD_DIR);
+    n += write_lcd_bmp(path, GFX_BOTTOM, GFX_LEFT);
+    Log_Line("SHOT", "dumped %d BMP%s to the game SD directory", n, n == 1 ? "" : "s");
+}
+#endif
+
 bool Settings_Handle(uint32_t down, uint32_t held) {
     /* Release-wait: after a close, swallow everything until the
      * buttons held at close have all been released. */
     if (s_waitRelease) {
         if (held & s_releaseMask) return true;
         s_waitRelease = false;
+    }
+    /* L+R+X+Y dumps the LCDs and is swallowed so it cannot also
+     * open or close Settings (that chord is L+R+Y). */
+    if ((held & KEY_L) && (held & KEY_R) && (held & KEY_X) && (held & KEY_Y) &&
+        (down & (KEY_X | KEY_Y))) {
+#if defined(PBW2_LINK_GAME)
+        if (!s_open) dump_screenshots();
+#endif
+        return true;
     }
     if ((held & KEY_L) && (held & KEY_R) && (down & KEY_Y)) {
         if (s_open)
@@ -1007,7 +1119,7 @@ void Settings_DrawTop(void) {
     u16 stride, width;
     u16 *fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &stride, &width);
     if (!fb || stride != 240 || width != 400) return;
-    s_nativeText = __atomic_load_n(&s_fontReady, __ATOMIC_ACQUIRE);
+    s_nativeText = __atomic_load_n(&s_fontReady, __ATOMIC_ACQUIRE) && PbW2_ConfigGetBool("sharp_menu_text", true);
     s_labelCount = 0;
 
     enum { LEFT = 12, RIGHT = 244, TOP = 19, BOTTOM = 173 };
@@ -1051,7 +1163,7 @@ void Settings_Draw(void) {
     u16 stride, width;
     u16 *fb = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &stride, &width);
     if (!fb || stride != 240 || width != 320) return;
-    s_nativeText = __atomic_load_n(&s_fontReady, __ATOMIC_ACQUIRE);
+    s_nativeText = __atomic_load_n(&s_fontReady, __ATOMIC_ACQUIRE) && PbW2_ConfigGetBool("sharp_menu_text", true);
     s_labelCount = 0;
     draw_canvas();
     /* Present the 256x192 canvas at 320x240 (uniform 5/4), in the

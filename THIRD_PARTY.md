@@ -7,3 +7,13 @@ and sprite drawing ideas from **widecomp.c** in
 [unowncollectables/3ds-platinum](https://github.com/unowncollectables/3ds-platinum)
 (GPL-3.0). This port reimplements that logic for the decomp-linked host without using
 melonDS or Citro3D.
+
+## Special date effects (B2W2 New 3DS port)
+
+`n3ds/source/celebrate.c` is adapted from **celebrate.c** in the SoulSilver
+New 3DS port
+([unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds),
+GPL-3.0-or-later). Particles are visual only: they do not write the party, the
+event work, or the `.sav`. This port drops SoulSilver's map-id tables,
+variant bitmap, and achievements, and draws field-wide on Unova. Birthday
+dates live only in `config.txt` and are never written to the log.
