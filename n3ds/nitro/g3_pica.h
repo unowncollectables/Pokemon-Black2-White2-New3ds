@@ -67,6 +67,10 @@ void PbW2_PicaInvalidate(void);
 void PbW2_PicaDropPending(void);
 int PbW2_PicaUpload(const PicaTexture *texture);
 unsigned PbW2_PicaTextureAlpha(int texture);
+/* Diagnostics: how varied a resident texture's uploaded RGBA8 data is.
+ * Returns the number of distinct texels in an even sample (capped at
+ * 64) and, through dominantPct, the share of the most common one. */
+unsigned PbW2_PicaTextureVariety(int texture, unsigned *dominantPct);
 bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest test,
                       bool decal, unsigned translucentId, bool writeDepth);
 void PbW2_PicaSetNativeFine(uint16_t *fine);

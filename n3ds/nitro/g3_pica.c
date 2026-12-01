@@ -652,6 +652,30 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     return slot;
 }
 
+unsigned PbW2_PicaTextureVariety(int texture, unsigned *dominantPct) {
+    *dominantPct = 0;
+    if (texture < 0 || texture >= PICA_TEXTURE_SLOTS || !s_texture[texture].bytes) return 0;
+    const u32 *data = s_texture[texture].texture.data;
+    unsigned count = s_texture[texture].bytes / 4, step = count > 4096 ? count / 4096 : 1, samples = 0;
+    u32 seen[64];
+    unsigned hits[64], distinct = 0;
+    for (unsigned i = 0; i < count; i += step, ++samples) {
+        u32 texel = data[i];
+        unsigned j = 0;
+        while (j < distinct && seen[j] != texel) ++j;
+        if (j < distinct) {
+            ++hits[j];
+        } else if (distinct < 64) {
+            seen[distinct] = texel;
+            hits[distinct++] = 1;
+        }
+    }
+    unsigned most = 0;
+    for (unsigned j = 0; j < distinct; ++j) if (hits[j] > most) most = hits[j];
+    *dominantPct = samples ? most * 100 / samples : 0;
+    return distinct;
+}
+
 unsigned PbW2_PicaTextureAlpha(int texture) {
     return texture < 0 ? PICA_TEX_ALPHA_OPAQUE : s_texture[texture].alpha;
 }
