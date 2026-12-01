@@ -45,6 +45,22 @@ typedef struct {
  * PbW2_ComposeObjSource): an OAM copy, the engine's OBJ VRAM window
  * (addresses wrap at 256 KiB like the CPU path's & 0x3ffff), the OBJ
  * palette in RGB565 and the character mapping. */
+/* One bitmap BG (BG2/BG3 in modes 3-5 with the colour-mode bit), as
+ * compose_bitmap_bg reads it (ds2d_compose.c fills it through
+ * PbW2_ComposeBitmapBgSource). The field's door fade-in shows its
+ * capture of the old room as a direct-colour bitmap on BG2 (mode 5)
+ * and blends it over the new room's 3D. */
+typedef struct {
+    bool enabled;
+    bool direct;     /* 16-bit direct colour (bit 15 = opaque), else 8-bit palette indices */
+    bool wrap;       /* BGxCNT area-over bit */
+    const u8 *bitmap;
+    u16 colors[256]; /* palette for 8-bit bitmaps, already RGB565 */
+    unsigned width, height;
+    s16 pa, pb, pc, pd;
+    s32 rx, ry;      /* reference point, 1/256 px */
+} GcBitmapBg;
+
 typedef struct {
     u16 oam[128 * 4];
     const u8 *vram;
@@ -149,6 +165,11 @@ void PbW2_GcAtlasReset(GcAtlas *atlas);
 /* Builds the quads for one layer into quads[]; returns their count,
  * or -1 if the atlas filled (the caller falls back to the CPU layer). */
 int PbW2_GcBuildTextBg(const GcTextBg *bg, GcAtlas *atlas, GcQuad *quads, unsigned max);
+/* Builds the quads for one bitmap BG with an identity transform (any
+ * reference point): one quad per 8x8 bitmap tile on screen, keyed by
+ * the tile's address. Returns -1 when the atlas or quad list fills,
+ * -2 when the transform is not the identity (rotated or scaled). */
+int PbW2_GcBuildBitmapBg(const GcBitmapBg *bg, GcAtlas *atlas, GcQuad *quads, unsigned max);
 /* Builds the quads for one OBJ priority list, in draw_obj_layer's
  * order (descending OAM index, so the lower index lands on top), for
  * plain OBJs only: an affine, semi-transparent, window or bitmap OBJ
@@ -171,6 +192,10 @@ void PbW2_GcRasterQuads(const GcAtlas *atlas, const GcQuad *quads, unsigned coun
  * alone for that layer onto out (no blending, no stereo split). */
 bool PbW2_ComposeTextBgSource(const u8 *regs, int is_sub, int bgIndex, GcTextBg *bg);
 void PbW2_ComposeTextBgReference(const u8 *regs, int is_sub, int bgIndex, u16 *out);
+/* The same for a bitmap BG: false if the layer is not a bitmap in this
+ * mode; the reference is compose_bitmap_bg alone for that layer. */
+bool PbW2_ComposeBitmapBgSource(const u8 *regs, int is_sub, int bgIndex, GcBitmapBg *bg);
+void PbW2_ComposeBitmapBgReference(const u8 *regs, int is_sub, int bgIndex, u16 *out);
 /* Fill *scene for an engine's OBJs; false if OBJs are off or use the
  * extended OBJ palette. */
 bool PbW2_ComposeObjSource(const u8 *regs, int is_sub, GcObjScene *scene);
