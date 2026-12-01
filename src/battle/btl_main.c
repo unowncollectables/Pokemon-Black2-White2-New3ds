@@ -35,6 +35,7 @@
 #include "gfl/str.h"
 #ifdef PBW2_N3DS
 #include "g3_raster.h"
+#include "pbw2_hunt.h"
 #endif
 #include "nitro/hw.h"
 #include "pml/poke_party.h"
@@ -172,6 +173,32 @@ static inline BOOL BtlMainSeq_Run(BtlMainSeq *seq) {
     return TRUE;
 }
 
+
+#ifdef PBW2_N3DS
+/* Pack C: publish a wild encounter to the hunt sidecar / Y overlay.
+ * Read-only observation of the setup party. Rec playback is ignored. */
+static void pbw2_note_wild_start(BtlSetup *setup) {
+    PokeParty *foe;
+    PartyPkm *pkm;
+    u16 species;
+    u8 level;
+    if (!setup || setup->battleType != BTL_TYPE_WILD || setup->fieldSituation.recPlay) return;
+    foe = setup->party[1];
+    if (!foe || PokeParty_GetPkmCount(foe) < 1) return;
+    pkm = PokeParty_GetPkm(foe, 0);
+    if (!pkm) return;
+    species = (u16)PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
+    level = (u8)PokeParty_GetParam(pkm, PKM_PARAM_LEVEL, NULL);
+    PbW2_HuntNoteWildStart(species, PokeParty_IsRare(pkm) ? 1 : 0, level);
+}
+
+static void pbw2_note_wild_end(BtlSetup *setup) {
+    int captured = 0;
+    if (setup && setup->battleType == BTL_TYPE_WILD && setup->capturedSlot != BTL_SLOT_NONE) captured = 1;
+    PbW2_HuntNoteWildEnd(captured);
+}
+#endif
+
 BOOL BtlMain_ProcInit(GameProc *proc, u32 *state, void *param, void *work) {
     BtlMainModule *mainModule;
     BtlSetup *setup = param;
@@ -284,6 +311,9 @@ BOOL BtlMain_ProcInit(GameProc *proc, u32 *state, void *param, void *work) {
             if (mainModule->setup->battleType != BTL_TYPE_CAPTURE_DEMO) {
                 IncRecord(mainModule, 4);
             }
+#ifdef PBW2_N3DS
+            pbw2_note_wild_start(mainModule->setup);
+#endif
             return TRUE;
         }
         break;
@@ -340,6 +370,7 @@ BOOL BtlMain_ProcExit(GameProc *proc, u32 *state, void *param, void *work) {
     /* Stereo parallax scene signal: battle over (the exit is a
      * master-brightness fade; the lock releases with the proc). */
     PbW2_G3RasterNoteBattle(FALSE);
+    pbw2_note_wild_end(mainModule->setup);
 #endif
     switch (*state) {
     case BTL_MAIN_EXIT_SEQ_START_FADE:

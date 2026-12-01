@@ -28,3 +28,11 @@ GPL-3.0-or-later): CIA titles use `aptSetChainloaderToSelf`, a 3dsx under
 Luma's homebrew loader sets `hb:ldr` to this path, then the existing
 Shutdown path tears the process down. This port does not write a skip-intro
 marker and does not add SELECT=reset.
+
+
+## Hunt counters (B2W2 New 3DS port)
+
+`n3ds/source/hunt.c` is adapted from **hunt.c** in the SoulSilver New 3DS port
+([unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds),
+GPL-3.0-or-later). Counts are stored in `hunt.txt` in the game SD directory,
+never in the `.sav`. Encounter odds are not changed.
