@@ -724,6 +724,34 @@ void PbW2_ComposeTextBgReference(const u8 *regs, int is_sub, int bgIndex, u16 *o
     compose_text_bg(regs, dc, is_sub, bgIndex, dc & REG_GX_DISPCNT_BGMODE_MASK, out, NULL);
 }
 
+bool PbW2_ComposeBitmapBgSource(const u8 *regs, int is_sub, int bgIndex, GcBitmapBg *bg) {
+    u32 dc = reg_u32(regs, 0);
+    u32 bgmode = dc & REG_GX_DISPCNT_BGMODE_MASK;
+    u16 cnt = reg_u16(regs, 8 + bgIndex * 2);
+    memset(bg, 0, sizeof *bg);
+    /* compose_bitmap_bg's layers only (draw_bg_layer's first case). */
+    if (!extended_bg(bgmode, bgIndex) || !(cnt & REG_G2_BG0CNT_COLORMODE_MASK)) return false;
+    bg->enabled = (dc & (0x100u << bgIndex)) != 0;
+    bg->direct = (cnt & 0x0004u) != 0;
+    bg->wrap = (cnt & (1u << REG_G2_BG2CNT_AREAOVER_SHIFT)) != 0;
+    bg->bitmap = vram_ptr(engine_bg_vram_base(is_sub) + bitmap_vram_base_byte(cnt));
+    int width, height;
+    bitmap_dims(cnt, &width, &height);
+    bg->width = (unsigned)width;
+    bg->height = (unsigned)height;
+    if (!bg->direct) {
+        const u16 *pltt = bg_layer_pltt(dc, cnt, is_sub, bgIndex);
+        for (unsigned i = 0; i < 256; i++) bg->colors[i] = rgb555_to_565(pltt[i]);
+    }
+    read_bg_affine(is_sub, bgIndex, &bg->pa, &bg->pb, &bg->pc, &bg->pd, &bg->rx, &bg->ry);
+    return true;
+}
+
+void PbW2_ComposeBitmapBgReference(const u8 *regs, int is_sub, int bgIndex, u16 *out) {
+    u32 dc = reg_u32(regs, 0);
+    compose_bitmap_bg(regs, dc, is_sub, bgIndex, dc & REG_GX_DISPCNT_BGMODE_MASK, out, NULL);
+}
+
 static void draw_bg_layer(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend) {
     u16 cnt = reg_u16(regs, 8 + bg * 2);
 
