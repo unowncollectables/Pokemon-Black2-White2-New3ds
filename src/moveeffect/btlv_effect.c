@@ -4,8 +4,8 @@
 // GFL_HeapAllocate's asserts. BtlvEffect_Create is swan's name; the rest are ours
 
 #include "moveeffect/btlv_effect.h"
+#include "pbw2_prof.h"
 #ifdef PBW2_N3DS
-#include "btl_prof.h"
 #include "log.h"
 #include <string.h>
 #endif
