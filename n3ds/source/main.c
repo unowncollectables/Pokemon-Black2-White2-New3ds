@@ -453,6 +453,7 @@ int main(int argc, char **argv) {
     NitroHost_Init();
     Log_Line("3DS", "nitrofs %s", NitroHost_Nitrofs() ? "a/0/0/2 open" : "not staged");
 #if defined(PBW2_LINK_GAME)
+    Pbw2_FramePaceInit();
     GameThread_Start();
     Log_Line("3DS", "game thread %s", GameThread_Started() ? "running" : "pending");
 #else
@@ -488,6 +489,18 @@ int main(int argc, char **argv) {
         }
 #endif
 
+#if defined(PBW2_LINK_GAME)
+        /* Frame pacing (setting frame_pacing, default on): present each
+         * finished game frame once; a vblank without one keeps the
+         * picture (game_present.c has the why). Settings and the
+         * first frame always present. */
+        if (PbW2_GameHasPresented() && !Settings_Open() &&
+            !Pbw2_FramePaceShouldPresent(PbW2_ConfigGetBool("frame_pacing", true), frameStart)) {
+            Log_DripFlush();
+            gspWaitForVBlank();
+            continue;
+        }
+#endif
         /* Both screens, one commit. */
         Present_Commit(true, true);
         uint32_t flags = Present_Flags();

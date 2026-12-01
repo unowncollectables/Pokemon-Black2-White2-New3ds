@@ -31,9 +31,23 @@ u8 *__wrap_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u
 
 static uint32_t touchOptions;
 static bool wideLayout;
+static bool bottomFill;
 
 uint32_t Settings_DisplayFlags(void) { return touchOptions; }
 const u16 *PbW2_WideBottom(void) { return wideLayout ? picture : NULL; }
+/* present.c reads a few settings and logs once; the test pins them. */
+bool PbW2_ConfigGetBool(const char *key, bool fallback) {
+    if (strcmp(key, "bottom_fill") == 0) return bottomFill;
+    return fallback;
+}
+int PbW2_ConfigGetInt(const char *key, int fallback) {
+    (void)key;
+    return fallback;
+}
+void Log_Line(const char *tag, const char *fmt, ...) {
+    (void)tag;
+    (void)fmt;
+}
 
 static bool check_touch_mapping(void) {
     u16 x, y;
@@ -44,7 +58,17 @@ static bool check_touch_mapping(void) {
     if (!Present_TouchToGame(32, 24, &x, &y) || x || y) return false;
     if (!Present_TouchToGame(287, 215, &x, &y) || x != 255 || y != 191) return false;
     wideLayout = false;
-    return Present_TouchToGame(319, 239, &x, &y) && x == 255 && y == 191;
+    if (!Present_TouchToGame(319, 239, &x, &y) || x != 255 || y != 191) return false;
+    /* bottom_fill (Run 37): the bottom always fills the LCD, so even with a
+     * wide layout the whole 320x240 panel maps onto the 256x192 screen. */
+    bottomFill = true;
+    wideLayout = true;
+    touchOptions = DISPLAY_WIDE_FIELD;
+    bool ok = Present_TouchToGame(0, 0, &x, &y) && x == 0 && y == 0 && Present_TouchToGame(319, 239, &x, &y) &&
+              x == 255 && y == 191;
+    bottomFill = false;
+    wideLayout = false;
+    return ok;
 }
 
 static bool check_blit(gfxScreen_t screen, unsigned picWidth, unsigned picHeight) {
@@ -139,12 +163,20 @@ static bool check_bottom_cache(void) {
 int main(void) {
     archiveMountSdmc();
     memset(framebuffer, 0xff, sizeof framebuffer);
-    bool passed = check_touch_mapping() && check_blit(GFX_TOP, 320, 240) &&
-                  check_blit(GFX_TOP, 256, 192) &&
-                  check_blit(GFX_BOTTOM, 255, 191) && check_game_fit() && check_native_text() && check_bottom_cache();
+    const char *failed = !check_touch_mapping()            ? "touch mapping"
+                         : !check_blit(GFX_TOP, 320, 240)     ? "blit top 320x240"
+                         : !check_blit(GFX_TOP, 256, 192)     ? "blit top 256x192"
+                         : !check_blit(GFX_BOTTOM, 255, 191)  ? "blit bottom 255x191"
+                         : !check_game_fit()                  ? "game fit"
+                         : !check_native_text()               ? "native text"
+                         : !check_bottom_cache()              ? "bottom cache"
+                                                              : NULL;
     FILE *out = fopen("sdmc:/present-blit-test.txt", "w");
     if (out) {
-        fprintf(out, "%s\n", passed ? "PASS" : "FAIL");
+        if (failed)
+            fprintf(out, "FAIL %s\n", failed);
+        else
+            fprintf(out, "PASS\n");
         fclose(out);
     }
     for (;;) svcSleepThread(1000000000ll);

@@ -339,10 +339,12 @@ void OS_WaitIrq(BOOL clear, OSIrqMask interrupts) {
      * the present has staged a picture. */
     PbW2_PicaPresentIdle();
 #endif
+    Pbw2_FramePaceWaitBegin();
     Pbw2_HostGamePhaseSet(PBW2_PHASE_VBLANK);
     Pbw2_GspVblank();
     Pbw2_HostParkPoint();
     pbw2_vblank();
+    Pbw2_FramePaceVblankDone();
 }
 
 void OS_WaitInterrupt(BOOL clear, OSIrqMask interrupts) {

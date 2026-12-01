@@ -4,6 +4,19 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Run 37 bug-fix pass (branch grok/bugfix-run37)
+
+Base: main 2c8b2a8ffe (#51-#55). Hardware logs: Run 37 (`log_b.txt` in that drop is a byte copy of Run 36's log).
+
+- **Frame pacing** (`frame_pacing`, SYSTEM tab, default **on**). The host used to present on every LCD vblank, whatever state the game thread was in. In Run 37's field scenes, `[PERF] LCD 60 fps` came next to `[PERF2] main-loop` 162-189 frames per 4 s (about 41-47 game frames/s). So half-updated and repeated states went out at an uneven cadence, and movement looked jittery at a high fps. Now the game thread marks its frame boundaries (`Pbw2_FramePace*` in game_present.c, called from `OS_WaitIrq` and the src/system/main.c loop; it never waits). The host presents each finished game frame exactly once, right after its vblank transfers and render are done (waiting at most 12 ms after the vblank). Vblanks with no new frame keep the picture. After 4 held vblanks a present is forced (loading screens). A `[PACE]` line every 8 s gives presents, forced presents, held vblanks, waits and timeouts. Off = the old loop. Note: the FPS counter now reads the real game rate (e.g. ~46 rather than 60).
+- **Bottom screen fill** (`bottom_fill`, LOOK tab, default **on**). The bottom is always scaled 5/4 to 320x240 (full panel, true 4:3, like SoulSilver), in every scene. This includes those with a wide bottom table (battle 170, 149, 162, 264, 33, 80), which used to blit 320x192 1:1 and leave 24-row black bars. It also applies with LCD fit off. Touch mapping follows. Off = the old behaviour.
+- **Battle Y page** no longer stays open after the battle ends. It used to cover the field and swallow every button until B. The hunt and battle pages now start below the FPS block when the counter is on, and draw in both eyes in 3D.
+- **Wave arena** grew from 2 to 3 MiB. Run 37 filled 2 MiB once on the title screen (l.293), and a voice fell back to its own buffer, allocated on the audio thread.
+- **Host tests now build again** (they did not on main): test-present (config/log stubs, a fill touch check, the failing check named), test-rtc (VRAM hook stubs; PASS), and test-seq-voices (current tie signature; checks of the removed envelope helpers dropped). The input test build no longer warns. Still failing, and pre-existing, left for a later pass: test-present "game fit", test-input "Display preferences" (the same failure on main), and test-seq-voices "quiet mix survives intermediate rounding". test-g3 is 34 PASS with the known "PICA texture eviction re-init" failure. test-wave and test-rtc PASS.
+- **Removals** (separate commit): the unreferenced `Companion_NoteWild`, `Companion_ClearBattle`, `Companion_PageOpen`, `Present_Fps` and `PbW2_BgScrUploadByteOff`.
+
+Hardware to check: walk in the field and on Route 19 with the FPS counter on (smooth steps, FPS = game rate), then the `[PACE]` lines. Check battle, menus, PC, Pokédex, bag, party and C-Gear for a full bottom screen with no bars, and that touch still lands. Close the battle Y page after a battle.
+
 ## Pack C — hunt + a first Battle Y page (branch grok/qol-pack-c)
 
 Stacked on pack B (`grok/qol-pack-b` / #54). Do not merge.

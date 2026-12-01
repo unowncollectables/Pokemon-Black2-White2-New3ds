@@ -77,9 +77,11 @@ static const char *check_preferences(void) {
     Settings_Handle(KEY_Y, KEY_L | KEY_R | KEY_Y);
     Settings_Handle(KEY_A, KEY_A);
     if (!Settings_Open()) return "preferences menu stays open after a toggle";
-    Settings_Init(path);
-    if (Settings_DisplayFlags() != DISPLAY_LCD_FIT) return "selection is saved before closing the menu";
+    /* Settings are applied and saved when the menu closes (one write per
+     * visit, "settings applied on close"), not on every toggle. */
     Settings_Handle(KEY_B, KEY_B);
+    Settings_Init(path);
+    if (Settings_DisplayFlags() != DISPLAY_LCD_FIT) return "selection is saved when the menu closes";
     toggle_lcd_fit();
     Settings_Init(path);
     if (Settings_DisplayFlags()) return "a new selection replaces old settings";
