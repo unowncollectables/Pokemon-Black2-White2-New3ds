@@ -5,6 +5,7 @@
 #include "nitro/os.h"
 #include "nitro/hw.h"
 #include "host.h"
+#include "soft_reset.h"
 #if defined(PBW2_GPU_GEOMETRY) && defined(PBW2_LINK_GAME)
 #include "g3_pica.h"
 #endif
@@ -390,8 +391,19 @@ void OS_Init(void) {
     s_irq_on = 1;
 }
 
-/* The game must not restart itself. These stop in place. */
+/* Soft reset: when the Settings toggle is on, the game's
+ * OS_ResetSystem (L+R+START+SELECT, or its own error-reset paths)
+ * asks the host thread to tear down and relaunch. Off, and
+ * OS_Terminate, still stop in place — the historical behaviour. */
 void OS_ResetSystem(u32 parameter) {
+#if defined(PBW2_LINK_GAME)
+    if (PbW2_SoftResetEnabled()) {
+        extern void svcSleepThread(s64 ns);
+        PbW2_RequestSoftReset(parameter);
+        for (;;)
+            svcSleepThread(100000000LL);
+    }
+#endif
     (void)parameter;
     for (;;) {
     }

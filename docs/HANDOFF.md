@@ -4,6 +4,40 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Pack B — soft reset and play QoL (branch grok/qol-pack-b)
+
+Stacked on pack A (`grok/qol-pack-a` / #53). Do not merge. Audio rows
+are left for Ghost. IV/EV overlay, ribbon checklist and move type
+hints are deferred: they need a summary/battle publication feed and
+new overlay UI (Gen 5 ribbon tables and type chart), which is too
+much to invent in this pack.
+
+Settings:
+
+- `soft_reset` (SYSTEM, default ON): L+R+START+SELECT reaches the
+  game and `OS_ResetSystem` asks the host thread to tear down and
+  relaunch (CIA: `aptSetChainloaderToSelf`; 3dsx: hb:ldr), the same
+  idea as SoulSilver's `P3DS_SoftReset`. Off = the historical hang.
+  No SELECT=reset, no skip-intro, no automatic reset. The host parks
+  the game thread, then runs the existing Shutdown path.
+- `auto_run` (PLAY, default OFF): with the running shoes, B is
+  inverted (run by default, B walks). Off = unchanged.
+- `fast_text` (PLAY, OFF / FAST / INSTANT, default OFF): FAST is 4
+  characters a frame (the game's fastest typable wait); INSTANT is
+  64. Off uses the in-game text-speed option.
+- `text_hold_b` (PLAY, default OFF): holding B prints the current
+  box instantly and advances finished boxes. It does not pick
+  yes/no or menu choices.
+- `text_auto` (PLAY, default OFF): a finished box continues after
+  a short pause (~0.5 s at 30 fps).
+
+Hardware to try: L+R+START+SELECT from the title and the overworld
+(and with the toggle off, confirm the hang); L+R+START still toggles
+FPS and L+R+Y still opens Settings; auto-run on/off with shoes;
+fast text / hold B / auto-advance on a NPC line, and confirm a
+yes/no prompt is not auto-chosen; confirm every new row at default
+leaves text and running unchanged.
+
 ## Pack A — look and feel (branch grok/qol-pack-a)
 
 Ported from SoulSilver, all in-game Settings, no merge. Base is main
