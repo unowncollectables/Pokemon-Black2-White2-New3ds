@@ -2628,12 +2628,13 @@ static bool arm_draw_zone(const ClipVertex *v0, const ClipVertex *v1,
  * vertex's clip coordinates are a pure function of its three 4.12
  * coordinates and the clip matrix, and field geometry submits the
  * same corner again and again (quads and strips sharing edges, tiles
- * sharing corners) under one matrix. 64 direct-mapped entries keyed on
- * the coordinates, tagged with an epoch that moves whenever the clip
+ * sharing corners) under one matrix. 256 direct-mapped entries (64
+ * until the Run 38 Pokemon Center profile showed an 18% hit rate)
+ * keyed on the coordinates, tagged with an epoch that moves whenever the clip
  * matrix content differs from the memo's copy (compared in full on
  * every vertex, like the lighting memo), so a hit returns the floats
  * the transform below would compute. test-g3 self-checks every hit. */
-enum { VTX_MEMO = 64 };
+enum { VTX_MEMO = 256 };
 static struct {
     u32 xy, epoch;
     s32 z;
@@ -2660,7 +2661,7 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
         }
         memoXy = (u16)s_xyz[0] | ((u32)(u16)s_xyz[1] << 16);
         u32 h = memoXy * 0x9e3779b1u ^ (u32)(u16)s_xyz[2] * 0x85ebca6bu;
-        memoSlot = h >> 26;
+        memoSlot = h >> 24;
         if (s_vtxMemo[memoSlot].epoch == s_vtxMemoEpoch && s_vtxMemo[memoSlot].xy == memoXy &&
             s_vtxMemo[memoSlot].z == s_xyz[2]) {
             memcpy(c, s_vtxMemo[memoSlot].c, sizeof c);
