@@ -1375,31 +1375,47 @@ static uint32_t test_texel(const void *source, unsigned x, unsigned y) {
     return *(const uint32_t *)source;
 }
 
+static int s_evictStep;
+static unsigned s_evictInfo[3];
 static bool check_pica_storage_eviction(void) {
+    s_evictStep = 0;
     uint32_t color = 0xff0000ff;
     PicaTexture texture = { .width = 8, .height = 8, .source = &color, .texel = test_texel };
-    PbW2_G3RasterInvalidateZone();
-    if (!PbW2_PicaBegin(0)) return false;
+    PbW2_PicaInvalidate();
+    if (!PbW2_PicaBegin(0)) return (s_evictStep = 1, false);
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
         texture.key.param = 0x10000000 | i;
-        if (PbW2_PicaUpload(&texture) < 0) return false;
+        if (PbW2_PicaUpload(&texture) < 0) return (s_evictStep = 2, false);
     }
     unsigned allocations = s_textureAllocations;
     texture.key.param++;
-    if (PbW2_PicaUpload(&texture) >= 0) return false; /* Every slot is pinned this frame. */
+    if (PbW2_PicaUpload(&texture) >= 0) return (s_evictStep = 3, false); /* Every slot is pinned this frame. */
 
-    if (!PbW2_PicaBegin(0)) return false;
+    if (!PbW2_PicaBegin(0)) return (s_evictStep = 4, false);
     color = 0x0000ff80;
     int slot = PbW2_PicaUpload(&texture);
     /* The victim is deleted and re-initialised, never overwritten in place:
      * exactly one fresh allocation, holding the new texture's data. */
     if (slot < 0 || PbW2_PicaTextureAlpha(slot) != PICA_TEX_ALPHA_FRACTIONAL ||
-        s_textureAllocations != allocations + 1) return false;
+        s_textureAllocations != allocations + 1) return (s_evictStep = 5, false);
 
+    /* A zone change keeps the cache resident (Build 30: the game's keys
+     * carry content hashes, so an unchanged key is a proven hit). */
     PbW2_G3RasterInvalidateZone();
-    if (!PbW2_PicaBegin(0)) return false;
+    if (!PbW2_PicaBegin(0)) return (s_evictStep = 6, false);
+    if (PbW2_PicaUpload(&texture) != slot || s_textureAllocations != allocations + 1)
+        return (s_evictStep = 7, false);
+
+    /* The full invalidation evicts everything: the same key re-uploads
+     * into a freshly initialised texture with the new contents. */
+    PbW2_PicaInvalidate();
+    if (!PbW2_PicaBegin(0)) return (s_evictStep = 8, false);
     color = 0xff0000ff;
     slot = PbW2_PicaUpload(&texture);
+    s_evictInfo[0] = (unsigned)slot;
+    s_evictInfo[1] = slot >= 0 ? (unsigned)PbW2_PicaTextureAlpha(slot) : 99u;
+    s_evictInfo[2] = s_textureAllocations - allocations;
+    s_evictStep = 99;
     return slot >= 0 && PbW2_PicaTextureAlpha(slot) == PICA_TEX_ALPHA_OPAQUE &&
            s_textureAllocations == allocations + 2;
 }
@@ -2709,7 +2725,12 @@ int main(void) {
             fprintf(f, "Armed alpha keeps native top and sharp text %s%s\n", armed ? "FAIL " : "PASS", armed ? armed : "");
         }
         fprintf(f, "Wrapped texture and upload reuse %s\n", check_wrapped_texture() ? "PASS" : "FAIL");
-        fprintf(f, "PICA texture eviction re-init %s\n", check_pica_storage_eviction() ? "PASS" : "FAIL");
+        {
+            bool ok = check_pica_storage_eviction();
+            fprintf(f, "PICA texture eviction re-init %s", ok ? "PASS" : "FAIL");
+            if (!ok) fprintf(f, " (step %d; slot %u alpha %u allocs +%u)", s_evictStep, s_evictInfo[0], s_evictInfo[1], s_evictInfo[2]);
+            fprintf(f, "\n");
+        }
         fprintf(f, "Pinned native frame %s\n", check_pinned_native_frame() ? "PASS" : "FAIL");
         fprintf(f, "Clipped OBJ priority %s\n", check_clipped_objs() ? "PASS" : "FAIL");
         fprintf(f, "Clipped tile rows and flips %s\n", check_obj_tile_rows() ? "PASS" : "FAIL");

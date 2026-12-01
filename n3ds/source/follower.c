@@ -431,7 +431,7 @@ static void sprite_bbox(const u8 *pixels, int box[4]) {
 /* Build the 256x32 controller-14 strip for a floor species from the
  * user's own ROM filesystem. Returns 1 on success. */
 static int PbW2_FollowerLoadFloor(u16 species, u8 form, u8 sex) {
-    Narc pokegra, personal;
+    Narc pokegra = {0}, personal = {0};
     int ok = 0;
     u8 *frontMember = NULL, *backMember = NULL, *palMember = NULL, *shinyMember = NULL, *recMember = NULL;
     u8 *front = malloc(96 * 96), *back = malloc(96 * 96);
