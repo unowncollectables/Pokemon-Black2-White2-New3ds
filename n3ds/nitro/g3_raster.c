@@ -389,6 +389,16 @@ static struct {
 } s_matMemo;
 static u32 s_materialGen;
 static unsigned s_sceneSwaps;
+#ifdef PBW2_GPU_GEOMETRY
+/* First-GPU-frame material snapshot (scene_snapshot_diff). */
+enum { SCENE_SNAP_MAX = 64 };
+static struct {
+    unsigned count;
+    bool taken;
+    PicaTextureKey key[SCENE_SNAP_MAX];
+    u32 param[SCENE_SNAP_MAX], palette[SCENE_SNAP_MAX];
+} s_sceneSnap;
+#endif
 static u32 s_gpuSourceBanks;
 static bool s_gpuFrame;
 static bool s_deferSwap, s_pendingSwap;
@@ -472,6 +482,7 @@ void PbW2_G3RasterReset(void) {
 #ifdef PBW2_GPU_GEOMETRY
     s_gpuCount = 0;
     s_sceneSwaps = 0;
+    s_sceneSnap.taken = false;
     ++s_materialGen;
     s_deferSwap = s_pendingSwap = false;
 #endif
@@ -679,6 +690,7 @@ static float software_clear_depth(void) {
 void PbW2_G3RasterTraceScene(void) {
 #ifdef PBW2_GPU_GEOMETRY
     s_sceneSwaps = 0;
+    s_sceneSnap.taken = false;
 #endif
 }
 
@@ -1755,6 +1767,99 @@ static float repeat_shift(float a, float b, float c, float period) {
     return min < 0.0f ? ceilf(-min / period) * period : 0.0f;
 }
 
+/* Scene diagnostics for the "playdoh interiors" hunt: which scene
+ * frames after a zone entry log their state. The first four and the
+ * eighth as before, plus frames 60 and 300 so a change after load
+ * ("textures show for a second, then go flat") lands in the log. */
+/* How many distinct colours the 3D layer on screen has (opaque pixels
+ * only). A textured room is hundreds; the flat "playdoh" look is a few
+ * dozen. Trace frames only. */
+static void log_shown_variety(unsigned frame) {
+    static u32 seen[32768 / 32];
+    memset(seen, 0, sizeof seen);
+    unsigned colours = 0, opaque = 0, pixels = s_width * HEIGHT;
+    lock_display();
+    /* Native (wide-field) frames publish into the native buffers, not
+     * the centre layer. */
+    const u16 *layer = s_display;
+    if (s_nativeFrame && s_haveNative) {
+        layer = s_nativeFrames[s_nativeDisplayed];
+        pixels = PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT;
+    }
+    for (unsigned i = 0; i < pixels; ++i) {
+        u16 p = layer[i];
+        if (!(p & 0x8000)) continue;
+        ++opaque;
+        unsigned c = p & 0x7fff;
+        if (!(seen[c >> 5] & (1u << (c & 31)))) {
+            seen[c >> 5] |= 1u << (c & 31);
+            ++colours;
+        }
+    }
+    unlock_display();
+    Log_Line("GPU", "scene frame %u: 3D layer on screen has %u colours over %u%% opaque pixels (%s%s)", frame,
+             colours, pixels ? opaque * 100 / pixels : 0, s_gpuFrame ? "GPU" : "software",
+             layer == s_display ? "" : ", native");
+}
+
+static bool scene_trace_frame(unsigned swaps) {
+    return swaps < 4 || swaps == 7 || swaps == 59 || swaps == 299;
+}
+
+/* Material snapshot taken on scene frame 4 of a zone (the first
+ * traced GPU frame from 4 on),
+ * compared on the later traced frames: one line naming how many
+ * materials kept, changed (same TEXIMAGE/PLTT words, different
+ * content or banks) or are new, with the first few changes spelled
+ * out. Trace frames only, so the steady-state cost is zero. */
+
+static void scene_snapshot_diff(unsigned frame, const PicaTextureKey *textures) {
+    /* Frames 2-3 can still be the zone's first, partial scene. */
+    if (frame < 4) return;
+    if (!s_sceneSnap.taken) {
+        unsigned n = s_gpuMaterialCount < SCENE_SNAP_MAX ? s_gpuMaterialCount : SCENE_SNAP_MAX;
+        for (unsigned i = 0; i < n; ++i) {
+            s_sceneSnap.key[i] = textures[i];
+            s_sceneSnap.param[i] = s_gpuMaterials[i].param;
+            s_sceneSnap.palette[i] = s_gpuMaterials[i].paletteAddress;
+        }
+        s_sceneSnap.count = n;
+        s_sceneSnap.taken = true;
+        return;
+    }
+    unsigned same = 0, changed = 0, fresh = 0, logged = 0;
+    for (unsigned i = 0; i < s_gpuMaterialCount; ++i) {
+        const Texture *tex = &s_gpuMaterials[i];
+        if (!tex->format) continue;
+        int match = -1;
+        for (unsigned j = 0; j < s_sceneSnap.count; ++j) {
+            if (s_sceneSnap.param[j] == tex->param && s_sceneSnap.palette[j] == tex->paletteAddress) {
+                match = (int)j;
+                if (!memcmp(&s_sceneSnap.key[j], &textures[i], sizeof textures[i])) break;
+            }
+        }
+        if (match < 0) {
+            ++fresh;
+            continue;
+        }
+        if (!memcmp(&s_sceneSnap.key[match], &textures[i], sizeof textures[i])) {
+            ++same;
+            continue;
+        }
+        ++changed;
+        if (logged++ < 4) {
+            const PicaTextureKey *a = &s_sceneSnap.key[match], *b = &textures[i];
+            Log_Line("GPU", "scene frame %u: material %u changed since load: fmt=%u %ux%u addr=%05x pal=%05x "
+                     "banks %08x->%08x texel %08x->%08x pal %08x->%08x",
+                     frame, i, tex->format, tex->width, tex->height, tex->address, tex->paletteAddress,
+                     (unsigned)a->banks, (unsigned)b->banks, (unsigned)a->revision[4], (unsigned)b->revision[4],
+                     (unsigned)a->revision[5], (unsigned)b->revision[5]);
+        }
+    }
+    Log_Line("GPU", "scene frame %u: materials vs frame 4: %u same, %u changed, %u new (of %u)",
+             frame, same, changed, fresh, s_gpuMaterialCount);
+}
+
 /* Refused-frame reason for the [GPU] refusal log (g3_pica.h codes).
  * Content refusals are named here; PICA-side failures take the code
  * the PICA call recorded, falling back to the given default. */
@@ -1788,6 +1893,8 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
     int gpuSlots[GPU_TEXTURES_MAX];
     float invWidth[GPU_TEXTURES_MAX], invHeight[GPU_TEXTURES_MAX];
     unsigned formats = 0, textured = 0, blank = 0;
+    float uvRaw = 0.0f, uvSent = 0.0f, wMin = 1e30f, wMax = 0.0f;
+    unsigned modeTris[4] = {0}, plainTris = 0, translucentTris = 0;
     for (unsigned i = 0; i < s_gpuMaterialCount; ++i) {
         const Texture *tex = &s_gpuMaterials[i];
         gpuSlots[i] = -1;
@@ -1832,6 +1939,18 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         /* Keep repeating coordinates nonnegative. Moving an entire
          * triangle by a whole repeat period preserves perspective and
          * the DS floor rule for texels at negative coordinates. */
+        if (trace) {
+            for (unsigned j = 0; j < 3; ++j) {
+                float as = fabsf(vertex[j].s), at = fabsf(vertex[j].t);
+                if (as > uvRaw) uvRaw = as;
+                if (at > uvRaw) uvRaw = at;
+                if (vertex[j].w < wMin) wMin = vertex[j].w;
+                if (vertex[j].w > wMax) wMax = vertex[j].w;
+            }
+            ++modeTris[(polygon >> 4) & 3];
+            if (!tex->format) ++plainTris;
+            if (alpha < 31) ++translucentTris;
+        }
         if (tex->param & (1u << 16)) {
             float shift = repeat_shift(vertex[0].s, vertex[1].s, vertex[2].s,
                                        tex->param & (1u << 18) ? 2.0f : 1.0f);
@@ -1841,6 +1960,13 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
             float shift = repeat_shift(vertex[0].t, vertex[1].t, vertex[2].t,
                                        tex->param & (1u << 19) ? 2.0f : 1.0f);
             for (unsigned j = 0; j < 3; ++j) vertex[j].t += shift;
+        }
+        if (trace) {
+            for (unsigned j = 0; j < 3; ++j) {
+                float as = fabsf(vertex[j].s), at = fabsf(vertex[j].t);
+                if (as > uvSent) uvSent = as;
+                if (at > uvSent) uvSent = at;
+            }
         }
         int slot = gpuSlots[material];
         unsigned textureAlpha = PbW2_PicaTextureAlpha(slot);
@@ -1902,9 +2028,36 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
      * unit and publishing together is the pair's whole construction. */
     PbW2_PicaSetForceSync(s_frameCapture || (s_frameStereoActive && !pairRole));
     if (trace && eye == 0) {
-        Log_Line("GPU", "scene frame %u: %u triangles, %u/%u materials textured (%u transparent), formats=%02x, width=%u%s",
+        Log_Line("GPU", "scene frame %u: %u triangles, %u/%u materials textured (%u transparent), formats=%02x, width=%u%s; "
+                 "max |uv| %.1f periods as built, %.1f sent",
                  s_sceneSwaps + 1, s_gpuCount, textured, s_gpuMaterialCount, blank, formats, s_width,
-                 s_nativeFrame ? " native" : "");
+                 s_nativeFrame ? " native" : "", (double)uvRaw, (double)uvSent);
+        Log_Line("GPU", "scene frame %u: %s-buffer W %.2f..%.2f (depth scale %.3f, clear %.4f); triangles by mode "
+                 "modulate=%u decal=%u toon=%u shadow=%u, untextured=%u, translucent=%u",
+                 s_sceneSwaps + 1, wBuffer ? "W" : "Z", (double)wMin, (double)wMax, (double)depthScale,
+                 (double)clearDepth, modeTris[0], modeTris[1], modeTris[2], modeTris[3], plainTris,
+                 translucentTris);
+        /* The larger textures (room shells, floors, sprites) with their
+         * formats and how varied their uploaded texels are: a texture
+         * uploaded flat (one colour) points at its VRAM source, a varied
+         * one drawn flat points at sampling. */
+        unsigned flat = 0;
+        for (unsigned i = 0; i < s_gpuMaterialCount; ++i) {
+            unsigned dominant;
+            if (s_gpuMaterials[i].format && PbW2_PicaTextureVariety(gpuSlots[i], &dominant) <= 1) ++flat;
+        }
+        for (unsigned i = 0, shown = 0; i < s_gpuMaterialCount && shown < 8; ++i) {
+            const Texture *tex = &s_gpuMaterials[i];
+            if (!tex->format || tex->width * tex->height < 32 * 32) continue;
+            ++shown;
+            unsigned dominant, variety = PbW2_PicaTextureVariety(gpuSlots[i], &dominant);
+            Log_Line("GPU", "scene frame %u: material %u fmt=%u %ux%u param=%08x pal=%05x slot=%d alpha=%u "
+                     "texels %u%s distinct (top %u%%)",
+                     s_sceneSwaps + 1, i, tex->format, tex->width, tex->height, tex->param, tex->paletteAddress,
+                     gpuSlots[i], PbW2_PicaTextureAlpha(gpuSlots[i]), variety, variety >= 64 ? "+" : "", dominant);
+        }
+        Log_Line("GPU", "scene frame %u: %u of %u textured materials uploaded as a single colour",
+                 s_sceneSwaps + 1, flat, textured);
     }
     if (pairRole == 1) return PbW2_PicaStagePairLeft(color, clearDepth, target) || refuse(PBW2_GPU_REFUSE_PAIR);
     if (pairRole == 2) return PbW2_PicaFinishPairRight(color, clearDepth, target) || refuse(PBW2_GPU_REFUSE_PAIR);
@@ -1956,7 +2109,7 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
         s_gpuCount, s_gpuMaterialCount, s_width, s_alphaRef, s_alphaTest | (s_nativeFrame << 1) | ((swapFlags & 3) << 2),
         s_clearColor, s_clearDepth,
     };
-    bool trace = s_sceneSwaps < 4 || s_sceneSwaps == 7;
+    bool trace = scene_trace_frame(s_sceneSwaps);
     ++s_materialGen; /* the loop below may rebind materials' banks */
     Texture bindings = {0};
     unsigned changedAtVBlank = 0;
@@ -1983,6 +2136,7 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
         }
         textures[i] = texture_cache_key(tex, i);
     }
+    if (trace) scene_snapshot_diff(s_sceneSwaps + 1, textures);
     if (trace && afterVBlank)
         Log_Line("GPU", "scene frame %u: VBlank changed banks for %u queued materials",
                  s_sceneSwaps + 1, changedAtVBlank);
@@ -2789,9 +2943,10 @@ static void publish_swap(u32 flags, bool afterVBlank) {
         }
 #ifdef PBW2_GPU_GEOMETRY
     }
-    if (!s_gpuFrame && (s_sceneSwaps < 4 || s_sceneSwaps == 7))
+    if (!s_gpuFrame && scene_trace_frame(s_sceneSwaps))
         Log_Line("GPU", "scene frame %u: software, width=%u", s_sceneSwaps + 1, s_width);
-    if (s_sceneSwaps < 8) ++s_sceneSwaps;
+    if (scene_trace_frame(s_sceneSwaps)) log_shown_variety(s_sceneSwaps + 1);
+    if (s_sceneSwaps < 1000) ++s_sceneSwaps;
     report_geometry_rate(s_gpuFrame, s_reusedFrame);
     if (!s_gpuFrame) s_previousGpuFrame = false;
     if (s_reusedFrame) {
