@@ -1,10 +1,11 @@
 # Plan
 
-Black 2 leads. White 2 is the same tree at every phase, built in the same
-change. The matching DS rebuild keeps working. Saves stay the cartridge
+Black 2 leads. White 2 is the same tree at every phase and compiles in the
+same change; its playtesting follows Black 2's, as HeartGold followed
+SoulSilver. The matching DS rebuild keeps working. Saves stay the cartridge
 format and only the game writes them. New features default off in Settings
-(L+R+Y). No randomizer, cheats, or fast-forward. The game does not reset or
-relaunch itself.
+(L+R+Y) until proven on hardware. No randomizer, cheats, or fast-forward.
+The game never resets on its own; L+R+START+SELECT is the player's reset.
 
 New 3DS only: 804 MHz, L2, core 2 for audio and IO, C-stick, ZL/ZR. About 32
 threads, and every worker is joined on exit. Sharp text, once it exists,

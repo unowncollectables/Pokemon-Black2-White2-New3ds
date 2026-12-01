@@ -11,23 +11,29 @@ without `PBW2_N3DS`.
 ## Goal
 
 A native New 3DS port of Pokémon Black 2 and White 2 (US/EU). Personal use,
-private repo, GPL-3.0. Owner: GitHub `unowncollectables`. Black 2 leads;
-White 2 is built from the same tree in the same change. The DS matching
-rebuild stays.
+public repo (the owner's choice), GPL-3.0. Owner: GitHub `unowncollectables`.
+The standard to reach is the owner's SoulSilver port
+(`unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds`); check it before
+inventing a fix. Black 2 leads. White 2 compiles from the same tree in every
+change, and its playtesting comes after Black 2's, as HeartGold followed
+SoulSilver. The DS matching rebuild stays.
 
 ## Hard rules
 
 1. Never commit ROMs, assets extracted from a ROM, saves, builds, logs, or
    personal information (`.nds`, `extract/`, `.sav`, `.3dsx`, `.cia`, `.elf`,
    log dumps). The user supplies their own dump. Never download a ROM.
-2. Keep the repo private. Do not force-push. Merges need the user's yes.
+2. The repo is public on purpose. Do not force-push. Merges need the user's yes.
 3. The save format does not change. Only the game writes a `.sav`. The
    platform must not create one, and it must not write one on boot, exit, or
    from a settings toggle.
 4. Every new gameplay feature is a default-off toggle in the in-game Settings
-   screen (L+R+Y). Risky features stay off until the user turns them on. No
-   randomizer, cheats, or fast-forward. The game does not reset or relaunch
-   itself.
+   screen (L+R+Y). Risky features stay off until the user turns them on. As
+   in SoulSilver, a toggle the owner has proven on hardware becomes the
+   default and may then be retired. No randomizer, cheats, or fast-forward.
+   The game never resets on its own; the soft-reset chord
+   (L+R+START+SELECT, `soft_reset`, default on) is the player's own reset,
+   as on the DS.
 5. Credit reused GPL code in [n3ds/THIRD_PARTY.md](n3ds/THIRD_PARTY.md).
 6. Do not build or commit a CIA. The user builds installers with their own
    Builder. Do not bump a version by hand.
