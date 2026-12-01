@@ -33,6 +33,7 @@ static const struct {
     { "readback_split", 0 },
     { "battery_warn", 0 },
     { "gx_fast", 1 },
+    { "g3_thread", 0 },
     { "zlzr_mode", 0 },
     { "cstick_mode", 0 },
     { "stereo_strength", 0 },

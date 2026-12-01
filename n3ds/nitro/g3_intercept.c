@@ -14,6 +14,7 @@
 #include "nitro/gx.h"
 #include "types.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Packed commands are consumed in FIFO order, including commands split across writes. */
@@ -73,6 +74,11 @@ static MtxFx44 s_slotClip[32];
 static u32 s_slotClipEpoch[32]; /* 0 = never valid; the epoch starts at 1 */
 static u32 s_clipEpoch = 1;
 static int s_posSlot = -1;
+
+/* Deferred submission (g3_intercept.h): false whenever s_clip, the
+ * texture or the vector matrix may differ from the copy last recorded. */
+static bool s_mtxSent;
+static void defer_apply(void);
 
 static void clip_cache_invalidate(void) {
     if (++s_clipEpoch == 0) {
@@ -134,6 +140,7 @@ void PbW2_G3InterceptStateRestore(const void *src) {
     s_mode = state->mode;
     s_depth = state->depth;
     s_clipDirty = state->clipDirty;
+    s_mtxSent = false;
     clip_cache_invalidate();
 }
 
@@ -171,9 +178,11 @@ void PbW2_G3InterceptInit(void) {
     memset(s_slotClipEpoch, 0, sizeof s_slotClipEpoch);
     s_clipEpoch = 1;
     s_posSlot = -1;
+    s_mtxSent = false;
     PbW2_G3RasterReset();
     PbW2_G3ReplayInit();
     calibrate_sample_bias();
+    defer_apply();
 }
 
 /* Battle draw detail counters (btl_prof.h). Game thread only. */
@@ -197,6 +206,7 @@ static bool s_inFifo;
 
 static void store_matrix(unsigned index, int restore) {
     unsigned mode = s_mode;
+    s_mtxSent = false;
     if (restore) s_clipDirty = 1;
     if (mode == GX_MTXMODE_PROJECTION || mode == GX_MTXMODE_TEXTURE) {
         MtxFx44 *saved = mode == GX_MTXMODE_PROJECTION ? &s_projectionStack : &s_textureStack;
@@ -242,6 +252,7 @@ static void update_clip_matrix(void) {
         u64 start = PbW2_GxSampleStart(&s_mtxSample);
         G3X_GetClipMtx(&s_clip);
         s_clipDirty = 0;
+        s_mtxSent = false;
         if (s_posSlot >= 0) {
             s_slotClip[s_posSlot] = s_clip;
             s_slotClipEpoch[s_posSlot] = s_clipEpoch;
@@ -277,6 +288,201 @@ static void box_test(const u32 *params) {
     if (!outside) reg_G3X_GXSTAT |= REG_G3X_GXSTAT_TR_MASK;
 }
 
+/* ---- Deferred raster submission (g3_intercept.h) ----
+ *
+ * The queue is a flat array of u32 records, each a header word
+ * (kind | opcode << 8 | words << 16) and its payload:
+ *   DEFER_CMD     a raster command's arguments, as PbW2_G3Command got them
+ *   DEFER_MTX     the clip, texture and vector matrices (48 words)
+ *   DEFER_VRAMCNT VRAMCNT A-G (2 words)
+ *   DEFER_REGS    PbW2_G3FrameRegs (start_frame's inputs)
+ * A drain replays the records in order into PbW2_G3RasterCommand with
+ * the matrices from the last DEFER_MTX, then hands the raster back to
+ * the live registers. The records are what the direct path would have
+ * passed or read at the same point in the stream, so the raster's
+ * output is unchanged; test-g3 runs its whole suite this way too
+ * (test-g3-defer). Game thread only in mode 1. */
+enum { DEFER_CMD, DEFER_MTX, DEFER_VRAMCNT, DEFER_REGS };
+enum { DEFER_WORDS = 1u << 18 }; /* 1 MiB: several frames of field geometry */
+enum { DEFER_REGS_WORDS = (sizeof(PbW2_G3FrameRegs) + 3) / 4 };
+#ifndef PBW2_G3_DEFER_DEFAULT
+#define PBW2_G3_DEFER_DEFAULT 0
+#endif
+static int s_defer, s_deferWant = PBW2_G3_DEFER_DEFAULT; /* active mode, requested mode */
+static u32 *s_deferQueue;
+static u32 s_deferLen;
+static bool s_deferDraining;
+static bool s_deferVramSent, s_deferRegsSent;
+static u8 s_deferVramcnt[7];
+static PbW2_G3FrameRegs s_deferRegs;
+/* A swap the raster is holding (DeferSwap): it publishes at the next
+ * BEGIN or SWAP, which then run directly so citro3d stays on this thread. */
+static bool s_deferSwapHeld;
+static struct {
+    unsigned records, drains, full;
+} s_deferStats;
+
+void PbW2_G3SetDeferMode(int mode) {
+    if (mode < 0 || mode > 1) mode = 0;
+    int was = __atomic_exchange_n(&s_deferWant, mode, __ATOMIC_RELAXED);
+    if (was != mode) Log_Line("G3THR", "g3_thread=%d requested (applies at the next swap)", mode);
+}
+
+int PbW2_G3DeferMode(void) {
+    return s_defer;
+}
+
+static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words);
+
+/* The runner's matrices: the last DEFER_MTX run. They outlive a run,
+ * because a full queue runs mid-stream (defer_reserve). */
+static MtxFx44 s_runClip, s_runTexture, s_runVector;
+
+/* Run every queued record; the raster keeps the recorded inputs. */
+static void defer_run(void) {
+    MtxFx44 *clip = &s_runClip, *texture = &s_runTexture, *vector = &s_runVector;
+    u32 offset = 0;
+    while (offset < s_deferLen) {
+        u32 header = s_deferQueue[offset++];
+        unsigned words = header >> 16;
+        const u32 *payload = s_deferQueue + offset;
+        switch (header & 0xff) {
+        case DEFER_CMD:
+            PbW2_G3RasterCommand((header >> 8) & 0xff, payload, clip, texture, vector);
+            break;
+        case DEFER_MTX:
+            memcpy(clip, payload, sizeof *clip);
+            memcpy(texture, payload + 16, sizeof *texture);
+            memcpy(vector, payload + 32, sizeof *vector);
+            break;
+        case DEFER_VRAMCNT:
+            PbW2_G3RasterUseVramcnt((const u8 *)payload);
+            break;
+        case DEFER_REGS: {
+            PbW2_G3FrameRegs regs;
+            memcpy(&regs, payload, sizeof regs);
+            PbW2_G3RasterUseFrameRegs(&regs);
+            break;
+        }
+        }
+        offset += words;
+    }
+    s_deferLen = 0;
+}
+
+void PbW2_G3DeferDrain(void) {
+    if (s_deferDraining || !s_deferLen) return;
+    s_deferDraining = true;
+    ++s_deferStats.drains;
+    defer_run();
+    PbW2_G3RasterUseVramcnt(NULL);
+    PbW2_G3RasterUseFrameRegs(NULL);
+    /* The next record starts from nothing: resend every input. */
+    s_mtxSent = s_deferVramSent = s_deferRegsSent = false;
+    s_deferDraining = false;
+}
+
+static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words) {
+    if (s_deferLen + 1 + words > DEFER_WORDS) {
+        /* Make room without a drain: the records still to come rely on
+         * the inputs already sent (the matrices, VRAMCNT, registers). */
+        ++s_deferStats.full;
+        defer_run();
+    }
+    u32 *record = s_deferQueue + s_deferLen;
+    record[0] = kind | (opcode << 8) | (words << 16);
+    s_deferLen += 1 + words;
+    return record + 1;
+}
+
+/* Inputs the next raster command will read, recorded only when they
+ * changed since the last record. Matrices: every command that takes
+ * them (vertex, normal, texcoord, light vector; the rest ignore the
+ * pointers, and sending them is harmless). */
+static void defer_inputs(u32 opcode) {
+    if (!s_mtxSent) {
+        u32 *out = defer_reserve(DEFER_MTX, 0, 48);
+        memcpy(out, &s_clip, sizeof s_clip);
+        memcpy(out + 16, &s_matrix[GX_MTXMODE_TEXTURE], sizeof(MtxFx44));
+        memcpy(out + 32, &s_matrix[GX_MTXMODE_POSITION_VECTOR], sizeof(MtxFx44));
+        s_mtxSent = true;
+    }
+    if (opcode >= G3OP_VTX_16 && opcode <= 0x28) {
+        /* Triangles complete on a vertex and bind textures there. */
+        u8 vramcnt[7];
+        for (unsigned bank = 0; bank < 7; ++bank) vramcnt[bank] = PBW2_VU8(0x04000240 + bank);
+        if (!s_deferVramSent || memcmp(vramcnt, s_deferVramcnt, sizeof vramcnt)) {
+            memcpy(s_deferVramcnt, vramcnt, sizeof vramcnt);
+            u32 *out = defer_reserve(DEFER_VRAMCNT, 0, 2);
+            out[0] = out[1] = 0;
+            memcpy(out, vramcnt, sizeof vramcnt);
+            s_deferVramSent = true;
+        }
+    } else if (opcode == G3OP_BEGIN) {
+        /* start_frame runs on the first BEGIN of a frame. */
+        PbW2_G3FrameRegs regs;
+        PbW2_G3RasterCaptureFrameRegs(&regs);
+        if (!s_deferRegsSent || memcmp(&regs, &s_deferRegs, sizeof regs)) {
+            s_deferRegs = regs;
+            u32 *out = defer_reserve(DEFER_REGS, 0, DEFER_REGS_WORDS);
+            memcpy(out, &regs, sizeof regs);
+            s_deferRegsSent = true;
+        }
+    }
+}
+
+static void defer_command(u32 opcode, const u32 *p) {
+    bool swap = opcode == 0x50;
+    if (swap || (s_deferSwapHeld && opcode == G3OP_BEGIN)) {
+        /* The swap, and a BEGIN that publishes a held swap, run on
+         * this thread after the queue: publish_swap draws with citro3d
+         * and reads the live registers, as it always has. */
+        PbW2_G3DeferDrain();
+        PbW2_G3RasterCommand(opcode, p, &s_clip, &s_matrix[GX_MTXMODE_TEXTURE],
+                            &s_matrix[GX_MTXMODE_POSITION_VECTOR]);
+        s_deferSwapHeld = PbW2_G3RasterSwapPending();
+        return;
+    }
+    defer_inputs(opcode);
+    unsigned argc = opcode < sizeof s_arguments ? s_arguments[opcode] : 0;
+    u32 *out = defer_reserve(DEFER_CMD, opcode, argc);
+    memcpy(out, p, argc * sizeof(u32));
+    ++s_deferStats.records;
+}
+
+/* Apply a requested mode (init, and every swap). */
+static void defer_apply(void) {
+    int want = __atomic_load_n(&s_deferWant, __ATOMIC_RELAXED);
+    if (want != s_defer) {
+        PbW2_G3DeferDrain();
+        if (want && !s_deferQueue) {
+            s_deferQueue = malloc(DEFER_WORDS * sizeof(u32));
+            if (!s_deferQueue) {
+                Log_Error("G3THR", "queue allocation failed (%u KiB): g3_thread stays off",
+                          (unsigned)(DEFER_WORDS * sizeof(u32) / 1024));
+                __atomic_store_n(&s_deferWant, 0, __ATOMIC_RELAXED);
+                want = 0;
+            }
+        }
+        s_defer = want;
+        s_mtxSent = s_deferVramSent = s_deferRegsSent = false;
+        s_deferSwapHeld = PbW2_G3RasterSwapPending();
+        Log_Line("G3THR", "g3_thread=%d active (%s)", s_defer, s_defer ? "deferred on the game thread" : "direct");
+    }
+}
+
+/* At every swap: apply a mode change, and log the queue's use. */
+static void defer_frame_end(void) {
+    defer_apply();
+    static unsigned frames;
+    if (s_defer && ++frames >= 600) {
+        Log_Line("G3THR", "%u frames: %u commands deferred, %u drains, %u full-queue drains", frames,
+                 s_deferStats.records, s_deferStats.drains, s_deferStats.full);
+        frames = 0;
+        memset(&s_deferStats, 0, sizeof s_deferStats);
+    }
+}
+
 /* ab = a * b for an affine a (column 3 is 0,0,0,FX32_ONE), written into b.
  * Output-identical to MTX_Concat44(a, b, b): for rows 0-2 the a[r][3]
  * term is zero, and for row 3 a[3][3] * b[3][j] is b[3][j] << 12, so
@@ -304,6 +510,7 @@ static void g3_command_impl(u32 opcode, const u32 *p) {
     MtxFx44 matrix;
     unsigned mode = s_mode == GX_MTXMODE_POSITION_VECTOR ? GX_MTXMODE_POSITION : s_mode;
     int load = opcode <= G3OP_MTX_LOAD_4x3;
+    if (opcode >= 0x10 && opcode <= 0x1c) s_mtxSent = false;
     if (opcode >= 0x10 && opcode <= 0x1c) ++PbW2_G3Prof.matrixCmds;
     switch (opcode) {
     case G3OP_MTX_MODE:
@@ -354,6 +561,10 @@ static void g3_command_impl(u32 opcode, const u32 *p) {
         return;
     default:
         if (opcode >= G3OP_VTX_16 && opcode <= 0x28) update_clip_matrix();
+        if (s_defer && !s_replaying) {
+            defer_command(opcode, p);
+            return;
+        }
         PbW2_G3RasterCommand(opcode, p, &s_clip, &s_matrix[GX_MTXMODE_TEXTURE],
                             &s_matrix[GX_MTXMODE_POSITION_VECTOR]);
         return;
@@ -393,6 +604,7 @@ void PbW2_G3Command(u32 opcode, const u32 *p) {
     if (opcode == 0x50) { /* G3OP_SWAP_BUFFERS */
         g3_command_impl(opcode, p);
         PbW2_G3ReplayFrameSwapped();
+        defer_frame_end();
         s_recActive = PbW2_G3ReplayRecording();
         return;
     }

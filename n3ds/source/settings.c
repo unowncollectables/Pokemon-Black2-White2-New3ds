@@ -398,6 +398,7 @@ static void apply_display(void) {
     PbW2_G3RasterSetParallaxEnabled((s_display & DISPLAY_STEREO_PARALLAX) != 0);
     PbW2_G3RasterSetTexStateCache(PbW2_ConfigGetBool("g3_tex_cache", false));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
+    PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 0));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 0));
     PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", false));
     PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", false));
