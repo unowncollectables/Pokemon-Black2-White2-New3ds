@@ -393,6 +393,20 @@ void OS_Init(void) {
     s_irq_on = 1;
 }
 
+/* A DS stop in place. It used to busy-spin, which kept one core at
+ * 100% with nothing logged; now it says why and sleeps, so the log and
+ * the other threads (audio, present, HOME) keep running. */
+static void os_stop_here(const char *why) {
+    extern void svcSleepThread(s64 ns);
+#if defined(PBW2_LINK_GAME)
+    extern void Log_Line(const char *tag, const char *fmt, ...);
+    Log_Line("OS", "%s: game stopped in place (DS behaviour)", why);
+#else
+    (void)why;
+#endif
+    for (;;) svcSleepThread(100000000LL);
+}
+
 /* Soft reset: when the Settings toggle is on, the game's
  * OS_ResetSystem (L+R+START+SELECT, or its own error-reset paths)
  * asks the host thread to tear down and relaunch. Off, and
@@ -407,13 +421,11 @@ void OS_ResetSystem(u32 parameter) {
     }
 #endif
     (void)parameter;
-    for (;;) {
-    }
+    os_stop_here("OS_ResetSystem");
 }
 
 void OS_Terminate(void) {
-    for (;;) {
-    }
+    os_stop_here("OS_Terminate");
 }
 
 void DC_FlushRange(const void *addr, u32 size) {
