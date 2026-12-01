@@ -1167,10 +1167,6 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
     drawTicks = flushTicks = workTicks = worstTicks = 0;
 }
 
-unsigned Present_Fps(void) {
-    return s_stats.fps;
-}
-
 bool Present_ReadStats(PresentStats *out) {
     if (!s_statsValid) return false;
     *out = s_stats;
