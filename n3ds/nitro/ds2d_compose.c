@@ -298,6 +298,11 @@ typedef struct {
      * it). The native top re-blends those pixels over the native-
      * resolution 3D, as the GPU compositor does; NULL when not in use. */
     u8 *overGeo;
+    /* Ink pass (s_inkOnly): set once the 3D layer is passed. The 3D
+     * pixels are not on the CPU, so a glyph whose restore colour would
+     * be the composed colour beneath it (CLEAR_UNDER) where nothing 2D
+     * is in front of the 3D layer keeps its DS rendering. */
+    bool unknownUnder;
     u16 first;
     u16 second;
     u16 eva;
@@ -352,12 +357,14 @@ static void put_text_pixel(u16 *out, BgBlend *blend, unsigned i, unsigned plane,
      * is the only honest background to restore when the native stamp
      * moves the glyph to its native-resolution coordinate. */
     u16 below = out[i];
+    bool unknownBelow = blend && blend->unknownUnder && (blend->cover ? !blend->cover[i] : !blend->planes[i]);
     bool blended = put_bg_pixel(out, blend, i, plane, color);
     if (!ink || !blend || !blend->ink || (blend->window && !(blend->window[i] & plane))) return;
     blend->ink[i] = PBW2_TEXT_INK;
     /* A glyph pixel the alpha effect blended keeps its DS rendering:
      * the native stamp would draw the unblended palette colour. */
     if (blend->nativeText && !blended && (ink & PBW2_TEXT_NATIVE)) {
+        if ((ink & PBW2_TEXT_CLEAR_UNDER) && unknownBelow) return;
         if (ink & PBW2_TEXT_CLEAR_UNDER)
             /* Keep CLEAR_UNDER in the finished word: it marks the restore
              * colour as composed-frame (not palette) and exempts the pixel
@@ -1117,6 +1124,7 @@ const u16 *PbW2_NativeTop(void) {
 static const u16 *s_gcTop;
 static u32 s_gcTopSeq;
 static u16 s_gcTopBright;
+static bool s_gcTopText;
 
 u16 PbW2_ComposeGcTopBright(void) {
     return s_gcTop ? s_gcTopBright : 0;
@@ -1155,6 +1163,7 @@ static bool take_gc_top(void) {
             s_gcTop = pic;
             s_gcTopSeq = seq;
             s_gcTopBright = PbW2_GcBright(set);
+            s_gcTopText = PbW2_GcText(set);
             return true;
         }
     }
@@ -1251,6 +1260,16 @@ const u8 *PbW2_ComposeBlendedMask(void) {
     return s_mainBlended;
 }
 
+/* Ink pass for a GPU-composed top (main engine only; the sub engine may
+ * compose concurrently on the worker, so every use also checks
+ * !is_sub): compose_engine runs its 2D layers as usual for the sharp-
+ * text ink and the DS picture the stamp samples its glyph colours
+ * from, but treats the 3D layer as unknown - no raster, no native top,
+ * no capture, no census. Ink drawn behind the 3D layer downgrades to
+ * the DS rendering (the 3D may cover it); layers in front of it get
+ * native glyphs exactly as with the native top. */
+static bool s_inkOnly;
+
 static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     /* One blend state per engine: the main and sub engines can
      * compose concurrently since Build 19 (sub on the compose
@@ -1281,7 +1300,9 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     /* GPU compositor stage 0 (setting gpu_compose, default off): count
      * which frames the GPU path could take. Reads only; one branch
      * when off. */
-    if (PbW2_GpuComposeEnabled()) PbW2_GpuComposeCensus(regs, is_sub, (dc & 0x1000u) ? objects.oam : NULL);
+    bool inkOnly = s_inkOnly && !is_sub;
+    if (PbW2_GpuComposeEnabled() && !inkOnly)
+        PbW2_GpuComposeCensus(regs, is_sub, (dc & 0x1000u) ? objects.oam : NULL);
     u8 *window = build_window_mask(regs, dc, is_sub, &objects);
     u16 bldcnt = reg_u16(regs, 0x50);
     unsigned effect = bldcnt & REG_G2_BLDCNT_EFFECT_MASK;
@@ -1325,6 +1346,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
         s_extendGate.powcntRouted = (*(const u16 *)(pbw2_io + 0x304) & 0x8000u) != 0;
     }
     bg_blend->window = window;
+    bg_blend->unknownUnder = false;
     bg_blend->track = layerAlpha || layerBrightness;
     bg_blend->first = 0;
     bg_blend->ink = ((dc >> REG_GX_DISPCNT_MODE_SHIFT) & 3) == 1 ? ink : NULL;
@@ -1379,7 +1401,27 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
             if ((cnt & 3u) != (u32)pri) {
                 continue;
             }
-            if (bg == 0 && !is_sub && (dc & REG_GX_DISPCNT_BG02D3D_MASK)) {
+            if (bg == 0 && !is_sub && (dc & REG_GX_DISPCNT_BG02D3D_MASK) && inkOnly) {
+                /* The 3D layer may cover anything drawn so far. */
+                if (bg_blend->ink)
+                    for (i = 0; i < 256u * 192u; i++)
+                        if (bg_blend->ink[i]) bg_blend->ink[i] = PBW2_TEXT_INK;
+                bg_blend->unknownUnder = true;
+                bg_blend->track = true;
+                if (layerAlpha) {
+                    /* As the native handoff: front layers in the cover
+                     * mask, and first-target pixels straight over the 3D
+                     * level marked blended (the GPU pass blends them). */
+                    static u8 s_inkCover[256 * 192], s_inkOverGeo[256 * 192];
+                    memset(s_inkCover, 0, sizeof s_inkCover);
+                    memset(s_inkOverGeo, 0, sizeof s_inkOverGeo);
+                    bg_blend->cover = s_inkCover;
+                    bg_blend->overGeo = s_inkOverGeo;
+                } else {
+                    memset(bg_blend->planes, 0, sizeof bg_blend->planes);
+                }
+                blend = bg_blend;
+            } else if (bg == 0 && !is_sub && (dc & REG_GX_DISPCNT_BG02D3D_MASK)) {
                 bool extend = PbW2_G3PublishedWide() && ((dc >> 16) & 3) == 1 &&
                               !bg0Brightness && !bg0Alpha &&
                               PbW2_G3PublishedNative();
@@ -1506,7 +1548,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
         }
     }
     if (layerBrightness) apply_layer_brightness(out, blend, bldcnt, factor);
-    if (!is_sub) capture_main(out, dc);
+    if (!is_sub && !inkOnly) capture_main(out, dc);
     if (!is_sub && s_haveSides) apply_master_bright(s_sides, 64 * 192, reg_u16(regs, 0x6cu));
     apply_master_bright(out, 256 * 192, reg_u16(regs, 0x6cu));
 }
@@ -1789,6 +1831,14 @@ void PbW2_ComposeMainScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u3
          * CPU (the composed picture is the flat native top). */
         if (main_upper && top_rgb565 && !s_eyeShiftSetting && take_gc_top()) {
             s_mainEyeShift = 0;
+            /* Sharp text over a GPU-composed top: the ink pass fills
+             * topInk and the DS picture (top_rgb565, glyph colours) for
+             * the present's native stamp. */
+            if (topInk && s_gcTopText) {
+                s_inkOnly = true;
+                compose_engine(pbw2_io, 0, top_rgb565, topInk);
+                s_inkOnly = false;
+            }
             return;
         }
         const u8 *regs = pbw2_io + 0;

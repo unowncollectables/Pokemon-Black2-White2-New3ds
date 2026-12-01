@@ -1883,6 +1883,7 @@ static struct {
         int state;
         uint32_t seq;
         u16 bright; /* the frame's MASTER_BRIGHT, for the present */
+        bool text;  /* the frame shows sharp-text glyph tiles */
     } set[GCR_SETS];
     int queued;  /* set riding in the open or last unfenced frame */
     int reading; /* set the present thread is reading */
@@ -2446,6 +2447,7 @@ static bool gc_emit(const GcFrame *frame) {
     s_gcr.claimed = -1;
     if (set < 0) return false;
     s_gcr.set[set].bright = frame->bright;
+    s_gcr.set[set].text = frame->text;
     gc_fill_atlas(&frame->atlas);
     gc_build_vertices(frame);
     if (frame->blend || frame->windows) return gc_emit_blend(frame, set);
@@ -2543,6 +2545,10 @@ const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
     }
     GSPGPU_InvalidateDataCache(s_gcr.set[set].out, GCR_FB_W * GCR_FB_H * sizeof(u16));
     return s_gcr.set[set].out;
+}
+
+bool PbW2_GcText(int set) {
+    return set >= 0 && set < GCR_SETS && s_gcr.set[set].text;
 }
 
 uint16_t PbW2_GcBright(int set) {
