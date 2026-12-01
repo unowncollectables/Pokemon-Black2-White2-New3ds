@@ -88,6 +88,13 @@ static bool check_blit(gfxScreen_t screen, unsigned picWidth, unsigned picHeight
     return true;
 }
 
+static char s_detail[96];
+
+static bool fit_fail(unsigned x, unsigned y, uint16_t pixel) {
+    snprintf(s_detail, sizeof s_detail, " at x=%u y=%u pixel=%04x", x, y, pixel);
+    return false;
+}
+
 static bool check_game_fit(void) {
     for (unsigned y = 0; y < 192; ++y) {
         for (unsigned x = 0; x < 256; ++x) picture[y * 256 + x] = x < 127 ? 0xf800 : 0x001f;
@@ -97,13 +104,14 @@ static bool check_game_fit(void) {
         for (unsigned y = 0; y < LCD_HEIGHT; ++y) {
             uint16_t pixel = framebuffer[x * LCD_HEIGHT + LCD_HEIGHT - 1 - y];
             if (x < 40 || x >= 360) {
-                if (pixel) return false;
-            } else if (x < 198) {
-                if (pixel != 0xf800) return false;
-            } else if (x >= 199) {
-                if (pixel != 0x001f) return false;
-            } else if (!(pixel & 0xf800) || !(pixel & 31)) {
-                return false;
+                if (pixel) return fit_fail(x, y, pixel);
+            } else if (x < 199) {
+                /* Sharp scaling is true nearest neighbour (SoulSilver's
+                 * present): LCD column 198 samples game column 126 (red),
+                 * 199 samples 127 (blue); no blended seam column. */
+                if (pixel != 0xf800) return fit_fail(x, y, pixel);
+            } else if (pixel != 0x001f) {
+                return fit_fail(x, y, pixel);
             }
         }
     }
@@ -174,7 +182,7 @@ int main(void) {
     FILE *out = fopen("sdmc:/present-blit-test.txt", "w");
     if (out) {
         if (failed)
-            fprintf(out, "FAIL %s\n", failed);
+            fprintf(out, "FAIL %s%s\n", failed, s_detail);
         else
             fprintf(out, "PASS\n");
         fclose(out);

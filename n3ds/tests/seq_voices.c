@@ -99,8 +99,14 @@ static const char *check_mix(void) {
     if (seq_final_volume(slot, track, 127) != 127 || (seq_final_volume(slot, track, 0) & 127))
         return "full and silent mix levels";
     track->volume = 32;
-    int quiet = seq_final_volume(slot, track, 2);
-    if (!(quiet >> 8) || !(quiet & 127)) return "quiet mix survives intermediate rounding";
+    /* The driver sums decibel-square attenuations and clamps at -72.3 dB
+     * (SND_CalcChannelVolume), like Nitro: velocity 2 (-72.1 dB) under a
+     * track volume of 32 is silence on the DS too, while velocity 64
+     * (-11.9 dB) + 32 (-23.9 dB) is an audible, shifted level. */
+    if (seq_final_volume(slot, track, 2) != SND_CalcChannelVolume(-723)) return "sub-floor mix is DS silence";
+    int quiet = seq_final_volume(slot, track, 64);
+    if (quiet != SND_CalcChannelVolume(-119 - 239) || !(quiet >> 8) || !(quiet & 127))
+        return "quiet mix keeps its level and shift";
 
     track->pan = 44;
     track->panOffset = 12;
