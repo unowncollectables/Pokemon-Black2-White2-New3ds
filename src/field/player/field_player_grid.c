@@ -21,6 +21,7 @@
 #include "system/game_data.h"
 #include "system/game_system.h"
 #include "system/season.h"
+#include "pbw2_play.h"
 
 // The field player's movement on the grid: each frame the held direction and the tile ahead decide a command, by
 // whether the player walks, cycles or surfs, and the command sets the actor's next animation command
@@ -505,7 +506,7 @@ static u32 FieldPlayerGrid_DecideCommandNormalIdle(FieldPlayerGrid *grid, FieldA
                 if (!(input->flags & MOVE_FLAG_CAN_RUN)) {
                     return GRID_COMMAND_TURN;
                 }
-                if (!(input->heldKeys & KEY_B)) {
+                if (!(PbW2_RunHeldKeys(input->heldKeys) & KEY_B)) {
                     return GRID_COMMAND_TURN;
                 }
             }
@@ -993,7 +994,7 @@ static void FieldPlayerGrid_UpdateNormalMove(FieldPlayerGrid *grid, FieldActor *
     if (input->force == TRUE) {
         acmd = ACMD_WALK_2F;
         checkHeight = FALSE;
-    } else if ((input->flags & MOVE_FLAG_CAN_RUN) && (input->heldKeys & KEY_B)) {
+    } else if ((input->flags & MOVE_FLAG_CAN_RUN) && (PbW2_RunHeldKeys(input->heldKeys) & KEY_B)) {
         acmd = ACMD_DASH;
         FieldPlayerGrid_SetFlag(grid, GRID_FLAG_RUNNING);
     } else {

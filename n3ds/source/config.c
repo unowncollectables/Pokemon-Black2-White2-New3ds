@@ -35,6 +35,11 @@ static const struct {
     { "sharp_menu_text", 1 },
     { "follower_slot", 0 },
     { "celebrations", 0 },
+    { "soft_reset", 1 },
+    { "fast_text", 0 },
+    { "text_hold_b", 0 },
+    { "text_auto", 0 },
+    { "auto_run", 0 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };

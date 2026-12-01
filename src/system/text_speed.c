@@ -2,6 +2,7 @@
 #include "types.h"
 #include "save/config.h"
 #include "system/savedata/trainer_data_savedata.h"
+#include "pbw2_play.h"
 
 // The waits between characters that the text speeds give. The file has no name in the ROM: text_speed.c is a guess
 // from what its functions do. It follows game_data.c and keeps its own pointer to the save control
@@ -26,7 +27,7 @@ s32 TextSpeed_GetCurrentWait(void) {
     if (speed >= TEXT_SPEED_MAX) {
         speed = TEXT_SPEED_MAX - 1;
     }
-    return sTextSpeedWaits[speed];
+    return PbW2_TextSpeedWait(sTextSpeedWaits[speed]);
 }
 
 s32 TextSpeed_GetFasterWait(void) {
@@ -67,5 +68,5 @@ s32 TextSpeed_GetWait(u32 speed) {
     if (speed >= TEXT_SPEED_MAX) {
         speed = TEXT_SPEED_MAX - 1;
     }
-    return sTextSpeedWaits[speed];
+    return PbW2_TextSpeedWait(sTextSpeedWaits[speed]);
 }
