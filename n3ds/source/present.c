@@ -600,10 +600,19 @@ void GxShim_Present(uint32_t flags) {
             u16 *top = (flags & PBW2_SCREEN_TOP) ? s_top : NULL;
             u16 *bottom = (flags & PBW2_SCREEN_BOTTOM) && !Settings_Open() ? s_bottom : NULL;
             uint32_t options = Settings_DisplayFlags();
+            /* Bottom fill (grok/bugfix-run37, setting bottom_fill, LOOK
+             * tab, default on): the bottom LCD is 4:3 like the DS
+             * screen, so the 256x192 picture scaled 5/4 covers all of
+             * it, as SoulSilver's bottom does. The wide bottom tables
+             * made a 320x192 picture with 24-row black bars top and
+             * bottom (battle, overlays 33/80/149/162/264), and 1:1 left
+             * a frame on every side. Off = the old behaviour. */
+            const bool bottomFill = Present_BottomFill();
+            uint32_t bottomOptions = bottomFill ? (options | DISPLAY_LCD_FIT) : options;
             bool sharpText = (options & DISPLAY_SHARP_TEXT) != 0;
             u32 *topInk = top && sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
                              ? s_topInk : NULL;
-            u32 *bottomInk = bottom && sharpText && (options & DISPLAY_LCD_FIT) ? s_bottomInk : NULL;
+            u32 *bottomInk = bottom && sharpText && (bottomOptions & DISPLAY_LCD_FIT) ? s_bottomInk : NULL;
             /* Stereo: the 3D slider gates everything. While it is up,
              * the top screen is composed and drawn per eye — the 3D
              * layer carries the disparity (ds2d_compose / g3_raster),
@@ -704,7 +713,7 @@ void GxShim_Present(uint32_t flags) {
              * snapshots are taken. */
             const u16 *wideBottom = PbW2_WideBottom();
             bool wideBotSame = false;
-            if (bottom && wideBottom && (options & DISPLAY_WIDE_FIELD)) {
+            if (bottom && wideBottom && (options & DISPLAY_WIDE_FIELD) && !bottomFill) {
                 wideBotSame = s_wideBotValid &&
                               !memcmp(wideBottom, s_wideBotPrev, sizeof s_wideBotPrev);
                 if (!wideBotSame) {
@@ -760,7 +769,7 @@ void GxShim_Present(uint32_t flags) {
             s_eyeOverrideActive = false;
             uint64_t phLeftDraw = svcGetSystemTick();
             {
-                if (bottom && wideBottom && (options & DISPLAY_WIDE_FIELD)) {
+                if (bottom && wideBottom && (options & DISPLAY_WIDE_FIELD) && !bottomFill) {
                     Present_DrawBottomCached(NULL, 0, NULL);
                     u16 bStride, bWidth;
                     u16 *bfb = landscape_fb(GFX_BOTTOM, &bStride, &bWidth);
@@ -774,7 +783,7 @@ void GxShim_Present(uint32_t flags) {
                         }
                     }
                 } else {
-                    Present_DrawBottomCached(bottom, options, bottomInk);
+                    Present_DrawBottomCached(bottom, bottomOptions, bottomInk);
                 }
             }
             uint64_t phBottomDraw = svcGetSystemTick();
@@ -835,11 +844,16 @@ static void clear_side_margins(u16 *fb, unsigned stride, unsigned width, unsigne
 }
 
 #if defined(PBW2_LINK_GAME)
+bool Present_BottomFill(void) {
+    return PbW2_ConfigGetBool("bottom_fill", true);
+}
+
 bool Present_TouchToGame(uint16_t px, uint16_t py, uint16_t *x, uint16_t *y) {
     uint32_t options = Settings_DisplayFlags();
     /* The 320x192 wide bottom image centres its 256x192 touch area
      * at native size. Ordinary gameplay follows the LCD fit setting. */
-    if ((options & DISPLAY_WIDE_FIELD) && PbW2_WideBottom()) options &= ~DISPLAY_LCD_FIT;
+    if (Present_BottomFill()) options |= DISPLAY_LCD_FIT;
+    else if ((options & DISPLAY_WIDE_FIELD) && PbW2_WideBottom()) options &= ~DISPLAY_LCD_FIT;
     GameRect rect = game_rect(GFX_BOTTOM, 320, 240, options);
     if (px < rect.x || px >= rect.x + rect.width || py < rect.y || py >= rect.y + rect.height) return false;
     *x = (2 * (px - rect.x) + 1) * GAME_WIDTH / (2 * rect.width);
@@ -1151,10 +1165,6 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
     }
     presents = freshFrames = 0;
     drawTicks = flushTicks = workTicks = worstTicks = 0;
-}
-
-unsigned Present_Fps(void) {
-    return s_stats.fps;
 }
 
 bool Present_ReadStats(PresentStats *out) {

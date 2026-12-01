@@ -59,3 +59,21 @@ int main(void) {
         svcSleepThread(1000000000ll);
     }
 }
+
+/* mi_host.c (linked for MI_Cpu*) now notes VRAM writes for the 2D/3D
+ * caches; this host test has no VRAM model, so those hooks are no-ops. */
+int PbW2_VramResolveArm(const void *ptr, u32 *arm_out) {
+    (void)ptr;
+    (void)arm_out;
+    return 0;
+}
+void *PbW2_VramMap(const void *addr) { return (void *)addr; }
+void PbW2_VramNoteLoad(u32 bytes) { (void)bytes; }
+void PbW2_VramNoteLcdcWrite(u32 address, u32 bytes) {
+    (void)address;
+    (void)bytes;
+}
+void PbW2_G3RasterBeforeLcdcWrite(u32 address, u32 bytes) {
+    (void)address;
+    (void)bytes;
+}

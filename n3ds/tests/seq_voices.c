@@ -124,7 +124,7 @@ static const char *check_tied_sample(void) {
     note->endTick = 1;
     slot->tick = 50;
     u64 allocations = s_channelOrder;
-    if (!seq_continue_tied_note(slot, 0, 72, 96) || note->wave != wave || s_channelOrder != allocations ||
+    if (!seq_continue_tied_note(slot, 0, 72, 96, 0) || note->wave != wave || s_channelOrder != allocations ||
         note->velocity != 96 || wave->speed != 65536 || wave->volume != seq_final_volume(slot, track, 96))
         return "tied note changes pitch and velocity without restarting";
 
@@ -135,28 +135,20 @@ static const char *check_tied_sample(void) {
     if (!wave) return "start a one-shot sample";
     note->held = true;
     wave->playing = false;
-    if (seq_continue_tied_note(slot, 0, 72, 96) || wave->allocated)
+    if (seq_continue_tied_note(slot, 0, 72, 96, 0) || wave->allocated)
         return "ended one-shot sample allows the next note to start again";
     return NULL;
 }
 
+/* The old envelope helpers (seq_note_envelope / seq_synth_envelope) are
+ * gone with the baked-synth rework; only the ADSR override rule is still
+ * a pure function to check here. */
 static const char *check_synth_release(void) {
-    SeqNote sample = {.sustain = 127, .release = 0};
-    if (seq_note_envelope(&sample, 1.0f) != 1.0f) return "sample stays audible until its sequencer gate";
-    if (seq_synth_envelope(2.0f, 0.5f, 0.0f, 0.0f, 0.25f, 1.0f) != 0.0f)
-        return "late envelope poll stays silent past the release tail";
-    sample.releasing = TRUE;
-    sample.gateSeconds = 1.0f;
-    if (seq_note_envelope(&sample, 1.0f) != 0.0f) return "zero release at note-off";
     SeqWave wave = {.attack = 32, .decay = 48, .sustain = 64, .release = 80};
     SeqTrack track = {.attack = 0xff, .decay = 0, .sustain = 0xff, .release = 24};
     seq_synth_apply_overrides(&wave, &track);
     if (wave.attack != 32 || wave.sustain != 64 || wave.decay || wave.release != 24)
         return "synth ADSR overrides preserve unspecified instrument fields";
-    if (seq_synth_envelope(0.5f, 0.5f, 1.0f, 1.0f, 1.0f, 0.25f) != 0.5f ||
-        seq_synth_envelope(1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 0.25f) != 0.25f ||
-        seq_synth_envelope(0.5f, 0.5f, 1.0f, 1.0f, 0.0f, 0.25f) != 0.0f)
-        return "a short note releases from its current attack level";
     return NULL;
 }
 

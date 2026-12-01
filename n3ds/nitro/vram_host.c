@@ -28,7 +28,6 @@ static u32 s_lcdcRevision[7];
 enum { REV_PAGE_BYTES = 256 };
 static u32 s_pageRevision[(HW_LCDC_VRAM_H - HW_LCDC_VRAM_A) / REV_PAGE_BYTES];
 static u32 s_revision;
-static u32 s_bg_scr_upload_off[4];
 static int s_host_ready;
 
 void PbW2_VramHostInit(void) {
@@ -38,7 +37,6 @@ void PbW2_VramHostInit(void) {
     PbW2_VramNoteLcdcWrite(HW_LCDC_VRAM_A, sizeof s_lcdc);
     memset(s_oam, 0, sizeof s_oam);
     s_load_bytes = 0;
-    memset(s_bg_scr_upload_off, 0, sizeof s_bg_scr_upload_off);
     PbW2_AffineTrackInit();
     s_host_ready = 1;
 }
@@ -106,24 +104,6 @@ void PbW2_VramClearLcdcAliases(void) {
         reg_GX_VRAMCNT_I == GX_VRAMCNT_LCDC) {
         memset(s_bg, 0, sizeof s_bg);
     }
-}
-
-void PbW2_NoteBgScrUpload(int bg, u32 arm_dest) {
-    u32 off;
-
-    if ((unsigned)bg >= 4u || arm_dest < PBW2_BG_BASE || arm_dest >= PBW2_BG_BASE + PBW2_BG_SIZE) {
-        return;
-    }
-    off = arm_dest - PBW2_BG_BASE;
-    off &= ~0x3fffu;
-    s_bg_scr_upload_off[bg] = off;
-}
-
-u32 PbW2_BgScrUploadByteOff(int bg) {
-    if ((unsigned)bg >= 4u) {
-        return 0;
-    }
-    return s_bg_scr_upload_off[bg];
 }
 
 int PbW2_VramHostReady(void) {
