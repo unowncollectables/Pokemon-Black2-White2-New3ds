@@ -50,6 +50,28 @@ void PbW2_G3RasterDeferSwap(bool enabled);
 void PbW2_G3RasterTraceScene(void);
 void PbW2_G3RasterCommand(u32 opcode, const u32 *args, const MtxFx44 *clip,
                          const MtxFx44 *texture, const MtxFx44 *vector);
+
+/* Deferred submission (g3_thread, g3_intercept.c). The raster reads a
+ * few inputs that the game thread can change between recording a
+ * command and the raster running it: the 3D registers and settings
+ * that start_frame samples, and the VRAMCNT bank mappings that every
+ * textured triangle reads. The recorder captures them on the game
+ * thread and hands the raster its copy; NULL (the default, and after
+ * every drain) means read them live, exactly as before. */
+typedef struct {
+    u32 clearColor, fogColor;
+    u16 clearDepth, disp3dcnt, alphaRef, fogOffset;
+    u16 toon[32], edge[8];
+    u8 fogDensity[32];
+    u8 capture, wide, battle, stereo2d, parallax, stereoShift, replaying, pica, picaSkipEdges;
+    unsigned fieldNotes;
+} PbW2_G3FrameRegs;
+void PbW2_G3RasterCaptureFrameRegs(PbW2_G3FrameRegs *out);
+void PbW2_G3RasterUseFrameRegs(const PbW2_G3FrameRegs *regs);
+/* The seven VRAMCNT A-G bytes, or NULL for the live registers. */
+void PbW2_G3RasterUseVramcnt(const u8 *vramcnt);
+/* A GPU swap held by DeferSwap and not yet published. */
+bool PbW2_G3RasterSwapPending(void);
 /* The single presenter can borrow the native frame until it finishes composing. */
 /* eyeShiftPx (stereo, present-driven): 0 = flat (the historical path,
  * byte-identical). >0 = right eye, <0 = left eye; magnitude is the

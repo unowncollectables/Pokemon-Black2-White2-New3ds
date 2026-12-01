@@ -33,6 +33,22 @@ void PbW2_G3InterceptReplayEnd(void);
  * the ARM11). Off runs the reference code. Any thread may set it; the
  * game thread reads it once per command. */
 void PbW2_G3SetFastPaths(bool enabled);
+
+/* Deferred raster submission (setting g3_thread; SoulSilver's
+ * g3_thread, soulsilver3ds/platform/g3soft.cpp). The matrix stack,
+ * BOX_TEST and the matrix reads the game makes stay on the game
+ * thread; every command the rasterizer runs is recorded instead, with
+ * the matrices, 3D registers and VRAMCNT it will read, and run later
+ * at a drain point (the swap, a VRAM upload, a full queue, any raster
+ * call from outside). 0 = off (direct, as before). 1 = deferred on the
+ * game thread itself: no speed-up, but every frame takes the record
+ * path, so test-g3 and a hardware run can prove the records carry all
+ * the raster reads. Applies at the next swap. */
+void PbW2_G3SetDeferMode(int mode);
+int PbW2_G3DeferMode(void);
+/* Run every recorded command now (game thread; no-op when nothing is
+ * queued or while a drain is already running). */
+void PbW2_G3DeferDrain(void);
 extern unsigned char PbW2_G3Fast;
 #ifdef PBW2_G3_SELFCHECK
 /* Fast results that disagreed with their reference (test builds). */

@@ -107,6 +107,16 @@ $(BUILD)/g3_fidelity.elf: $(G3_TEST_SRC) $(G3_TEST_MTX) $(GPU_SHADER)
 $(BUILD)/g3_fidelity.3dsx: $(BUILD)/g3_fidelity.elf
 	3dsxtool $< $@
 
+# The same suite with every raster command deferred (g3_thread=1): it
+# must print the same results as test-g3.
+.PHONY: test-g3-defer
+test-g3-defer: $(BUILD)/g3_fidelity_defer.3dsx
+$(BUILD)/g3_fidelity_defer.elf: $(G3_TEST_SRC) $(G3_TEST_MTX) $(GPU_SHADER)
+	$(CC) $(CFLAGS) $(GAMEFLAGS) -DPBW2_G3_SELFCHECK -DPBW2_G3_DEFER_DEFAULT=1 $^ $(LDFLAGS) -Wl,--wrap=PbW2_PicaFinish,--wrap=C3D_TexInitWithParams $(LIBPATHS) $(LIBS) -o $@
+
+$(BUILD)/g3_fidelity_defer.3dsx: $(BUILD)/g3_fidelity_defer.elf
+	3dsxtool $< $@
+
 .PHONY: test-follower
 test-follower: $(BUILD)/follower_native.3dsx
 
