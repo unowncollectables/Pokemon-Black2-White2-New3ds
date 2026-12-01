@@ -540,3 +540,25 @@ Measurement script: `n3ds/tests/se_rate_clamps.py`. It reads the ROM's own SDAT 
    - **118 of 3,774 sampled SE notes (in 53 of 1,066 SEs) play more than 10 cents off the driver**, and 111 notes in 49 SEs are more than 100 cents off. Examples: `shinka_*` evolution sweeps, `sw_kyurem_*`, `be_se_025`, `exp`, `fld_81`, `fld_128`.
    - **None of SELECT1, DANSA, WALL_HIT or FLD_09 hit a clamp.**
    - The 48 kHz ceiling's evidence in `wave_out.c` is an emulator (LLE) probe. A hardware probe of NDSP's maximum rate would settle whether the ceiling can rise.
+
+## Run 38: Pokémon Center interior (zone 446), ~27 fps (grok/deep-audit, analysis only)
+
+- **The game loop is CPU-bound in update.**
+  - `main-loop` runs 145-157 samples per 4 s, about 37-39 loops/s.
+  - Each loop is: update 12.8-15.8 ms, wait+irq 8.6-9.4 ms, render 2.3-2.8 ms.
+  - The GX swap rate is 19 fps. The field swaps 3D every second loop, so the 3D rate is half the loop rate.
+  - Getting update under about 14 ms per loop would let loops land on every vblank (60 loops/s, 30 GX fps).
+- **Where update goes: the GX FIFO, at 8.6-10.3 ms per loop.**
+  - Per loop: 3,000-3,600 vertices and 1,560-1,850 triangles in, of which only ~250 reach the GPU (the rest are clipped or culled). 102-118 sends.
+  - `gx cmd est`: vtx 7.9-9.7 ms. `gx split est`: vtx stage 4.2-4.9 ms, triangle setup 1.0-1.2 ms, lighting 0.3-1.0 ms.
+  - The vertex memo hits only ~18% (550/3,000), against ~30-40% outdoors. The Center geometry shares fewer corners under one matrix.
+- **Texture uploads are not the cost.**
+  - Uploads run 280-320 per window (~70/s, mostly <16 KiB; animated actor/sprite banks), with 25-30 ms of conversion per 4 s (≈0.4 ms per loop).
+  - The `evictions` count equals uploads because it counts empty-slot evicts too, so it is not churn.
+  - The texture-state cache misses almost always here (9 hits in 100k). It is cheap, but useless in this scene.
+- **Candidates (not done; each needs a hardware profile first):**
+  1. A larger, or 2-way, vertex memo for interiors.
+  2. Skip the s64 transform for vertices whose primitive is already trivially rejected.
+  3. Measure how much of the ~6 ms of non-GX update is game logic and how much is port hooks.
+
+  None is a safe change without a Center capture to self-check against.

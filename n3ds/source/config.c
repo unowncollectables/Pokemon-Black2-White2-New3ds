@@ -136,6 +136,8 @@ static bool save_file(void) {
 void PbW2_ConfigInit(const char *path) {
     snprintf(s_path, sizeof s_path, "%s", path);
     snprintf(s_tempPath, sizeof s_tempPath, "%s.tmp", path);
+    /* A re-init (tests; a future reload) must not leak the old lines. */
+    for (unsigned i = 0; i < s_lineCount; ++i) free(s_lines[i]);
     s_lineCount = 0;
     memset(s_cache, 0, sizeof s_cache);
     /* An interrupted rewrite leaves the staged file behind; it is the

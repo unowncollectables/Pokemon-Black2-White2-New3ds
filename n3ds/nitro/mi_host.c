@@ -124,6 +124,9 @@ void MIi_CpuClearFast(u32 value, void *dest, u32 size) {
     MIi_CpuClear32(value, dest, size);
 }
 
+/* Safe no-op: only the DS overlay loader and crt0 call this, for
+ * compressed overlays, and neither is linked (overlays load uncompressed
+ * through fs_host). */
 void MIi_UncompressBackward(void *end) {
     (void)end;
 }
@@ -132,8 +135,24 @@ void MI_CpuCopy(const void *src, void *dest, u32 size) {
     MI_CpuCopy8(src, dest, size);
 }
 
+/* MI_CpuMove is the SDK's overlap-safe copy. Routing it through
+ * MI_CpuCopy8 (memcpy) was undefined for its two callers, which both
+ * shift an array up by one element in place (pokemontrade_3d.c's palette
+ * fade, wifilist.c's list insert). Same mapping and LCDC notes as
+ * MI_CpuCopy8, with memmove. */
 void MI_CpuMove(const void *src, void *dest, u32 size) {
-    MI_CpuCopy8(src, dest, size);
+    if (size && src && dest) {
+#if defined(PBW2_LINK_GAME)
+        void *d = pbw2_map_ptr(dest);
+        const void *s = pbw2_map_ptr(src);
+        pbw2_note_copy(dest, size);
+        pbw2_prepare_lcdc(d, size);
+        memmove(d, s, size);
+        pbw2_note_lcdc(d, size);
+#else
+        memmove(dest, src, size);
+#endif
+    }
 }
 
 /* MI_Copy32B: the 32-byte copy (fog-table upload, G3X_SetFogTable). The rest
