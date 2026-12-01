@@ -33,7 +33,6 @@
 #include "gfl/sound.h"
 #include "gfl/std.h"
 #include "gfl/str.h"
-#include "pbw2_prof.h"
 #ifdef PBW2_N3DS
 #include "g3_raster.h"
 #include "pbw2_hunt.h"
@@ -59,6 +58,9 @@
 #include "system/text_speed.h"
 #include "system/time_icon.h"
 #include "text/system/name_input.h"
+#ifdef PBW2_N3DS
+#include "btl_prof.h"
+#endif
 
 // The name shown for a link opponent whose name is hidden: the other version's
 #ifdef BLACK2
