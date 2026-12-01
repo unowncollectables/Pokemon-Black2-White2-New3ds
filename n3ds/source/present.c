@@ -758,6 +758,10 @@ void GxShim_Present(uint32_t flags) {
             const u16 *gcTop = top ? PbW2_ComposeGcTop(NULL) : NULL;
             if (gcTop) {
                 draw_gc_top(gcTop, PbW2_ComposeGcTopBright());
+                /* Sharp text over the GPU picture: the compose's ink
+                 * pass left the ink and the DS picture in topInk / top
+                 * (only for frames with glyph tiles; else no ink). */
+                if (topInk) draw_native_text(GFX_TOP, top, GAME_WIDTH, topInk, true);
                 PbW2_ComposeReleaseGcTop();
             } else if (top) {
                 /* Through the configured presentation chain (wide

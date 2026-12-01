@@ -2543,6 +2543,94 @@ static const char *check_gc_bitmap(char *detail, size_t size) {
     return layers == 23 && frames == 23 && blendedPixels ? NULL : detail;
 }
 
+/* GPU compositor sharp text: a frame whose text BG carries glyph tiles
+ * composes on the GPU (it stayed on the CPU before), and the compose's
+ * ink pass over the GPU top must give the native-text ink the CPU
+ * compose gives over its native top - same pixels, same restore
+ * colours, same stamp offsets - with the text layer in front of the 3D
+ * layer, OBJs and random map entries (flips, palettes) included. */
+static const char *check_gc_sharp_text(char *detail, size_t size) {
+    static u32 inkCpu[256 * 192], inkGpu[256 * 192];
+    u8 glyphPixels[32], windowPixels[32];
+    GFLBitmap glyph = { glyphPixels, 8, 8, 32, GFL_BITMAP_WRAPPED };
+    GFLBitmap window = { windowPixels, 8, 8, 32, GFL_BITMAP_WRAPPED };
+    unsigned frames = 0, nativePixels = 0;
+    s_fuzz = 0x1f83d9abfb41bd6bull;
+    PbW2_GpuComposeSetPresentState(true, true);
+    for (unsigned state = 0; state < 8; ++state) {
+        gc_frame_setup();
+        PBW2_VU16(0x04000008) = 3; /* 3D layer at the back */
+        PBW2_VU16(0x0400000a) = (u16)(2u << REG_G2_BG0CNT_SCREENBASE_SHIFT);
+        /* Tile 1 of the text BG: a message-window tile (background
+         * index 2) with glyph pixels (index 1) marked as text. */
+        memset(glyphPixels, 0, sizeof glyphPixels);
+        memset(windowPixels, 0x22, sizeof windowPixels);
+        for (unsigned p = 0; p < 64; ++p) {
+            if (fuzz32() % 3) continue;
+            glyphPixels[p / 2] |= (u8)(1u << (4 * (p & 1)));
+            windowPixels[p / 2] = (u8)((windowPixels[p / 2] & ~(0xfu << (4 * (p & 1)))) | (1u << (4 * (p & 1))));
+        }
+        PbW2_TextMarkGlyph(&window, &glyph, 0, 0, 8, 8);
+        u8 *vram = PbW2_VramMap((void *)HW_BG_VRAM);
+        memcpy(vram + 32, windowPixels, sizeof windowPixels);
+        PbW2_TextUpload(&window, vram, 1, sizeof windowPixels);
+        u16 *map = (u16 *)(void *)(vram + 0x1000);
+        for (unsigned i = 0; i < 1024; ++i)
+            if (fuzz32() % 2) map[i] = (u16)(1 | ((fuzz32() & 3) << 10) | ((fuzz32() & 0xf) << 12));
+        u16 seed = (u16)fuzz32();
+
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, seed);
+        PbW2_ComposeScreensWithText(pixels, NULL, inkCpu, NULL);
+        unsigned native = 0;
+        for (unsigned i = 0; i < 256 * 192; ++i) native += (inkCpu[i] & PBW2_TEXT_NATIVE) != 0;
+        if (!native) {
+            PbW2_TextForgetBitmap(&window);
+            snprintf(detail, size, "state %u: the CPU compose stamped no native text", state);
+            return detail;
+        }
+
+        gc_scene_triangles(31, (u16)(seed ^ 0x5555));
+        PbW2_ComposeScreens(pixels, NULL);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, seed);
+        if (!PbW2_G3PublishedGc()) {
+            PbW2_TextForgetBitmap(&window);
+            snprintf(detail, size, "state %u: frame with sharp text not composed on the GPU", state);
+            return detail;
+        }
+        for (int i = 0; i < 200; ++i) {
+            unsigned emitted, fenced, recomposed, refused;
+            PbW2_GcCounters(&emitted, &fenced, &recomposed, &refused);
+            if (fenced == emitted) break;
+            PbW2_PicaPresentIdle();
+            svcSleepThread(1000000);
+        }
+        PbW2_ComposeScreensWithText(pixels, NULL, inkGpu, NULL);
+        bool gpuTop = PbW2_ComposeGcTop(NULL) != NULL;
+        PbW2_ComposeReleaseGcTop();
+        PbW2_TextForgetBitmap(&window);
+        if (!gpuTop) {
+            snprintf(detail, size, "state %u: no GPU-composed top to stamp over", state);
+            return detail;
+        }
+        for (unsigned i = 0; i < 256 * 192; ++i) {
+            if (inkCpu[i] == inkGpu[i]) continue;
+            snprintf(detail, size, "state %u: ink (%u,%u) cpu %08lx gpu %08lx", state, i % 256, i / 256,
+                     (unsigned long)inkCpu[i], (unsigned long)inkGpu[i]);
+            return detail;
+        }
+        nativePixels += native;
+        ++frames;
+    }
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    PbW2_GpuComposeSetPresentState(false, false);
+    PbW2_G3SetWide(false);
+    snprintf(detail, size, "%u frames GPU-composed with sharp text; %u native glyph pixels, ink equal to the CPU's",
+             frames, nativePixels);
+    return frames == 8 ? NULL : detail;
+}
+
 /* GPU compositor windows (mega-perf-10): random WIN0/WIN1 rectangles
  * (wrapping ones too), OBJ windows from mode-2 OBJs, random WININ /
  * WINOUT layer and effect bits, with and without a BG1 alpha blend.
@@ -2911,6 +2999,8 @@ int main(void) {
         fprintf(f, "GPU compose windows vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         failure = PbW2_PicaEnabled() ? check_gc_bitmap(detail, sizeof detail) : "GPU initialization";
         fprintf(f, "GPU compose bitmap BGs vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
+        failure = PbW2_PicaEnabled() ? check_gc_sharp_text(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose sharp text ink vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         fprintf(f, "Wide edge layouts %s %s\n", check_wide_edge(detail, sizeof detail) ? "PASS" : "FAIL", detail);
         fprintf(f, "Readback split identical %s (%u frames compared, %u converted split, %u pixels differ)\n",
                 s_splitChecked == 12 && s_splitRan == 12 && !s_splitDiffer ? "PASS" : "FAIL", s_splitChecked,

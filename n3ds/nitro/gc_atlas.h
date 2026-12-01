@@ -123,6 +123,11 @@ typedef struct GcFrame {
      * present to the finished picture, as compose applies it to the
      * native top (grok/mega-perf-7). */
     u16 bright;
+    /* A BG tile carries sharp-text glyphs (GcAtlas.text): the GPU pass
+     * draws it at DS resolution like any tile, and the present stamps
+     * the native-resolution glyphs over the finished picture from an
+     * ink pass (ds2d_compose.c), as it does over a CPU-composed top. */
+    bool text;
     /* 2D alpha blend (grok/mega-perf-9). runs[] are the frame's layers
      * in drawing order (one BG layer, or one priority's OBJs, each),
      * with whether the layer is a second target and whether it is the
