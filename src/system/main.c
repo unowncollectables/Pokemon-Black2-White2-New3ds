@@ -28,6 +28,7 @@
 #include "g3_raster.h"
 #include "host.h"
 #include "log.h"
+#include "vram_host_api.h"
 #endif
 #include "system/printsys.h"
 #include "system/savedata/save_control.h"
@@ -73,7 +74,23 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
          * spike frame itself; these can. */
         u32 worstFillCount;
         u32 worstFillUsec;
+        /* The worst frame's update split (field stutter): time
+         * waiting for the 3D worker, time in the LZ decoder, bytes
+         * loaded into VRAM and 3D commands issued. */
+        u64 worstWait, worstUncompress;
+        u32 worstVram, worstCmds;
     } profile;
+    /* Counter values at the end of the previous frame. */
+    static u64 lastWait, lastUncompress;
+    static u32 lastVram, lastCmds;
+    u64 frameWait = PbW2_G3DeferWaitTicks() - lastWait;
+    u64 frameUncompress = PbW2_UncompressTicks - lastUncompress;
+    u32 frameVram = PbW2_VramLoadBytes() - lastVram;
+    u32 frameCmds = PbW2_G3Prof.fifoCmds + PbW2_G3Prof.directCmds - lastCmds;
+    lastWait += frameWait;
+    lastUncompress += frameUncompress;
+    lastVram += frameVram;
+    lastCmds += frameCmds;
     /* This frame's fills (block fills run only on this thread, in
      * update): drained every frame so the pair below always names
      * the frame that just ended. */
@@ -100,6 +117,10 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                 profile.worst[i] = phases[i];
             profile.worstFillCount = frameFillCount;
             profile.worstFillUsec = frameFillUsec;
+            profile.worstWait = frameWait;
+            profile.worstUncompress = frameUncompress;
+            profile.worstVram = frameVram;
+            profile.worstCmds = frameCmds;
         }
     }
     if (finish - profile.start >= OS_MilliSecondsToTicks(4000)) {
@@ -182,6 +203,11 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                     if (profile.worst[i] > profile.worst[dom])
                         dom = i;
                 }
+                Log_Line("SPIKE",
+                         "worst frame split: 3D worker waits %u ms, LZ decode %u ms, VRAM loads %u KiB, 3D commands %u",
+                         (unsigned)(profile.worstWait / 268111ull), /* ARM11 system ticks */
+                         (unsigned)(profile.worstUncompress / 268111ull),
+                         (unsigned)(profile.worstVram / 1024), (unsigned)profile.worstCmds);
                 if (fillCount) {
                     Log_Line("SPIKE",
                              "worst frame %u ms, dominant %s (%u ms); frame fills=%u fillms=%u; window fills=%u "

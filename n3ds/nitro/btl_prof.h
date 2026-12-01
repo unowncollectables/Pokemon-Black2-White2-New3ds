@@ -75,6 +75,12 @@ typedef struct {
     uint64_t estCmdMtxTicks, estCmdVtxTicks, estCmdOtherTicks;
 } PbW2_G3ProfCounters;
 extern PbW2_G3ProfCounters PbW2_G3Prof;
+/* Frame split for the SPIKE line (src/system/main.c): cumulative
+ * ticks the game thread spent in the LZ decoder (mi_host.c) and
+ * waiting for the deferred 3D worker (g3_intercept.c). Diagnostics
+ * only. */
+extern uint64_t PbW2_UncompressTicks;
+uint64_t PbW2_G3DeferWaitTicks(void);
 /* Sampled split helpers: start returns 0 (no tick read) for 63 calls
  * in 64, and always when the log is not in verbose mode; end charges
  * a sampled call's ticks x64 to acc. */

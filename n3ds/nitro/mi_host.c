@@ -11,6 +11,12 @@
 #include "nitro/mi.h"
 #include "vram_host.h"
 
+#include <3ds.h>
+
+/* Ticks the game thread spent in MI_UncompressLZ8, cumulative (the
+ * SPIKE line in main.c takes per-frame differences). Diagnostics only. */
+uint64_t PbW2_UncompressTicks;
+
 static void *pbw2_map_ptr(const void *p) {
     void *m;
 
@@ -270,8 +276,8 @@ int MI_CpuComp8(const void *a, const void *b, u32 size) {
     return memcmp(a, b, size);
 }
 
-void MI_UncompressLZ8(const void *src, void *dest) {
 #if defined(PBW2_LINK_GAME)
+static void uncompress_lz8(const void *src, void *dest) {
     /* Host C translation of lib/nitro/src/mi/mi_uncompress.c (NitroSDK LZ10/LZ11).
        The SDK source is MWCC asm with SWPB for DS VRAM; byte stores are fine here. */
     const u8 *s;
@@ -335,6 +341,14 @@ void MI_UncompressLZ8(const void *src, void *dest) {
         }
     }
     pbw2_note_lcdc(pbw2_map_ptr(dest), header >> 8);
+}
+#endif
+
+void MI_UncompressLZ8(const void *src, void *dest) {
+#if defined(PBW2_LINK_GAME)
+    u64 start = svcGetSystemTick();
+    uncompress_lz8(src, dest);
+    PbW2_UncompressTicks += svcGetSystemTick() - start;
 #else
     (void)src;
     (void)dest;
