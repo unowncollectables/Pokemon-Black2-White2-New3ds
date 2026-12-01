@@ -245,6 +245,9 @@ static const char *check_envelope_db(void) {
     SeqTrack *track = &slot->tracks[0];
     SeqNote *note = &track->notes[0];
     struct NNSSndWaveOut voice = {0};
+    /* Borrow note 0 and hand it back: later checks still own its voice. */
+    NNSSndWaveOutHandle savedWave = note->wave;
+    bool savedEnveloped = note->enveloped;
     slot->volume = slot->fadeVol = s_playerVolume[0] = 127;
     track->volume = track->expression = 127;
     note->wave = &voice;
@@ -268,8 +271,8 @@ static const char *check_envelope_db(void) {
     note->env.amp = 0.0f;
     seq_apply_note_volume(slot, track, note);
     if (voice.volume != 127) return "full envelope is full volume";
-    note->wave = NULL;
-    note->enveloped = false;
+    note->wave = savedWave;
+    note->enveloped = savedEnveloped;
     return NULL;
 }
 
