@@ -4,6 +4,36 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Playdoh interiors: diagnostics round (branch grok/playdoh-interiors)
+
+Base: main d98c4b3130 (#57). Symptom: every building interior has looked flat or untextured since the port started. In Run 38's Pokémon Center photo, the Nurse and player sprites are also missing. Nate's clue: "I see them for a sec then it flashes away".
+
+- **What the logs and the emulator show**
+  - After a zone entry, scene frames 1-2 are drawn in software (`scene frame N: software`), and the GPU (PICA) path takes over from frame 3. So the textured look that "flashes away" fits the software frames being correct and the GPU frames going flat on hardware.
+  - On the GPU path in Azahar, with Run 38's exact config (`gpu_geometry=1`, `wide_field=1`, async, `gpu_compose=2` …), the New Game route into the player's house (zones 427 → 428) renders correctly textured and stays that way: wooden floor, rug, furniture, player sprite.
+  - Material keys are stable after load. The only "changes" are revision stamps with identical texel and palette hashes; they cost a re-upload but give the same pixels.
+  - Texture coordinates are small: at most ~18 repeat periods.
+  - So the bug does not reproduce in Azahar: it is hardware-only. Every deterministic part of the path (VRAM decode, cache keys, eviction, palettes, TexEnv) runs the same ARM code under Azahar and is fine there. What remains is something Azahar does not model: PICA precision, GPU cache coherency, or core/thread timing.
+- **Change: texture-coordinate hardening** (GPU path only, sampling unchanged)
+  - On repeating and mirrored axes, each triangle is now moved by whole periods so its smallest coordinate lies in [0, period). Before, only negative coordinates were moved.
+  - It samples the same texel, but keeps far less magnitude for the PICA's limited-precision texture unit.
+  - It is a candidate fix, **not proven**: Azahar renders the same either way.
+- **Diagnostics** (on by default; they cost nothing outside the trace frames 1-4, 8, 60 and 300 of each zone):
+  - `scene frame N: … max |uv| A periods as built, B sent`: the texture-coordinate range.
+  - `scene frame N: Z|W-buffer W lo..hi …; triangles by mode modulate/decal/toon/shadow, untextured, translucent`.
+  - `scene frame N: material i fmt=F WxH … texels K distinct (top P%)`: the larger textures' uploaded RGBA8 data. If a material **uploaded** flat (K = 1), its VRAM source was flat or zero at upload time; if K is large but the screen is flat, the GPU's sampling is at fault.
+  - `scene frame N: X of Y textured materials uploaded as a single colour`.
+  - `scene frame N: materials vs frame 4: same/changed/new`, plus up to four `material i changed since load` lines with their banks and texel/palette hashes. This is the before/after texture-state diff.
+  - `scene frame N: 3D layer on screen has C colours …` for both software and GPU frames. A textured room shows hundreds of colours; a flat one shows a few dozen.
+  - `s_sceneSwaps` now counts to 1000. It used to stop at 8, so frames 60 and 300 were never traced.
+- **Perf (bit-identical):** the clip-vertex memo grew from 64 to 256 entries. The test-g3 self-checks still pass with 0 disagreements.
+
+Hardware test (Nate):
+1. Boot this build with your usual settings. Walk into the Pokémon Center, wait ~10 s, then walk into any house and wait ~10 s.
+2. Note whether the textures are still flat. If they are now textured, the texcoord hardening was the fix.
+3. Back in the Center, set SYSTEM → GPU geometry **off**, re-enter, and note the look. Then set it back **on**, set SYSTEM → async readback **off**, and re-enter.
+4. Send `log.txt`. The `[GPU] scene frame` lines for zone 446 (frames 3, 4, 8, 60, 300) give the answer: `3D layer on screen has … colours`, `texels … distinct` and `uploaded as a single colour`.
+
 ## Deep audit of the port layer (branch grok/deep-audit)
 
 Base: main d09eb89205 (#56). Scope: n3ds/, the shims, and the PBW2_N3DS hooks. Hardware logs: Run 38 (`log.txt`, `small1.txt`, `small2.txt`, and a photo of the Pokémon Center).
