@@ -4,6 +4,19 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Sound pass 1: DS clamp, envelope decibels, proven pitch defaults (branch claude/project-thread-qm8xrd)
+
+Base: main 2ecebc6 (#66). Goal: sound exactly like the DS, then a clean loud option. The plan (ranked): https://claude.ai/artifact/9HKngpWuSrka16Rtq9eZXd. Build-47 hardware logs show no underruns or sequence stalls.
+
+- **DSP clipping** (`audio_dsp_limiter`, SYSTEM "3DS sound limiter", default off): libctru starts NDSP in `NDSP_CLIP_SOFT`, a limiter on the whole mix, so a loud sound turned the music down (SoulSilver found it on hardware; Azahar does not emulate it). The port now sets `NDSP_CLIP_NORMAL`, a plain clamp like the DS. On = the old soft mode, live, for comparison. Log `[AUDIO] dsp clipping NORMAL ...`.
+- **Envelope in decibels** (seq_player.c `seq_apply_note_volume`): the envelope (`amp >> 7`) and the type-1 LFO term (tenths of a dB) are added to the decibel sum before `SND_CalcChannelVolume`, as the driver does. Before, they scaled the already-converted 7-bit volume, so quiet notes and release tails stepped coarsely and hit 0 early (a -40 dB tail: 1 step instead of 20 at shift 1/16). test-seq-voices "envelope level joins the decibel sum".
+- **Defaults:** `audio_ds_clock` and `audio_low_notes` default **on** (the owner runs both in every build-47 log), and the PSG/noise synth follows the DS clock too (it used an exact 440 Hz, +2.09 cents).
+- **Title stream level:** the archive volume and the fade go through `SNDi_DecibelTable` and `SND_CalcChannelVolume` as NNS's stream player does (the fade was a straight line in gain); a mono stream plays centred at half level per side, as on the DS.
+
+Next: PR 2, a CPU mixer with the DS sound chip's math (setting, default off), which fixes note-start jitter (5.0 ms sequencer vs 4.9 ms DSP frames), the 48 kHz cap's duller high notes and the tempo's +0.023%; then PR 3, a Loudness setting (Original / Loud +6 dB / Max +9 dB) with a look-ahead limiter.
+
+Hardware to check: battles and a cry over music; the music should no longer dip. Set "3DS sound limiter" on and off to compare.
+
 ## Display defaults and rules alignment (branch claude/project-thread-w35d58)
 
 Base: main c1401a221 (#58). Goal: the SoulSilver port's standard.

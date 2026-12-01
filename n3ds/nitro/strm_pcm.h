@@ -10,6 +10,8 @@ StrmPcm *StrmPcm_Open(const char *path, unsigned stream, unsigned offsetMs);
 void StrmPcm_Close(StrmPcm *stream);
 unsigned StrmPcm_Rate(const StrmPcm *stream);
 unsigned StrmPcm_Volume(const StrmPcm *stream);
+/* 1 (mono) or 2 (stereo). */
+unsigned StrmPcm_Channels(const StrmPcm *stream);
 unsigned StrmPcm_ReadStereo(StrmPcm *stream, int16_t *samples, unsigned frames);
 
 #endif

@@ -13,6 +13,9 @@ bool Audio_IsNdspReady(void);
 bool Audio_StreamStart(const char *archive, unsigned stream, unsigned offsetMs);
 void Audio_StreamStop(unsigned fadeFrames);
 unsigned Audio_StreamPosition(void);
+/* Setting audio_dsp_limiter: true = libctru's soft clipping (the 3DS
+ * limiter), false = plain clamp like the DS. Safe before Audio_Start. */
+void Audio_SetDspLimiter(bool on);
 #endif
 
 #endif
