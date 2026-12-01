@@ -117,6 +117,15 @@ $(BUILD)/g3_fidelity_defer.elf: $(G3_TEST_SRC) $(G3_TEST_MTX) $(GPU_SHADER)
 $(BUILD)/g3_fidelity_defer.3dsx: $(BUILD)/g3_fidelity_defer.elf
 	3dsxtool $< $@
 
+# And with the worker thread (g3_thread=2).
+.PHONY: test-g3-thread
+test-g3-thread: $(BUILD)/g3_fidelity_thread.3dsx
+$(BUILD)/g3_fidelity_thread.elf: $(G3_TEST_SRC) $(G3_TEST_MTX) $(GPU_SHADER)
+	$(CC) $(CFLAGS) $(GAMEFLAGS) -DPBW2_G3_SELFCHECK -DPBW2_G3_DEFER_DEFAULT=2 $^ $(LDFLAGS) -Wl,--wrap=PbW2_PicaFinish,--wrap=C3D_TexInitWithParams $(LIBPATHS) $(LIBS) -o $@
+
+$(BUILD)/g3_fidelity_thread.3dsx: $(BUILD)/g3_fidelity_thread.elf
+	3dsxtool $< $@
+
 .PHONY: test-follower
 test-follower: $(BUILD)/follower_native.3dsx
 
