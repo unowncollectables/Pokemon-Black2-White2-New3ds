@@ -8,18 +8,20 @@
 #include <string.h>
 
 /* Built-in defaults for known keys. A key absent from the file and
- * from this table resolves to the caller's fallback. Display defaults
- * are all off, matching the historical fresh-boot behaviour exactly;
- * existing users keep their settings through the display.cfg
- * migration in settings.c. */
+ * from this table resolves to the caller's fallback. GPU geometry,
+ * widescreen 3D and sharp game text default on: they are the owner's
+ * everyday hardware setup (Run 38), as SoulSilver ships its proven
+ * display path on. A key already
+ * in config.txt keeps its value; a key never written takes the new
+ * default. */
 static const struct {
     const char *key;
     int value;
 } kCfgDefaults[] = {
     { "lcd_fit", 0 },      { "top_fit", 0 },   { "sharp_pixels", 0 },
-    { "gpu_geometry", 0 }, { "gpu_no_edges", 0 }, { "wide_field", 0 },
+    { "gpu_geometry", 1 }, { "gpu_no_edges", 0 }, { "wide_field", 1 },
     { "gpu_async", 0 },
-    { "sharp_text", 0 },
+    { "sharp_text", 1 },
     { "present_tiled", 1 },
     { "gpu_present", 0 },
     { "g3_tex_cache", 0 },
