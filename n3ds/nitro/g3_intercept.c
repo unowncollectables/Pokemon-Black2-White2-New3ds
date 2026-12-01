@@ -13,7 +13,9 @@
 #include "log.h"
 #include "nitro/gx.h"
 #include "types.h"
+#include "workers.h"
 
+#include <3ds.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -302,16 +304,24 @@ static void box_test(const u32 *params) {
  * passed or read at the same point in the stream, so the raster's
  * output is unchanged; test-g3 runs its whole suite this way too
  * (test-g3-defer). Game thread only in mode 1. */
-enum { DEFER_CMD, DEFER_MTX, DEFER_VRAMCNT, DEFER_REGS };
-enum { DEFER_WORDS = 1u << 18 }; /* 1 MiB: several frames of field geometry */
+enum { DEFER_CMD, DEFER_MTX, DEFER_VRAMCNT, DEFER_REGS, DEFER_WRAP };
+enum { DEFER_WORDS = 1u << 18, DEFER_MASK = DEFER_WORDS - 1 }; /* 1 MiB: several frames of field geometry */
 enum { DEFER_REGS_WORDS = (sizeof(PbW2_G3FrameRegs) + 3) / 4 };
 #ifndef PBW2_G3_DEFER_DEFAULT
 #define PBW2_G3_DEFER_DEFAULT 0
 #endif
 static int s_defer, s_deferWant = PBW2_G3_DEFER_DEFAULT; /* active mode, requested mode */
 static u32 *s_deferQueue;
-static u32 s_deferLen;
+/* A single-producer ring. s_qHead and s_qTail count words ever written
+ * and run (a record's position is its count & DEFER_MASK; a DEFER_WRAP
+ * header pads to the end of the array). The game thread writes records
+ * and publishes s_qHead with release; the runner (the worker in mode 2,
+ * the game thread itself in mode 1) runs them and publishes s_qTail. */
+static u32 s_qHead, s_qTail;
 static bool s_deferDraining;
+/* Records went out since the last drain, so the raster may still be
+ * reading recorded registers instead of the live ones. */
+static bool s_deferDirty;
 static bool s_deferVramSent, s_deferRegsSent;
 static u8 s_deferVramcnt[7];
 static PbW2_G3FrameRegs s_deferRegs;
@@ -320,10 +330,18 @@ static PbW2_G3FrameRegs s_deferRegs;
 static bool s_deferSwapHeld;
 static struct {
     unsigned records, drains, full;
+    u64 waitTicks;
 } s_deferStats;
+/* The runner's matrices: the last DEFER_MTX it ran. */
+static MtxFx44 s_runClip, s_runTexture, s_runVector;
+/* Mode 2: the worker, its wake event and its asleep flag. */
+static Worker *s_deferWorker;
+static Handle s_deferEvent;
+static u32 s_deferSleep;
+static __thread bool t_deferWorker;
 
 void PbW2_G3SetDeferMode(int mode) {
-    if (mode < 0 || mode > 1) mode = 0;
+    if (mode < 0 || mode > 2) mode = 0;
     int was = __atomic_exchange_n(&s_deferWant, mode, __ATOMIC_RELAXED);
     if (was != mode) Log_Line("G3THR", "g3_thread=%d requested (applies at the next swap)", mode);
 }
@@ -332,26 +350,22 @@ int PbW2_G3DeferMode(void) {
     return s_defer;
 }
 
-static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words);
-
-void PbW2_G3DeferDrain(void) {
-    if (s_deferDraining || !s_deferLen) return;
-    s_deferDraining = true;
-    ++s_deferStats.drains;
-    MtxFx44 clip, texture, vector;
-    u32 offset = 0;
-    while (offset < s_deferLen) {
-        u32 header = s_deferQueue[offset++];
-        unsigned words = header >> 16;
-        const u32 *payload = s_deferQueue + offset;
-        switch (header & 0xff) {
+/* Run records up to head (the runner only). */
+static void defer_run_until(u32 head) {
+    u32 tail = s_qTail;
+    while (tail != head) {
+        u32 pos = tail & DEFER_MASK;
+        u32 header = s_deferQueue[pos];
+        unsigned kind = header & 0xff, words = header >> 16;
+        const u32 *payload = s_deferQueue + pos + 1;
+        switch (kind) {
         case DEFER_CMD:
-            PbW2_G3RasterCommand((header >> 8) & 0xff, payload, &clip, &texture, &vector);
+            PbW2_G3RasterCommand((header >> 8) & 0xff, payload, &s_runClip, &s_runTexture, &s_runVector);
             break;
         case DEFER_MTX:
-            memcpy(&clip, payload, sizeof clip);
-            memcpy(&texture, payload + 16, sizeof texture);
-            memcpy(&vector, payload + 32, sizeof vector);
+            memcpy(&s_runClip, payload, sizeof s_runClip);
+            memcpy(&s_runTexture, payload + 16, sizeof s_runTexture);
+            memcpy(&s_runVector, payload + 32, sizeof s_runVector);
             break;
         case DEFER_VRAMCNT:
             PbW2_G3RasterUseVramcnt((const u8 *)payload);
@@ -362,26 +376,92 @@ void PbW2_G3DeferDrain(void) {
             PbW2_G3RasterUseFrameRegs(&regs);
             break;
         }
+        case DEFER_WRAP:
+            words = DEFER_WORDS - pos - 1;
+            break;
         }
-        offset += words;
+        tail += 1 + words;
+        __atomic_store_n(&s_qTail, tail, __ATOMIC_RELEASE);
     }
-    s_deferLen = 0;
+}
+
+static void defer_wake(void) {
+    if (__atomic_exchange_n(&s_deferSleep, 0, __ATOMIC_SEQ_CST)) svcSignalEvent(s_deferEvent);
+}
+
+/* Game thread: until the runner has run everything published. */
+static void defer_wait_empty(void) {
+    u32 head = s_qHead;
+    if (s_defer != 2) {
+        defer_run_until(head);
+        return;
+    }
+    if (__atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE) == head) return;
+    u64 start = svcGetSystemTick();
+    bool warned = false;
+    unsigned spins = 0;
+    defer_wake();
+    while (__atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE) != head) {
+        if (++spins < 2000) {
+            __asm__ volatile("yield");
+            continue;
+        }
+        spins = 0;
+        svcSleepThread(20000);
+        defer_wake();
+        if (!warned && svcGetSystemTick() - start > 2ull * 268111856u) {
+            warned = true;
+            Log_Error("G3THR", "worker has not finished the queue in 2 s (%u words left); still waiting",
+                      head - __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE));
+        }
+    }
+    s_deferStats.waitTicks += svcGetSystemTick() - start;
+}
+
+void PbW2_G3DeferDrain(void) {
+    if (t_deferWorker || s_deferDraining || !s_deferDirty) return;
+    s_deferDraining = true;
+    ++s_deferStats.drains;
+    defer_wait_empty();
     PbW2_G3RasterUseVramcnt(NULL);
     PbW2_G3RasterUseFrameRegs(NULL);
     /* The next record starts from nothing: resend every input. */
     s_mtxSent = s_deferVramSent = s_deferRegsSent = false;
+    s_deferDirty = false;
     s_deferDraining = false;
 }
 
+/* Space for one record of 1 + words, contiguous. A full queue waits
+ * for the runner (mode 1 runs it here); the raster keeps the recorded
+ * inputs, since the records after it still need them. */
 static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words) {
-    if (s_deferLen + 1 + words > DEFER_WORDS) {
+    u32 need = 1 + words;
+    u32 pos = s_qHead & DEFER_MASK;
+    u32 pad = pos + need > DEFER_WORDS ? DEFER_WORDS - pos : 0;
+    if (DEFER_WORDS - (s_qHead - __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE)) < pad + need) {
         ++s_deferStats.full;
-        PbW2_G3DeferDrain();
+        defer_wait_empty();
     }
-    u32 *record = s_deferQueue + s_deferLen;
+    if (pad) {
+        s_deferQueue[pos] = DEFER_WRAP;
+        s_qHead += pad;
+        pos = 0;
+    }
+    u32 *record = s_deferQueue + pos;
     record[0] = kind | (opcode << 8) | (words << 16);
-    s_deferLen += 1 + words;
+    s_deferDirty = true;
     return record + 1;
+}
+
+/* Publish the record defer_reserve gave out. */
+static void defer_publish(unsigned words) {
+    u32 head = s_qHead + 1 + words;
+    if (s_defer == 2) {
+        __atomic_store_n(&s_qHead, head, __ATOMIC_SEQ_CST);
+        defer_wake();
+    } else {
+        s_qHead = head;
+    }
 }
 
 /* Inputs the next raster command will read, recorded only when they
@@ -394,6 +474,7 @@ static void defer_inputs(u32 opcode) {
         memcpy(out, &s_clip, sizeof s_clip);
         memcpy(out + 16, &s_matrix[GX_MTXMODE_TEXTURE], sizeof(MtxFx44));
         memcpy(out + 32, &s_matrix[GX_MTXMODE_POSITION_VECTOR], sizeof(MtxFx44));
+        defer_publish(48);
         s_mtxSent = true;
     }
     if (opcode >= G3OP_VTX_16 && opcode <= 0x28) {
@@ -405,6 +486,7 @@ static void defer_inputs(u32 opcode) {
             u32 *out = defer_reserve(DEFER_VRAMCNT, 0, 2);
             out[0] = out[1] = 0;
             memcpy(out, vramcnt, sizeof vramcnt);
+            defer_publish(2);
             s_deferVramSent = true;
         }
     } else if (opcode == G3OP_BEGIN) {
@@ -415,6 +497,7 @@ static void defer_inputs(u32 opcode) {
             s_deferRegs = regs;
             u32 *out = defer_reserve(DEFER_REGS, 0, DEFER_REGS_WORDS);
             memcpy(out, &regs, sizeof regs);
+            defer_publish(DEFER_REGS_WORDS);
             s_deferRegsSent = true;
         }
     }
@@ -436,7 +519,41 @@ static void defer_command(u32 opcode, const u32 *p) {
     unsigned argc = opcode < sizeof s_arguments ? s_arguments[opcode] : 0;
     u32 *out = defer_reserve(DEFER_CMD, opcode, argc);
     memcpy(out, p, argc * sizeof(u32));
+    defer_publish(argc);
     ++s_deferStats.records;
+}
+
+/* Mode 2's worker: runs whatever is published, and sleeps on the wake
+ * event (50 ms at most, so Workers_Shutdown's run flag is seen). */
+static void defer_worker_main(void *arg) {
+    Worker *worker = arg;
+    t_deferWorker = true;
+    while (Worker_Run(worker)) {
+        u32 head = __atomic_load_n(&s_qHead, __ATOMIC_ACQUIRE);
+        if (head != s_qTail) {
+            defer_run_until(head);
+            continue;
+        }
+        __atomic_store_n(&s_deferSleep, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&s_qHead, __ATOMIC_SEQ_CST) != s_qTail) {
+            __atomic_store_n(&s_deferSleep, 0, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        svcWaitSynchronization(s_deferEvent, 50000000ll);
+        __atomic_store_n(&s_deferSleep, 0, __ATOMIC_SEQ_CST);
+    }
+}
+
+static bool defer_start_worker(void) {
+    if (s_deferWorker) return true;
+    if (!s_deferEvent && R_FAILED(svcCreateEvent(&s_deferEvent, RESET_ONESHOT))) {
+        s_deferEvent = 0;
+        return false;
+    }
+    /* Core 2, below the compositor (0x30): the worker takes the time
+     * the presenter leaves, and never delays a present. 64 KiB stack,
+     * as the game thread has, for the rasterizer's software paths. */
+    return Workers_StartStack("g3", defer_worker_main, 0x31, 2, 64 * 1024, &s_deferWorker);
 }
 
 /* Apply a requested mode (init, and every swap). */
@@ -449,14 +566,19 @@ static void defer_apply(void) {
             if (!s_deferQueue) {
                 Log_Error("G3THR", "queue allocation failed (%u KiB): g3_thread stays off",
                           (unsigned)(DEFER_WORDS * sizeof(u32) / 1024));
-                __atomic_store_n(&s_deferWant, 0, __ATOMIC_RELAXED);
                 want = 0;
             }
         }
+        if (want == 2 && !defer_start_worker()) {
+            Log_Error("G3THR", "worker thread could not start: g3_thread runs deferred on the game thread");
+            want = 1;
+        }
+        __atomic_store_n(&s_deferWant, want, __ATOMIC_RELAXED);
         s_defer = want;
         s_mtxSent = s_deferVramSent = s_deferRegsSent = false;
         s_deferSwapHeld = PbW2_G3RasterSwapPending();
-        Log_Line("G3THR", "g3_thread=%d active (%s)", s_defer, s_defer ? "deferred on the game thread" : "direct");
+        static const char *const names[] = {"direct", "deferred on the game thread", "on the g3 worker, core 2"};
+        Log_Line("G3THR", "g3_thread=%d active (%s)", s_defer, names[s_defer]);
     }
 }
 
@@ -465,8 +587,9 @@ static void defer_frame_end(void) {
     defer_apply();
     static unsigned frames;
     if (s_defer && ++frames >= 600) {
-        Log_Line("G3THR", "%u frames: %u commands deferred, %u drains, %u full-queue drains", frames,
-                 s_deferStats.records, s_deferStats.drains, s_deferStats.full);
+        Log_Line("G3THR", "%u frames: %u commands deferred, %u drains (%llu us waiting), %u full-queue waits",
+                 frames, s_deferStats.records, s_deferStats.drains,
+                 (unsigned long long)(s_deferStats.waitTicks * 1000000ull / 268111856u), s_deferStats.full);
         frames = 0;
         memset(&s_deferStats, 0, sizeof s_deferStats);
     }
