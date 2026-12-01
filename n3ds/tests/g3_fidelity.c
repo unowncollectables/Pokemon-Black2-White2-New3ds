@@ -2405,6 +2405,144 @@ static const char *check_gc_alpha(char *detail, size_t size) {
     return frames == 20 && blendedPixels ? NULL : detail;
 }
 
+/* GPU compositor bitmap BGs: the field's door fade-in shows its
+ * capture of the old room as a direct-colour bitmap on BG2 (mode 5),
+ * blended over the new room's 3D. Random bitmaps (direct and 8-bit,
+ * 128 and 256 square, wrapping or not, transparent texels) at random
+ * reference points, BG2 or BG3, with and without the fade's BG2-over-BG0
+ * alpha. Every layer's quads must raster to compose_bitmap_bg's pixels;
+ * every frame must be GPU-composed and equal the CPU native top
+ * (blended pixels within 2 levels); a scaled bitmap must stay on the
+ * CPU. */
+static void gc_bitmap_layer(unsigned bg, bool direct, unsigned sizeCode, bool wrap, bool identity) {
+    u16 cnt = (u16)(0x80u | (direct ? 4u : 0u) | (sizeCode << 14) | (wrap ? 0x2000u : 0u) | (4u << 8) |
+                    (fuzz32() % 4));
+    PBW2_VU16(0x04000008 + bg * 2) = cnt;
+    u8 *vram = PbW2_VramMap((void *)HW_BG_VRAM);
+    unsigned side = sizeCode ? 256 : 128;
+    unsigned bytes = side * side * (direct ? 2 : 1);
+    for (unsigned i = 0; i < bytes; i += direct ? 2 : 1) {
+        bool clear = fuzz32() % 4 == 0;
+        if (direct) {
+            u16 c = (u16)((fuzz32() & 0x7fff) | (clear ? 0 : 0x8000));
+            memcpy(vram + 0x10000 + i, &c, 2);
+        } else {
+            vram[0x10000 + i] = clear ? 0 : (u8)(1 + fuzz32() % 255);
+        }
+    }
+    u32 base = 0x04000020 + (bg - 2) * 0x10;
+    s32 rx = (s32)(fuzz32() % (side * 2 * 256)) - (s32)(side * 256);
+    s32 ry = (s32)(fuzz32() % (side * 2 * 256)) - (s32)(side * 256);
+    if (fuzz32() % 3 == 0) rx = ry = 0;
+    PBW2_VU16(base) = identity ? 0x100 : 0x80;
+    PBW2_VU16(base + 2) = 0;
+    PBW2_VU16(base + 4) = 0;
+    PBW2_VU16(base + 6) = 0x100;
+    PBW2_VU32(base + 8) = (u32)rx & 0x0fffffffu;
+    PBW2_VU32(base + 12) = (u32)ry & 0x0fffffffu;
+    PbW2_NoteBgAffineWrite((u32)(uintptr_t)(pbw2_io + 0x20 + (bg - 2) * 0x10));
+}
+
+static const char *check_gc_bitmap(char *detail, size_t size) {
+    static u8 mask[256 * 192];
+    unsigned layers = 0, layerPixels = 0, frames = 0, blendedPixels = 0, roundDiffer = 0, maxDelta = 0;
+    s_fuzz = 0x9e3779b97f4a7c15ull;
+    PbW2_GpuComposeSetPresentState(true, false);
+    for (unsigned state = 0; state < 24; ++state) {
+        gc_frame_setup();
+        unsigned bg = state % 3 == 2 ? 3 : 2;
+        bool direct = state < 4 || (fuzz32() & 1);
+        unsigned sizeCode = fuzz32() & 1;
+        bool wrap = (fuzz32() & 1) != 0;
+        bool scaled = state == 23;
+        gc_bitmap_layer(bg, direct, sizeCode, wrap, !scaled);
+        /* BG1 off, as in the fade (and so a 256-square bitmap's 825
+         * tiles fit the atlas); OBJs only over the small bitmaps. */
+        reg_GX_DISPCNT = (reg_GX_DISPCNT & ~(7u | 0x200u | (sizeCode ? 0x1000u : 0u))) | 5u | (0x100u << bg);
+        bool blend = bg == 2 && (state & 1);
+        u16 bldcnt = blend ? 0x0144 : 0;
+        u16 bldalpha = blend ? (u16)((fuzz32() % 17) | ((fuzz32() % 17) << 8)) : 0;
+        PBW2_VU16(0x04000050) = bldcnt;
+        PBW2_VU16(0x04000052) = bldalpha;
+        PBW2_VU16(0x04000054) = 0;
+        PBW2_VU16(0x0400006c) = 0;
+
+        /* The layer alone: quads against compose_bitmap_bg. */
+        GcBitmapBg layer;
+        if (!PbW2_ComposeBitmapBgSource(pbw2_io, 0, (int)bg, &layer)) return "bitmap layer not recognised";
+        for (unsigned i = 0; i < 256 * 192; ++i) s_refLayer[i] = s_quadLayer[i] = 0x1234;
+        PbW2_ComposeBitmapBgReference(pbw2_io, 0, (int)bg, s_refLayer);
+        static GcQuad quads[GC_FRAME_QUADS];
+        PbW2_GcAtlasReset(&s_atlas);
+        int n = PbW2_GcBuildBitmapBg(&layer, &s_atlas, quads, GC_FRAME_QUADS);
+        if (scaled) {
+            if (n != -2) return "a scaled bitmap was turned into quads";
+        } else {
+            if (n < 0) {
+                snprintf(detail, size, "state %u: bitmap quads overflowed (%d)", state, n);
+                return detail;
+            }
+            PbW2_GcRasterQuads(&s_atlas, quads, (unsigned)n, s_quadLayer);
+            if (memcmp(s_refLayer, s_quadLayer, sizeof s_refLayer)) {
+                snprintf(detail, size, "state %u: BG%u %s %ux%u%s quads differ from the CPU layer", state, bg,
+                         direct ? "direct" : "8-bit", layer.width, layer.height, wrap ? " wrapping" : "");
+                return detail;
+            }
+            ++layers;
+            for (unsigned i = 0; i < 256 * 192; ++i) layerPixels += s_refLayer[i] != 0x1234;
+        }
+
+        /* The whole frame on the GPU against the CPU native top. */
+        u16 seed = (u16)fuzz32();
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, (u16)(seed ^ 0x5555));
+        PbW2_ComposeScreens(pixels, NULL);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, seed);
+        if (scaled) {
+            if (PbW2_G3PublishedGc()) return "a scaled bitmap frame was GPU-composed";
+            continue;
+        }
+        if (!PbW2_G3PublishedGc() || !gc_take_picture()) {
+            snprintf(detail, size, "state %u (BG%u, bldcnt %04x): not composed on the GPU", state, bg, bldcnt);
+            return detail;
+        }
+        if (!gc_reference(31, seed)) return "no CPU native reference";
+        const u8 *cpuMask = blend ? PbW2_ComposeBlendedMask() : NULL;
+        if (cpuMask) memcpy(mask, cpuMask, sizeof mask);
+        else memset(mask, 0, sizeof mask);
+        for (unsigned y = 0; y < 240; ++y)
+            for (unsigned x = 0; x < 400; ++x) {
+                unsigned i = y * 400 + x;
+                bool blended = x >= 40 && x < 360 && mask[((8 * y + 4) / 10) * 256 + (8 * (x - 40) + 4) / 10];
+                blendedPixels += blended;
+                u16 a = s_gcRef[i], b = s_gcPic[i];
+                if (a == b) continue;
+                int d[3] = { (a >> 11) - (b >> 11), ((a >> 6) & 31) - ((b >> 6) & 31), (a & 31) - (b & 31) };
+                unsigned m = 0;
+                for (int c = 0; c < 3; ++c) {
+                    unsigned v = (unsigned)(d[c] < 0 ? -d[c] : d[c]);
+                    if (v > m) m = v;
+                }
+                if (m > maxDelta) maxDelta = m;
+                if (!blended || m > 2) {
+                    gc_dump();
+                    snprintf(detail, size, "state %u (BG%u, bldcnt %04x bldalpha %04x): (%u,%u) cpu %04x gpu %04x (%s)",
+                             state, bg, bldcnt, bldalpha, x, y, a, b, blended ? "blended, over 2 levels" : "not blended");
+                    return detail;
+                }
+                ++roundDiffer;
+            }
+        ++frames;
+    }
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    PbW2_GpuComposeSetPresentState(false, false);
+    PbW2_G3SetWide(false);
+    snprintf(detail, size, "%u layers (%u pixels) and %u frames equal; %u blended pixels, %u differ by rounding (max %u)",
+             layers, layerPixels, frames, blendedPixels, roundDiffer, maxDelta);
+    return layers == 23 && frames == 23 && blendedPixels ? NULL : detail;
+}
+
 /* GPU compositor windows (mega-perf-10): random WIN0/WIN1 rectangles
  * (wrapping ones too), OBJ windows from mode-2 OBJs, random WININ /
  * WINOUT layer and effect bits, with and without a BG1 alpha blend.
@@ -2771,6 +2909,8 @@ int main(void) {
         fprintf(f, "GPU compose alpha blend vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         failure = PbW2_PicaEnabled() ? check_gc_windows(detail, sizeof detail) : "GPU initialization";
         fprintf(f, "GPU compose windows vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
+        failure = PbW2_PicaEnabled() ? check_gc_bitmap(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose bitmap BGs vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         fprintf(f, "Wide edge layouts %s %s\n", check_wide_edge(detail, sizeof detail) ? "PASS" : "FAIL", detail);
         fprintf(f, "Readback split identical %s (%u frames compared, %u converted split, %u pixels differ)\n",
                 s_splitChecked == 12 && s_splitRan == 12 && !s_splitDiffer ? "PASS" : "FAIL", s_splitChecked,

@@ -135,6 +135,15 @@ void PbW2_GpuComposeSetWindows(bool allowed) {
     __atomic_store_n(&PbW2_GcObjWindowSkip, allowed, __ATOMIC_RELAXED);
 }
 
+/* BG2/BG3 in this mode is a text BG, or a bitmap BG (modes 3-5 with
+ * the colour-mode bit), as ds2d_compose.c's draw_bg_layer tells them
+ * apart; false for affine and extended tile BGs. */
+static bool plain_or_bitmap_bg(unsigned bgmode, unsigned bg, u16 cnt) {
+    bool extended = (bg == 2 && bgmode == 5) || (bg == 3 && bgmode >= 3 && bgmode <= 5);
+    if (extended) return (cnt & 0x80u) != 0;
+    return !((bg == 3 && bgmode == 1) || (bg >= 2 && bgmode == 2) || (bg == 2 && bgmode == 4));
+}
+
 static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d) {
     unsigned vetoes = 0;
     u32 dc = reg32(regs, 0);
@@ -142,9 +151,14 @@ static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d
     *has3d = !is_sub && (dc & REG_GX_DISPCNT_BG02D3D_MASK) && (bgOn & 1);
     if (((dc >> 16) & 3) != 1) vetoes |= 1u << VETO_DISPLAY_MODE;
     /* Mode 0 is four text BGs. Higher modes make BG2/BG3 affine or
-     * bitmap; they veto only when that BG is actually shown. */
+     * bitmap; they veto only when that BG is actually shown, and a
+     * bitmap BG (the door fade-in's captured room) does not: the pass
+     * draws it when its transform is the identity (WHY_AFFINE if not). */
     unsigned bgmode = dc & 7;
-    if ((bgmode >= 1 && (bgOn & 8)) || (bgmode >= 2 && (bgOn & 4)) || bgmode == 6) vetoes |= 1u << VETO_BG_MODE;
+    for (unsigned bg = 2; bg < 4; ++bg)
+        if ((bgOn & (1u << bg)) && !plain_or_bitmap_bg(bgmode, bg, reg16(regs, 8 + bg * 2)))
+            vetoes |= 1u << VETO_BG_MODE;
+    if (bgmode == 6) vetoes |= 1u << VETO_BG_MODE;
     if (dc & 0x40000000u) vetoes |= 1u << VETO_EXT_PALETTE;
     bool windows = __atomic_load_n(&s_windowsAllowed, __ATOMIC_RELAXED);
     if ((dc & 0xe000u) && !windows) vetoes |= 1u << VETO_WINDOW;
@@ -244,11 +258,11 @@ static bool s_presentAllowed, s_presentSharpText;
 
 enum {
     WHY_LEVEL, WHY_PRESENT, WHY_BLANK, WHY_ROUTE, WHY_NO3D, WHY_SUBSET, WHY_NOT_TEXT, WHY_FULL, WHY_TEXT,
-    WHY_BLEND, WHY_WINDOW_EDGE, WHY_COUNT,
+    WHY_BLEND, WHY_WINDOW_EDGE, WHY_AFFINE, WHY_COUNT,
 };
 static const char *const kWhyNames[WHY_COUNT] = {
     "level", "present", "blank", "bottom-lcd", "no-3d", "subset", "non-text-bg", "atlas-full", "sharp-text",
-    "blend-unavailable", "window-edge",
+    "blend-unavailable", "window-edge", "bitmap-transform",
 };
 static struct {
     unsigned asked, built, why[WHY_COUNT];
@@ -411,9 +425,17 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
                 continue;
             }
             static GcTextBg layer;
-            if (!PbW2_ComposeTextBgSource(regs, 0, bg, &layer)) return build_fail(WHY_NOT_TEXT);
-            if (sharpText) layer.liveChars = layer.chars;
-            int n = PbW2_GcBuildTextBg(&layer, atlas, frame->quads + frame->count, GC_FRAME_QUADS - frame->count);
+            static GcBitmapBg bitmap;
+            int n;
+            if (PbW2_ComposeTextBgSource(regs, 0, bg, &layer)) {
+                if (sharpText) layer.liveChars = layer.chars;
+                n = PbW2_GcBuildTextBg(&layer, atlas, frame->quads + frame->count, GC_FRAME_QUADS - frame->count);
+            } else if (PbW2_ComposeBitmapBgSource(regs, 0, bg, &bitmap)) {
+                n = PbW2_GcBuildBitmapBg(&bitmap, atlas, frame->quads + frame->count, GC_FRAME_QUADS - frame->count);
+                if (n == -2) return build_fail(WHY_AFFINE);
+            } else {
+                return build_fail(WHY_NOT_TEXT);
+            }
             if (n < 0) return build_fail(WHY_FULL);
             if (atlas->text) return build_fail(WHY_TEXT);
             if (n && frame->runCount < sizeof frame->runs / sizeof frame->runs[0]) {
