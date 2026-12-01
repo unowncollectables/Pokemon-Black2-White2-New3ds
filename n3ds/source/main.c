@@ -12,6 +12,7 @@
 #include "present.h"
 #include "save_shim.h"
 #include "settings.h"
+#include "soft_reset.h"
 #include "speedcheck.h"
 #ifdef PBW2_GPU_GEOMETRY
 #include "g3_pica.h"
@@ -25,6 +26,8 @@
 #endif
 
 #include <3ds.h>
+#include <3ds/env.h>
+#include <3ds/ipc.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -142,6 +145,73 @@ static void ExitMilestone(const char *what) {
     Log_Line("3DS", "exit: %s", what);
     Log_Flush();
 }
+
+
+#if defined(PBW2_LINK_GAME)
+static volatile int s_softReset;
+extern int __system_argc;
+extern char **__system_argv;
+
+void PbW2_RequestSoftReset(uint32_t param) {
+    if (__atomic_exchange_n(&s_softReset, 1, __ATOMIC_ACQ_REL)) {
+        Log_Line("3DS", "soft reset: already in progress (param %u ignored)", param);
+        return;
+    }
+    Log_Line("3DS", "soft reset requested (param %u)", param);
+    Log_Flush();
+}
+
+int PbW2_SoftResetRequested(void) {
+    return s_softReset != 0;
+}
+
+void PbW2_PrepareSoftResetRelaunch(void) {
+    /* SoulSilver main3ds.c P3DS_SoftReset: CIA chainloads this title;
+     * a 3dsx under Luma's homebrew loader sets hb:ldr to this path
+     * and chainloads the loader. No skip-intro marker is written. */
+    int how = 0;
+    if (!envIsHomebrew()) {
+        aptSetChainloaderToSelf();
+        how = 1;
+    } else if (__system_argc > 0 && __system_argv && __system_argv[0] &&
+               !strncmp(__system_argv[0], "sdmc:/", 6)) {
+        Handle h = 0;
+        if (R_SUCCEEDED(svcConnectToPort(&h, "hb:ldr"))) {
+            const char *path = __system_argv[0] + 5;
+            u32 *cmd = getThreadCommandBuffer();
+            cmd[0] = IPC_MakeHeader(2, 0, 2);
+            cmd[1] = IPC_Desc_StaticBuffer(strlen(path) + 1, 0);
+            cmd[2] = (u32)path;
+            Result rc = svcSendSyncRequest(h);
+            if (R_SUCCEEDED(rc)) rc = (Result)cmd[1];
+            if (R_SUCCEEDED(rc)) {
+                static u32 argBuf[0x100];
+                char *p = (char *)&argBuf[1];
+                size_t l = strlen(__system_argv[0]) + 1;
+                if (l < sizeof argBuf - 8) {
+                    argBuf[0] = 1;
+                    memcpy(p, __system_argv[0], l);
+                }
+                cmd = getThreadCommandBuffer();
+                cmd[0] = IPC_MakeHeader(3, 0, 2);
+                cmd[1] = IPC_Desc_StaticBuffer(sizeof argBuf, 1);
+                cmd[2] = (u32)argBuf;
+                svcSendSyncRequest(h);
+                aptSetChainloaderToSelf();
+                how = 2;
+            }
+            svcCloseHandle(h);
+        }
+    }
+    Log_Line("3DS", "soft reset: %s",
+             how == 1 ? "relaunch title" : how == 2 ? "relaunch 3dsx via hb:ldr"
+                                                    : "no relauncher, clean exit");
+    Log_Line("3DS", "soft reset: linear free %lu KiB; pausing 400 ms before exit",
+             (unsigned long)(linearSpaceFree() >> 10));
+    Log_Flush();
+    svcSleepThread(400000000LL);
+}
+#endif
 
 static void Shutdown(void) {
     ExitMilestone("shutdown begin (apt loop ended)");
@@ -395,6 +465,10 @@ int main(int argc, char **argv) {
 
     while (aptMainLoop()) {
 #if defined(PBW2_LINK_GAME)
+        if (PbW2_SoftResetRequested()) {
+            PbW2_PrepareSoftResetRelaunch();
+            break;
+        }
         u64 frameStart = svcGetSystemTick();
 #endif
         Input_Scan();

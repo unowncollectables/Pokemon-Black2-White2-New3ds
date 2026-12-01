@@ -2,6 +2,7 @@
 // whether the player walks, cycles or surfs, and the command sets the actor's next animation command. Function names
 // from swan (https://github.com/ds-pokemon-hacking/swan, GPL-3.0)
 #include "types.h"
+#include "pbw2_play.h"
 #include "constants/obj_codes.h"
 #include "constants/sound.h"
 #include "field/actor/field_acmd.h"
@@ -563,7 +564,7 @@ static void FieldPlayerRail_StartWalkStep(FieldPlayerNoGrid *nogrid, FieldActor 
 
     if (force == TRUE) {
         acmd = ACMD_WALK_2F;
-    } else if (heldKeys & PAD_BUTTON_B) {
+    } else if (PbW2_RunHeldKeys(heldKeys) & PAD_BUTTON_B) {
         acmd = ACMD_DASH;
     } else {
         acmd = ACMD_WALK_8F;

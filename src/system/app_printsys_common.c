@@ -7,6 +7,7 @@
 #include "gfl/ui.h"
 #include "system/app_printsys_common.h"
 #include "system/printsys.h"
+#include "pbw2_play.h"
 
 // The menus' handling of a message printed a character at a time. The file's name is a guess: the ROM has no string
 // for it
@@ -25,13 +26,18 @@ BOOL AppPrintsysCommon_Update(AppPrintsysCommon *work, PrintStream *stream) {
         case PRINT_STREAM_DONE:
             return TRUE;
         case PRINT_STREAM_PAUSED:
-            if (AppPrintsysCommon_IsPressed(work->flags)) {
+            if (PbW2_TextHoldBHeld(GCTX_HIDGetHeldKeys()) || PbW2_TextAutoContinue(stream) ||
+                AppPrintsysCommon_IsPressed(work->flags)) {
                 GFL_SndSEPlay(SEQ_SE_MESSAGE);
                 PrintStream_Continue(stream);
             }
             break;
         case PRINT_STREAM_RUNNING:
             if ((work->flags & APP_PRINTSYS_COMMON_NO_SKIP) == 0) {
+                // Hold-B (Settings) prints instantly without the release-first rule.
+                if (PbW2_TextHoldBHeld(GCTX_HIDGetHeldKeys())) {
+                    PrintStream_SkipWait(stream, 0);
+                }
                 // Only a press after everything was released speeds the message up
                 if (work->released == FALSE) {
                     if (AppPrintsysCommon_IsReleased(work->flags)) {
