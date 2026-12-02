@@ -4,6 +4,20 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Sound pass 2: CPU mixer with the DS sound chip's math (branch claude/project-thread-qm8xrd)
+
+Base: main 36b0bc7 (#67). Setting `audio_mixer` (SYSTEM "CPU sound mixer", default **off**, read at launch).
+
+- **What it does:** no voice uses NDSP. wave_out.c keeps each voice as a `SoftVoice` and steps it like a DS channel: a 16756991 Hz timer period per source sample, 512 timer ticks per output sample at 32728.5 Hz (the DS mixer rate, which is also NDSP's), nearest sample, `sample * (16/div) * volume * (128 - pan | pan) >> 10`, summed and clamped to 16 bits after `>> 8`. `WaveOut_SoftMixRender` produces one stereo block; audio.c queues it on NDSP 23.
+- **Sequencer on the driver tick:** with the mixer on, audio.c runs `SeqPlayer_TickDriver` (one 5.21 ms driver tick) before mixing each 170/171-frame block, so notes, envelopes and LFOs change at their exact sample and tempo follows the output clock, as on the DS. Wall-clock ticking (`SeqPlayer_Tick`) is unchanged otherwise. Both now use the driver's tempo rate, tempo x 0.79982 per second (was 0.8, 0.023% fast).
+- **Gone with the mixer on:** the 48 kHz cap and its box-filter decimation (high notes now skip samples like the DS), and the 4 kHz / 256 Hz floor.
+- **Latency:** `audio_mix_lead` driver ticks queued (default 6, ~31 ms). If the audio worker does not start, the mixer turns itself off so cries still finish.
+- **Log:** `[AUDIO] CPU mixer on ...` at start, then every 10 s `[AUDIO] mixer 10s: peak P of 32767, clamped samples C, voices max V, underruns U, blocks B, slowest block T us`. Underruns should stay 0; the peak and clamped counts are what the Loudness setting (pass 3) will be tuned from.
+- **Tests:** test-wave "mixer: ..." cases (levels, PCM8, half and 4x rate stepping, one-shot end, loop wrap, volume shift, clamp and stats).
+- The title stream stays on its own NDSP channel.
+
+Hardware to check: SYSTEM -> CPU sound mixer on, relaunch, play a few minutes of field, a Pokemon Center and a battle; send `log.txt` (the `mixer 10s` lines).
+
 ## Sound pass 1: DS clamp, envelope decibels, proven pitch defaults (branch claude/project-thread-qm8xrd)
 
 Base: main 2ecebc6 (#66). Goal: sound exactly like the DS, then a clean loud option. The plan (ranked): https://claude.ai/artifact/9HKngpWuSrka16Rtq9eZXd. Build-47 hardware logs show no underruns or sequence stalls.

@@ -33,6 +33,7 @@ static const struct {
     { "audio_low_notes", 1 },
     { "audio_ds_clock", 1 },
     { "audio_dsp_limiter", 0 },
+    { "audio_mixer", 0 },
     { "readback_split", 0 },
     { "battery_warn", 0 },
     { "gx_fast", 1 },
