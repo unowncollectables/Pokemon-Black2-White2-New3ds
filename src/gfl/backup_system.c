@@ -9,6 +9,7 @@
 
 #ifdef PBW2_N3DS
 #include "log.h"
+#include "save_shim.h"
 #endif
 
 // The copies of a save, as SaveData_GetCopyOffset takes them
@@ -282,7 +283,19 @@ u32 SaveData_SaveStep(SaveData *sv) {
     if (!svsys->cardOk) {
         return SAVE_RESULT_NG;
     }
+#ifdef PBW2_N3DS
+    // The port's writes are synchronous, so it runs more steps in a frame while there is time (save_shim.c). It stops
+    // at anything but CONTINUE, so the caller still sees LAST, OK and NG
+    Save_StepFrameBegin();
+    do {
+        result = SaveData_SaveStepSingle(sv, &passEnded);
+    } while (result == SAVE_RESULT_CONTINUE && Save_StepFrameHasTime());
+    if (result != SAVE_RESULT_CONTINUE && result != SAVE_RESULT_LAST) {
+        Save_StepSaveEnd(result == SAVE_RESULT_NG ? "failed" : "done");
+    }
+#else
     result = SaveData_SaveStepSingle(sv, &passEnded);
+#endif
     if (result != SAVE_RESULT_CONTINUE && result != SAVE_RESULT_LAST) {
         SaveData_EndSave(sv, result, TRUE);
     }
@@ -290,6 +303,9 @@ u32 SaveData_SaveStep(SaveData *sv) {
 }
 
 void SaveData_SaveCancel(SaveData *sv) {
+#ifdef PBW2_N3DS
+    Save_StepSaveEnd("cancelled");
+#endif
     SaveData_CancelSave(sv);
 }
 
