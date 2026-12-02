@@ -1636,7 +1636,14 @@ void FieldRenderPhase2_Fieldmap(Field *field) {
     if (field->msgBGSys != NULL) {
         MsgBGPrinter_DrawTalkSys(field->msgBGSys);
     }
+#ifdef PBW2_N3DS
+    PBW2_UPD_BEGIN(UPD_D_MAP);
+#endif
     FieldG3D_RenderFieldmap(field->g3DMapper, field->g3dCamera, 1);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_D_MAP);
+    PBW2_UPD_BEGIN(UPD_D_OBJ);
+#endif
     FieldSkillMapEff_Draw(field->skillMapEff);
     saved = NNS_G3dGlb.projMtx;
     mtx = saved;
@@ -1646,6 +1653,10 @@ void FieldRenderPhase2_Fieldmap(Field *field) {
     NNS_G3dGeFlushBuffer();
     FieldEffects_Draw(field->fieldEffects);
     FieldG3DObjSystem_Draw(field->g3DObjSystem);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_D_OBJ);
+    PBW2_UPD_BEGIN(UPD_D_ACTOR);
+#endif
     BillboardActorSys_Draw(field->actorBillboardActor, field->g3dCamera, field->g3dLights);
 #ifdef PBW2_N3DS
     /* Followers Stage 1: the port-layer render-only follower draws
@@ -1664,6 +1675,10 @@ void FieldRenderPhase2_Fieldmap(Field *field) {
     NNS_G3dGlbFlushP();
     NNS_G3dGeFlushBuffer();
     BillboardActorSys_Draw(field->effectBillboardActor, field->g3dCamera, field->g3dLights);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_D_ACTOR);
+    PBW2_UPD_BEGIN(UPD_D_REST);
+#endif
     NNS_G3dGlbSetProjectionMtx(&saved);
     NNS_G3dGlbFlushP();
     FieldAsyncProcManager_Draw(field->asyncProcManager);
@@ -1671,6 +1686,9 @@ void FieldRenderPhase2_Fieldmap(Field *field) {
     FieldExpObj_Draw(field->expObjSystem);
     FieldParticle_DrawAndUpdateAll();
     Fld3DCi_Draw(field->g3dCi);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_D_REST);
+#endif
 }
 
 void FieldRenderPhase2_FieldEffect(Field *field) {
