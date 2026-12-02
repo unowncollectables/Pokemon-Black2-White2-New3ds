@@ -1,5 +1,7 @@
 # Wi-Fi Stage 1 — link surgery + transport bottom
 
+The staged plan for wireless features (W1 to W6) is [WIRELESS.md](WIRELESS.md).
+
 Branch `ghost/bigbuild-wifi`, base Build 20 (`096110bec`). This stage
 replaces the stub wall with the game's own network stack, as one atomic
 set (the Stage 0 doc's condition). It does **not** make any online
