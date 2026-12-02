@@ -4,6 +4,17 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Sound pass 3: Loudness setting (branch claude/project-thread-qm8xrd)
+
+Base: main 6e68f59 (#68). First hardware log with `audio_mixer=1` (2026-12-02): 0 underruns in every window but one (zone entry), ~1,918 blocks per 10 s (191.9/s, as expected). DS-level peaks: field 7-17k, Floccesy Ranch 23-26k, battles 37-63k with up to 1,069 clamped samples per 10 s (the DS clips there too). Slowest block 10 ms in calm field and 64 ms once at the title.
+
+- **Loudness** (`audio_loudness`, SYSTEM, live, needs the CPU mixer): ORIGINAL (default) = the DS output exactly; CLEAN = DS level with a limiter instead of clipping; LOUD = x2 (+6 dB); MAX = x3 (+9.5 dB). The limiter (wave_out.c `soft_loudness`) delays the mix 64 frames (2 ms), holds the gain at the smallest any of those frames needs to stay under 31000 (-0.45 dBFS), attack ~10 frames, release ~180 ms, one gain for both channels. ORIGINAL has no delay.
+- **Log:** the `mixer 10s` line now also gives the output peak, the loudness level and the limiter's lowest gain.
+- **Slow blocks:** the PSG/noise synth bake computed its envelope gain (a `powf`) for every sample; it now does so once per driver tick, same values. That was the ~10 ms slowest block.
+- **Tests:** test-wave "loudness: ..." cases (LOUD doubles a quiet mix, the limiter holds the ceiling with no clamps, ORIGINAL is the DS clamp).
+
+Field stutter seen in the same logs: the worst field frames are 40-60 ms of update with no file reads, LZ, VRAM loads or 3D work, with the mixer on and off alike, so they are not audio.
+
 ## Sound pass 2: CPU mixer with the DS sound chip's math (branch claude/project-thread-qm8xrd)
 
 Base: main 36b0bc7 (#67). Setting `audio_mixer` (SYSTEM "CPU sound mixer", default **off**, read at launch).
