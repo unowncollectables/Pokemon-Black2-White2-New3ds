@@ -309,6 +309,16 @@ typedef struct {
     u16 evb;
 } BgBlend;
 
+/* A band of screen rows a layer is drawn into (setting compose_split).
+ * The layer functions below write each pixel only from its own row's
+ * inputs, so two bands of one layer can be drawn on two cores at once.
+ * lane picks the band's own scratch (0 or 1); kFullBand is the whole
+ * screen on lane 0, the path every compose took before the split. */
+typedef struct {
+    unsigned y0, y1, lane;
+} ComposeBand;
+static const ComposeBand kFullBand = {0, 192, 0};
+
 static unsigned blend_channel(unsigned a, unsigned b, const BgBlend *blend) {
     unsigned color = (a * blend->eva + b * blend->evb) >> 4;
     return color > 31 ? 31 : color;
@@ -375,7 +385,8 @@ static void put_text_pixel(u16 *out, BgBlend *blend, unsigned i, unsigned plane,
     }
 }
 
-static void compose_text_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend) {
+static void compose_text_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend,
+                            const ComposeBand *band) {
     u16 cnt = reg_u16(regs, 8 + bg * 2);
     int pw = ((cnt >> 14) & 1) ? 64 : 32;
     int ph = ((cnt >> 14) & 2) ? 64 : 32;
@@ -398,7 +409,7 @@ static void compose_text_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmo
 
     u16 colors[256];
     for (unsigned i = 0; i < 256; i++) colors[i] = rgb555_to_565(pltt[i]);
-    for (unsigned y = 0; y < 192; y++) {
+    for (unsigned y = band->y0; y < band->y1; y++) {
         /* FOE DEEPER row split (SoulSilver stereo_2d mode 4): while
          * armed for a right-eye battle compose, priority-3 layers
          * sit e px deeper above the split row and e px shallower
@@ -579,7 +590,8 @@ static void maybe_log_mode5(const u8 *regs, u32 dc, u32 bgmode, int bg, u16 cnt,
     log_mode5_bitmap(regs, 3, cnt3, addr3, 1, 256, 256, count_opaque16_at_base(cnt3, 256, 256), "+60");
 }
 
-static void compose_bitmap_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend) {
+static void compose_bitmap_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend,
+                              const ComposeBand *band) {
     u16 cnt = reg_u16(regs, 8 + bg * 2);
     unsigned plane = 1u << bg;
     bool direct = (cnt & 0x0004u) != 0;
@@ -591,11 +603,14 @@ static void compose_bitmap_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bg
     s16 pa, pb, pc, pd;
     s32 rx, ry;
     bitmap_dims(cnt, &width, &height);
-    maybe_log_mode5(regs, dc, bgmode, bg, cnt, address, direct, width, height);
+    /* Once per layer: the band holding row 0 logs. */
+    if (band->y0 == 0) maybe_log_mode5(regs, dc, bgmode, bg, cnt, address, direct, width, height);
     read_bg_affine(is_sub, bg, &pa, &pb, &pc, &pd, &rx, &ry);
+    rx += pb * (s32)band->y0;
+    ry += pd * (s32)band->y0;
 
     /* The signed 28-bit origin plus 256 steps of either 8.8 coefficient fits in s32. */
-    for (unsigned y = 0; y < 192; ++y, rx += pb, ry += pd) {
+    for (unsigned y = band->y0; y < band->y1; ++y, rx += pb, ry += pd) {
         s32 sx = rx, sy = ry;
         for (unsigned x = 0; x < 256; ++x, sx += pa, sy += pc) {
             unsigned tx = (unsigned)(sx >> 8), ty = (unsigned)(sy >> 8);
@@ -631,11 +646,14 @@ static void compose_bitmap_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bg
  * GX_BG_EXTMODE_256x16PLTT is 0) and never applies the transform, so
  * an extended BG — the battle standby screen's ball picture on sub
  * BG3 — came out as smeared garbage across the whole screen. */
-/* Per-engine converted extended palette (see build_window_mask:
- * no scratch is shared between the two engines since Build 19). */
-static u16 s_affinePltt[2][4096];
+/* Converted extended palette, one per engine (see build_window_mask:
+ * no scratch is shared between the two engines since Build 19) and
+ * one more for the main engine's second band (compose_split): main
+ * lane 0, main lane 1, sub. */
+static u16 s_affinePltt[3][4096];
 
-static void compose_affine_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend) {
+static void compose_affine_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend,
+                              const ComposeBand *band) {
     u16 cnt = reg_u16(regs, 8 + bg * 2);
     unsigned plane = 1u << bg;
     bool extended = extended_bg(bgmode, bg);
@@ -659,16 +677,19 @@ static void compose_affine_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bg
     bool useExt = extended && (dc & REG_GX_DISPCNT_BG_MASK) != 0;
     const u16 *extPltt = NULL;
     u16 stdColors[256];
+    u16 *affinePltt = s_affinePltt[is_sub ? 2 : band->lane];
     if (useExt) {
         extPltt = (const u16 *)(void *)vram_ptr((is_sub ? HW_LCDC_VRAM_H : HW_LCDC_VRAM_E) + (u32)bg * 0x2000u);
-        for (unsigned i = 0; i < 4096; i++) s_affinePltt[is_sub][i] = rgb555_to_565(extPltt[i]);
+        for (unsigned i = 0; i < 4096; i++) affinePltt[i] = rgb555_to_565(extPltt[i]);
     } else {
         const u16 *pltt = engine_bg_pltt(is_sub);
         for (unsigned i = 0; i < 256; i++) stdColors[i] = rgb555_to_565(pltt[i]);
     }
 
     read_bg_affine(is_sub, bg, &pa, &pb, &pc, &pd, &rx, &ry);
-    for (unsigned y = 0; y < 192; ++y, rx += pb, ry += pd) {
+    rx += pb * (s32)band->y0;
+    ry += pd * (s32)band->y0;
+    for (unsigned y = band->y0; y < band->y1; ++y, rx += pb, ry += pd) {
         s32 sx = rx, sy = ry;
         for (unsigned x = 0; x < 256; ++x, sx += pa, sy += pc) {
             unsigned tx = (unsigned)(sx >> 8), ty = (unsigned)(sy >> 8);
@@ -692,7 +713,7 @@ static void compose_affine_bg(const u8 *regs, u32 dc, int is_sub, int bg, u32 bg
             unsigned index = chars[tile * 64 + py * 8 + px];
             if (!index) continue;
             put_bg_pixel(out, blend, y * 256 + x, plane,
-                         useExt ? s_affinePltt[is_sub][palNum * 256 + index] : stdColors[index]);
+                         useExt ? affinePltt[palNum * 256 + index] : stdColors[index]);
         }
     }
 }
@@ -728,7 +749,7 @@ bool PbW2_ComposeTextBgSource(const u8 *regs, int is_sub, int bgIndex, GcTextBg 
 
 void PbW2_ComposeTextBgReference(const u8 *regs, int is_sub, int bgIndex, u16 *out) {
     u32 dc = reg_u32(regs, 0);
-    compose_text_bg(regs, dc, is_sub, bgIndex, dc & REG_GX_DISPCNT_BGMODE_MASK, out, NULL);
+    compose_text_bg(regs, dc, is_sub, bgIndex, dc & REG_GX_DISPCNT_BGMODE_MASK, out, NULL, &kFullBand);
 }
 
 bool PbW2_ComposeBitmapBgSource(const u8 *regs, int is_sub, int bgIndex, GcBitmapBg *bg) {
@@ -756,21 +777,22 @@ bool PbW2_ComposeBitmapBgSource(const u8 *regs, int is_sub, int bgIndex, GcBitma
 
 void PbW2_ComposeBitmapBgReference(const u8 *regs, int is_sub, int bgIndex, u16 *out) {
     u32 dc = reg_u32(regs, 0);
-    compose_bitmap_bg(regs, dc, is_sub, bgIndex, dc & REG_GX_DISPCNT_BGMODE_MASK, out, NULL);
+    compose_bitmap_bg(regs, dc, is_sub, bgIndex, dc & REG_GX_DISPCNT_BGMODE_MASK, out, NULL, &kFullBand);
 }
 
-static void draw_bg_layer(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend) {
+static void draw_bg_layer(const u8 *regs, u32 dc, int is_sub, int bg, u32 bgmode, u16 *out, BgBlend *blend,
+                          const ComposeBand *band) {
     u16 cnt = reg_u16(regs, 8 + bg * 2);
 
     bool extended = extended_bg(bgmode, bg);
     if (extended && (cnt & REG_G2_BG0CNT_COLORMODE_MASK)) {
-        compose_bitmap_bg(regs, dc, is_sub, bg, bgmode, out, blend);
+        compose_bitmap_bg(regs, dc, is_sub, bg, bgmode, out, blend, band);
     } else if (extended || (bg == 3 && bgmode == 1) || (bg >= 2 && bgmode == 2) || (bg == 2 && bgmode == 4)) {
         /* An affine-family slot that is not a bitmap (bitmaps always
          * carry the colour-mode bit, checked above) is a tile BG. */
-        compose_affine_bg(regs, dc, is_sub, bg, bgmode, out, blend);
+        compose_affine_bg(regs, dc, is_sub, bg, bgmode, out, blend, band);
     } else {
-        compose_text_bg(regs, dc, is_sub, bg, bgmode, out, blend);
+        compose_text_bg(regs, dc, is_sub, bg, bgmode, out, blend, band);
     }
 }
 
@@ -885,7 +907,8 @@ static void draw_obj_tile_row(const ObjScene *scene, u16 *out, BgBlend *blend, u
     }
 }
 
-static void draw_obj_layer(const ObjScene *scene, u16 *out, u8 *window, u8 inside, unsigned list, BgBlend *blend) {
+static void draw_obj_layer(const ObjScene *scene, u16 *out, u8 *window, u8 inside, unsigned list, BgBlend *blend,
+                           const ComposeBand *band) {
     static const u8 spw[3][4] = {{8, 16, 32, 64}, {16, 32, 32, 64}, {8, 8, 16, 32}};
     static const u8 sph[3][4] = {{8, 16, 32, 64}, {8, 8, 16, 32}, {16, 32, 32, 64}};
     for (unsigned i = 0; i < scene->count[list]; ++i) {
@@ -921,6 +944,9 @@ static void draw_obj_layer(const ObjScene *scene, u16 *out, u8 *window, u8 insid
         int right = xs + boxWidth > 256 ? 256 - xs : boxWidth;
         int top = ypos < 0 ? -ypos : 0;
         int bottom = ypos + boxHeight > 192 ? 192 - ypos : boxHeight;
+        /* The band's rows only (the whole screen unless split). */
+        if (top < (int)band->y0 - ypos) top = (int)band->y0 - ypos;
+        if (bottom > (int)band->y1 - ypos) bottom = (int)band->y1 - ypos;
         if (left >= right || top >= bottom) continue;
         int sxAtLeft = xCenter + (xOrigin + left) * pa;
         int syAtLeft = yCenter + (xOrigin + left) * pc;
@@ -1000,7 +1026,7 @@ static u8 *build_window_mask(const u8 *regs, u32 dc, int is_sub, const ObjScene 
     }
     u16 outside = reg_u16(regs, 0x4a);
     memset(mask, outside & 0x3f, sizeof window[is_sub]);
-    if (enabled & GX_WNDMASK_OW) draw_obj_layer(objects, NULL, mask, (outside >> 8) & 0x3f, OBJ_WINDOW_LIST, NULL);
+    if (enabled & GX_WNDMASK_OW) draw_obj_layer(objects, NULL, mask, (outside >> 8) & 0x3f, OBJ_WINDOW_LIST, NULL, &kFullBand);
     /* Window 0 takes precedence over window 1, then over the OBJ window. */
     u16 inside = reg_u16(regs, 0x48);
     if (enabled & GX_WNDMASK_W1) apply_window_rect(mask, reg_u16(regs, 0x42), reg_u16(regs, 0x46), (inside >> 8) & 0x3f);
@@ -1273,6 +1299,78 @@ const u8 *PbW2_ComposeBlendedMask(void) {
  * native glyphs exactly as with the native top. */
 static bool s_inkOnly;
 
+/* 2D draw split (setting compose_split, SYSTEM tab, default on). The
+ * main engine's BG and OBJ layers are drawn in two bands of rows, the
+ * top half by the present thread and the bottom half by a helper on
+ * core 2, which present installs as the row runner. Each pixel is
+ * written from its own row's inputs only (the layer functions above),
+ * and each band draws the layers in the same order as the serial
+ * compose, so the picture is the same pixels.
+ *
+ * compose_engine records the layers between the steps that read or
+ * write whole frames (the 3D layer) as a run, and draws a run at
+ * once: split when the present asked for it for this compose, else
+ * on the whole screen exactly as before. The sub engine, the stereo
+ * right eye on the compose worker and test-g3 never split. */
+static PbW2_ComposeRowRunner s_rowRunner;
+static bool s_rowSplitNow;
+
+void PbW2_ComposeSetRowRunner(PbW2_ComposeRowRunner runner) {
+    s_rowRunner = runner;
+}
+
+void PbW2_ComposeSetRowSplit(bool on) {
+    __atomic_store_n(&s_rowSplitNow, on, __ATOMIC_RELAXED);
+}
+
+enum { LAYER_OPS_MAX = 4 * 5 };
+typedef struct {
+    s8 bg; /* -1: the OBJ layer of priority pri */
+    u8 pri;
+    BgBlend *blend;
+} LayerOp;
+
+typedef struct {
+    const u8 *regs;
+    u32 dc, bgmode;
+    int is_sub;
+    u16 *out;
+    u8 *window;
+    const ObjScene *objects;
+    unsigned count;
+    LayerOp ops[LAYER_OPS_MAX];
+} LayerRun;
+
+static void run_layers_band(const LayerRun *run, const ComposeBand *band) {
+    for (unsigned i = 0; i < run->count; ++i) {
+        const LayerOp *op = &run->ops[i];
+        if (op->bg >= 0)
+            draw_bg_layer(run->regs, run->dc, run->is_sub, op->bg, run->bgmode, run->out, op->blend, band);
+        else
+            draw_obj_layer(run->objects, run->out, run->window, 0, op->pri, op->blend, band);
+    }
+}
+
+static void run_layers_lane(void *ctx, unsigned lane) {
+    const ComposeBand band = {lane ? 96u : 0u, lane ? 192u : 96u, lane};
+    run_layers_band(ctx, &band);
+}
+
+static void add_layer(LayerRun *run, int bg, unsigned pri, BgBlend *blend) {
+    LayerOp *op = &run->ops[run->count++];
+    op->bg = (s8)bg;
+    op->pri = (u8)pri;
+    op->blend = blend;
+}
+
+static void flush_layers(LayerRun *run) {
+    if (!run->count) return;
+    if (run->is_sub || !__atomic_load_n(&s_rowSplitNow, __ATOMIC_RELAXED) || !s_rowRunner ||
+        !s_rowRunner(run_layers_lane, run))
+        run_layers_band(run, &kFullBand);
+    run->count = 0;
+}
+
 static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     /* One blend state per engine: the main and sub engines can
      * compose concurrently since Build 19 (sub on the compose
@@ -1394,6 +1492,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
         }
         memcpy(blend->colors, out, sizeof(blend->colors));
     }
+    LayerRun run = {regs, dc, bgmode, is_sub, out, window, &objects, 0, {{0}}};
     for (pri = 3; pri >= 0; pri--) {
         /* BG0 wins a priority tie among BGs. OBJs with that priority go over them. */
         for (bg = 3; bg >= 0; bg--) {
@@ -1405,6 +1504,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 continue;
             }
             if (bg == 0 && !is_sub && (dc & REG_GX_DISPCNT_BG02D3D_MASK) && inkOnly) {
+                flush_layers(&run);
                 /* The 3D layer may cover anything drawn so far. */
                 if (bg_blend->ink)
                     for (i = 0; i < 256u * 192u; i++)
@@ -1425,6 +1525,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 }
                 blend = bg_blend;
             } else if (bg == 0 && !is_sub && (dc & REG_GX_DISPCNT_BG02D3D_MASK)) {
+                flush_layers(&run);
                 bool extend = PbW2_G3PublishedWide() && ((dc >> 16) & 3) == 1 &&
                               !bg0Brightness && !bg0Alpha &&
                               PbW2_G3PublishedNative();
@@ -1477,11 +1578,12 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                     blend = bg_blend;
                 }
             } else {
-                draw_bg_layer(regs, dc, is_sub, bg, bgmode, out, blend);
+                add_layer(&run, bg, (unsigned)pri, blend);
             }
         }
-        draw_obj_layer(&objects, out, window, 0, pri, blend);
+        add_layer(&run, -1, (unsigned)pri, blend);
     }
+    flush_layers(&run);
     if (nativeFrame) {
         const u8 *nativeAlpha = PbW2_G3NativeAlpha();
         const u16 *nativeFine = PbW2_G3NativeFine();
