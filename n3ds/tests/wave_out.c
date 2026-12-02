@@ -162,8 +162,7 @@ static const char *check_soft_mix(void) {
         loud[i] = 32767;
         flat8[i] = 64;
     }
-    int peak;
-    unsigned clipped, voices;
+    WaveOutMixStats stats;
     WaveOut_SetSoftMix(true);
     unsigned queued = s_count;
     NNSSndWaveOutHandle wave = NNS_SndWaveOutAllocChannel(3);
@@ -208,12 +207,33 @@ static const char *check_soft_mix(void) {
         extra[i] = WaveOut_AllocSequenceChannel(5 + i);
         NNS_SndWaveOutStart(extra[i], NNS_SND_WAVE_FORMAT_PCM16, loud, TRUE, 0, 64, 32728, 127, 32768, 0);
     }
-    WaveOut_SoftMixStats(&peak, &clipped, &voices);
+    WaveOut_SoftMixStats(&stats);
     WaveOut_SoftMixRender(out, 4);
-    WaveOut_SoftMixStats(&peak, &clipped, &voices);
-    if (out[0] != 32767 || out[1] != 0 || clipped != 4 || voices != 4 || peak < 4 * 32767)
+    WaveOut_SoftMixStats(&stats);
+    if (out[0] != 32767 || out[1] != 0 || stats.clipped != 4 || stats.voicesMax != 4 || stats.peak < 4 * 32767)
         return "mixer: clamp and stats";
     for (int i = 0; i < 3; ++i) NNS_SndWaveOutFreeChannel(extra[i]);
+
+    /* Loudness: LOUD doubles a quiet mix exactly (after the 64-frame
+     * look-ahead) and never lets a loud one past the ceiling. */
+    WaveOut_SetLoudness(2);
+    NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM16, flat, TRUE, 0, 64, 32728, 127, 32768, 64);
+    WaveOut_SoftMixRender(out, 512);
+    if (out[2 * 300] != 16384 || out[2 * 300 + 1] != 16384) return "loudness: LOUD is x2 below the ceiling";
+    NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM16, loud, TRUE, 0, 64, 32728, 127, 32768, 0);
+    WaveOut_SoftMixStats(&stats);
+    for (int block = 0; block < 4; ++block) {
+        WaveOut_SoftMixRender(out, 512);
+        for (int i = 0; i < 2 * 512; ++i)
+            if (out[i] > 31100 || out[i] < -31100) return "loudness: limiter holds the ceiling";
+    }
+    WaveOut_SoftMixStats(&stats);
+    if (out[2 * 500] < 30500 || stats.clipped || stats.limiterMinPercent > 48 || stats.loudness != 2)
+        return "loudness: limited level and stats";
+    /* ORIGINAL is the plain DS clamp again, with no delay. */
+    WaveOut_SetLoudness(0);
+    WaveOut_SoftMixRender(out, 4);
+    if (out[0] != 32767) return "loudness: ORIGINAL is the DS output";
     NNS_SndWaveOutFreeChannel(wave);
     WaveOut_SetSoftMix(false);
     return NULL;

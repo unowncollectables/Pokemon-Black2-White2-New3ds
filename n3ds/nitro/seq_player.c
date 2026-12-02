@@ -1232,17 +1232,23 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
     samples = (u32)((noteSeconds + *releaseSeconds) * (float)SEQ_SYNTH_RATE);
     if (samples > SEQ_SYNTH_MAX_SAMPLES) samples = SEQ_SYNTH_MAX_SAMPLES;
     if (samples == 0) return 0;
+    /* The envelope only moves once per driver tick, so its gain (a
+     * powf) is computed per tick, not per sample: a long note was
+     * ~10 ms of powf on the audio thread, the CPU mixer's slowest
+     * block in the first hardware log. Same values as before. */
+    float envGain = seq_env_gain(env.amp);
     for (i = 0; i < samples; ++i) {
         float t = (float)i / (float)SEQ_SYNTH_RATE;
         int tickIdx = (int)(t / SEQ_ENV_TICK_SECONDS);
-        float envGain;
         float v;
-        while (curTick < tickIdx) {
-            ++curTick;
-            if (curTick >= (int)gateTicks) env.phase = SEQ_ENV_RELEASE;
-            seq_env_step(&env);
+        if (curTick < tickIdx) {
+            while (curTick < tickIdx) {
+                ++curTick;
+                if (curTick >= (int)gateTicks) env.phase = SEQ_ENV_RELEASE;
+                seq_env_step(&env);
+            }
+            envGain = seq_env_gain(env.amp);
         }
-        envGain = seq_env_gain(env.amp);
         if (tickIdx != stepTick) {
             /* Round 5: the 0xE3 sweep glide is part of the note, so
              * it is rendered into the bake — the step rate follows
