@@ -87,11 +87,12 @@ static void LogUpdateSplit(const char *tag, const char *label, const u64 *z, u64
     Log_Line(tag,
              "%s field: run %u.%u (zone %u.%u, ctrl %u.%u, misc %u.%u, actors %u.%u, port %u.%u, effects %u.%u, "
              "tasks %u.%u, g3d %u.%u, map %u.%u, draw %u.%u, rest %u.%u), alt %u.%u (loader %u.%u, misc %u.%u, "
-             "draw %u.%u, rest %u.%u), other routines %u.%u",
+             "draw %u.%u [map %u.%u, objects %u.%u, actors %u.%u, rest %u.%u], rest %u.%u), other routines %u.%u",
              label, T(z[UPD_RUN]), T(z[UPD_R_ZONE]), T(z[UPD_R_CTRL]), T(z[UPD_R_MISC]), T(z[UPD_R_ACTOR]),
              T(z[UPD_R_PORT]), T(z[UPD_R_EFF]), T(z[UPD_R_TASK]), T(z[UPD_R_G3D]), T(z[UPD_R_MAP]), T(z[UPD_R_DRAW]),
              REST(z[UPD_RUN], run), T(z[UPD_ALT]), T(z[UPD_A_LOAD]), T(z[UPD_A_MISC]), T(z[UPD_A_DRAW]),
-             REST(z[UPD_ALT], alt), REST(z[UPD_FIELD], z[UPD_RUN] + z[UPD_ALT]));
+             T(z[UPD_D_MAP]), T(z[UPD_D_OBJ]), T(z[UPD_D_ACTOR]), T(z[UPD_D_REST]), REST(z[UPD_ALT], alt),
+             REST(z[UPD_FIELD], z[UPD_RUN] + z[UPD_ALT]));
 #undef REST
 #undef T
 }
