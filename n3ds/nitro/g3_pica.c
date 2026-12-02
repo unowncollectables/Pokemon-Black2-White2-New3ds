@@ -109,6 +109,7 @@ static unsigned s_alphaRef;
 static uint64_t s_frame;
 static bool s_ready;
 static void finish_uploads(void);
+static bool s_uploadBatchOpen; /* Upload split: misses wait for PbW2_PicaUploadBatchEnd. */
 static void gc_pass_free(bool deleteTarget);
 static void gc_fenced(void);
 static void gc_abandon(void);
@@ -609,7 +610,7 @@ enum { UPLOAD_HELPERS = PICA_UPLOAD_LANES - 1, UPLOAD_SPLIT_MIN_BYTES = 64 * 102
 static UploadJob s_uploadJobs[PICA_TEXTURE_SLOTS];
 static const UploadJob *s_uploadOrder[PICA_TEXTURE_SLOTS];
 static unsigned s_uploadJobCount, s_uploadJobBytes, s_uploadJobTotal, s_uploadJobNext;
-static bool s_uploadBatchOpen, s_uploadSplit = true, s_uploadTried;
+static bool s_uploadSplit = true, s_uploadTried;
 static Worker *s_uploadWorker[UPLOAD_HELPERS];
 static Handle s_uploadKick[UPLOAD_HELPERS], s_uploadDone[UPLOAD_HELPERS];
 static int s_uploadPosted[UPLOAD_HELPERS];
