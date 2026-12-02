@@ -78,6 +78,37 @@ static void cache_evict(CachedFile *entry) {
     *entry = (CachedFile){0};
 }
 
+/* File lengths by path, kept apart from the 8-handle pool above.
+ * NitroFS files never change size, so once a file's length is known
+ * FS_OpenFile needs no SD handle, and a read served whole from the
+ * content cache needs none either (fs_read_file_body's fast path).
+ * The field touches more archives than the pool holds, so before this
+ * a re-open or a cached read of an evicted file paid an fopen on the
+ * card (several ms each on hardware; 10 to 20 per zone swap and map
+ * load). Round-robin replacement, s_cacheLock held. */
+enum { LENGTH_MEMO_SIZE = 256 };
+static struct {
+    char *path;
+    long length;
+} s_lengthMemo[LENGTH_MEMO_SIZE];
+static unsigned s_lengthMemoNext;
+
+static long length_memo_find(const char *path) {
+    for (unsigned i = 0; i < LENGTH_MEMO_SIZE; ++i) {
+        if (s_lengthMemo[i].path && strcmp(s_lengthMemo[i].path, path) == 0) return s_lengthMemo[i].length;
+    }
+    return -1;
+}
+
+static void length_memo_add(const char *path, long length) {
+    char *copy = strdup(path);
+    if (!copy) return;
+    unsigned i = s_lengthMemoNext++ % LENGTH_MEMO_SIZE;
+    free(s_lengthMemo[i].path);
+    s_lengthMemo[i].path = copy;
+    s_lengthMemo[i].length = length;
+}
+
 static CachedFile *cache_file(const char *path) {
     CachedFile *entry = find_file(path);
     if (entry) {
@@ -1237,14 +1268,20 @@ BOOL FS_OpenFile(FSFile *file, const char *path) {
         return FALSE;
     }
     __lock_acquire(s_cacheLock);
-    CachedFile *entry = cache_file(full);
-    int error = entry ? 0 : errno;
-    if (entry && entry->length < 0 && fseek(entry->fp, 0, SEEK_END) == 0) {
-        entry->length = ftell(entry->fp);
+    CachedFile *entry = NULL;
+    int error = 0;
+    end = length_memo_find(full);
+    if (end < 0) {
+        entry = cache_file(full);
+        error = entry ? 0 : errno;
+        if (entry && entry->length < 0 && fseek(entry->fp, 0, SEEK_END) == 0) {
+            entry->length = ftell(entry->fp);
+        }
+        if (entry) end = entry->length;
+        if (end >= 0) length_memo_add(full, end);
     }
-    if (entry) end = entry->length;
     __lock_release(s_cacheLock);
-    if (!entry) {
+    if (end < 0 && !entry) {
         file->error = error == ENOENT ? FS_RESULT_NO_ENTRY : FS_RESULT_FAILURE;
         Log_Line("FS", "open failed: %s (errno %d)", bare, error);
         return FALSE;
@@ -1294,6 +1331,30 @@ static s32 fs_read_file_body(FSFile *file, void *dest, s32 size) {
         PbW2_FsPrefetchAdopt();
         s_lastFsTick = svcGetSystemTick();
         __lock_acquire(s_cacheLock);
+        /* Fast path: copy what the content cache already holds before
+         * resolving an SD handle, so a read served whole from cached
+         * blocks never pays an fopen for a handle the 8-entry pool
+         * evicted (see s_lengthMemo). A read that runs into a missing
+         * block continues below from where this stopped. */
+        s32 done = 0;
+        if (strlen(file->argument) < sizeof ((ContentBlock *)0)->path) {
+            while (done < size) {
+                uint32_t at = (uint32_t)(range->position + done);
+                ContentBlock *block = block_find(file->argument, at / BLOCK_BYTES);
+                if (!block) break;
+                unsigned offset = at % BLOCK_BYTES;
+                if (offset >= block->bytes) break;
+                unsigned chunk = block->bytes - offset;
+                if (chunk > (unsigned)(size - done)) chunk = (unsigned)(size - done);
+                memcpy((u8 *)dest + done, block->data + offset, chunk);
+                done += (s32)chunk;
+            }
+            if (done == size) {
+                __lock_release(s_cacheLock);
+                range->position += size;
+                return size;
+            }
+        }
         /* One-entry memo: reads are heavily sequential on one file,
          * so the last resolved handle is usually this one. The check
          * anchors on the live entry's own path string - an evicted
@@ -1312,6 +1373,9 @@ static s32 fs_read_file_body(FSFile *file, void *dest, s32 size) {
             file->error = FS_RESULT_FAILURE;
             return -1;
         }
+        /* A file opened through s_lengthMemo got its handle just now,
+         * unmeasured: measure it so the content cache below serves it. */
+        if (entry->length < 0 && fseek(entry->fp, 0, SEEK_END) == 0) entry->length = ftell(entry->fp);
         /* Service the deferred readahead want (perf round 3): a
          * miss on this file during the previous read asked for the
          * next block; fill it now, at this read's head, if it is
@@ -1339,7 +1403,6 @@ static s32 fs_read_file_body(FSFile *file, void *dest, s32 size) {
         /* Serve from the content cache when the length is known;
          * any block that cannot be filled falls back to fread for
          * the remainder of the read. */
-        s32 done = 0;
         if (entry->length >= 0 && strlen(file->argument) < sizeof ((ContentBlock *)0)->path) {
             while (done < size) {
                 uint32_t at = (uint32_t)(range->position + done);
