@@ -71,6 +71,7 @@ uint32_t Present_Flags(void) {
 static void draw_native_text(gfxScreen_t screen, const u16 *src, unsigned sourceWidth, const u32 *ink,
                              bool restoreLCD);
 static void draw_scaled(gfxScreen_t screen, const u16 *src, unsigned sourceWidth, uint32_t options, const u32 *ink);
+static void draw_gc_bottom(const u16 *pic, u32 seq, u16 bright);
 #endif
 
 #if defined(PBW2_LINK_GAME)
@@ -663,15 +664,41 @@ void GxShim_Present(uint32_t flags) {
             PbW2_GpuComposeSetPresentState(PbW2_GpuComposeLevel() == GPUC_DRAW && top && !s_stereoOn &&
                                                (options & DISPLAY_WIDE_FIELD),
                                            topInk != NULL);
+            /* The bottom screen on the GPU (setting gpu_compose_bottom,
+             * SYSTEM tab, default on; only with gpu_compose = DRAW): a
+             * GPU-composed top frame also carries the sub engine's
+             * picture when the present scales the bottom the way the
+             * GPU pass draws it - filling the 320x240 LCD (bottom
+             * fill) with nearest sampling (sharp scaling) - so the
+             * pictures are the same pixels. */
+            u16 gcbStride = 0, gcbWidth = 0;
+            bool gcBottomOk = PbW2_GpuComposeLevel() == GPUC_DRAW && top && bottom && !s_stereoOn && bottomFill &&
+                              (bottomOptions & DISPLAY_SHARP_PIXELS) && landscape_fb(GFX_BOTTOM, &gcbStride, &gcbWidth) &&
+                              gcbStride == 240 && gcbWidth == 320 && PbW2_ConfigGetBool("gpu_compose_bottom", true);
+            PbW2_GpuComposeSetBottomState(gcBottomOk, bottomInk != NULL);
             uint64_t phStart = svcGetSystemTick();
             PbW2_ComposeBegin(topInk, bottomInk);
+            /* Take the GPU top before the sub engine's compose is
+             * kicked: when its frame carries the bottom picture, the
+             * sub engine is not composed at all (compose sees no
+             * bottom buffer) and the bottom draw shows that picture. */
+            const u16 *gcBottom = NULL;
+            u16 gcBottomBright = 0;
+            u32 gcBottomSeq = 0;
+            if (gcBottomOk) {
+                PbW2_ComposeTakeGcTop();
+                gcBottom = PbW2_ComposeGcBottom(&gcBottomBright);
+                if (gcBottom) PbW2_ComposeGcTop(&gcBottomSeq);
+            }
+            u16 *subBottom = gcBottom ? NULL : bottom;
+            if (gcBottom) bottomInk = NULL;
             bool subKicked = false;
-            if (PbW2_ComposeMainUpper() ? bottom : top)
-                subKicked = ComposeJob_Kick(CJ_SUB, top, bottom, topInk, bottomInk);
-            PbW2_ComposeMainScreen(top, bottom, topInk, bottomInk);
+            if (PbW2_ComposeMainUpper() ? subBottom : top)
+                subKicked = ComposeJob_Kick(CJ_SUB, top, subBottom, topInk, bottomInk);
+            PbW2_ComposeMainScreen(top, subBottom, topInk, bottomInk);
             if (subKicked) ComposeJob_Join();
-            else PbW2_ComposeSubScreen(top, bottom, topInk, bottomInk);
-            PbW2_ComposeFinishWide(top, bottom);
+            else PbW2_ComposeSubScreen(top, subBottom, topInk, bottomInk);
+            PbW2_ComposeFinishWide(top, subBottom);
             uint64_t phCompose = svcGetSystemTick();
 #ifdef PBW2_GPU_GEOMETRY
             if (top) gpp_begin_present();
@@ -762,7 +789,8 @@ void GxShim_Present(uint32_t flags) {
                  * pass left the ink and the DS picture in topInk / top
                  * (only for frames with glyph tiles; else no ink). */
                 if (topInk) draw_native_text(GFX_TOP, top, GAME_WIDTH, topInk, true);
-                PbW2_ComposeReleaseGcTop();
+                /* A GPU bottom reads the same set: released after it. */
+                if (!gcBottom) PbW2_ComposeReleaseGcTop();
             } else if (top) {
                 /* Through the configured presentation chain (wide
                  * layout / native / wide sides / centre), for the
@@ -774,7 +802,11 @@ void GxShim_Present(uint32_t flags) {
             }
             s_eyeOverrideActive = false;
             uint64_t phLeftDraw = svcGetSystemTick();
-            {
+            if (gcBottom) {
+                draw_gc_bottom(gcBottom, gcBottomSeq, gcBottomBright);
+                PbW2_GpuComposeNoteBottomShown();
+                PbW2_ComposeReleaseGcTop();
+            } else {
                 if (bottom && wideBottom && (options & DISPLAY_WIDE_FIELD) && !bottomFill) {
                     Present_DrawBottomCached(NULL, 0, NULL);
                     u16 bStride, bWidth;
@@ -1048,8 +1080,59 @@ static struct {
     bool hasInk, reused;
 } s_bottomCache;
 
+/* The GPU-composed bottom (setting gpu_compose_bottom): which of the
+ * two bottom buffers already hold the picture of compositor output seq
+ * (the present shows each game frame about twice). Any other bottom
+ * draw or clear voids it (Present_DrawBottomCached). */
+typedef struct {
+    u16 *buffers[2];
+    u32 seq;
+    u16 bright;
+    bool valid;
+} GcBottomShown;
+static GcBottomShown s_gcBottomShown;
+
+/* As draw_gc_top: 240x320 RGB5A1 in the bottom framebuffer's own
+ * layout, widened to RGB565 per word, then the sub engine's master
+ * brightness with compose's function. The caller checked the
+ * framebuffer is 240x320. */
+static void draw_gc_bottom(const u16 *pic, u32 seq, u16 bright) {
+    GcBottomShown keep = s_gcBottomShown;
+    Present_DrawBottomCached(NULL, 0, NULL); /* the CPU bottom cache no longer describes the buffers */
+    s_gcBottomShown = keep;
+    u16 stride, width;
+    u16 *fb = landscape_fb(GFX_BOTTOM, &stride, &width);
+    if (!fb || stride != 240 || width != 320) {
+        s_gcBottomShown.valid = false;
+        return;
+    }
+    bool same = s_gcBottomShown.valid && s_gcBottomShown.seq == seq && s_gcBottomShown.bright == bright;
+    if (same && (fb == s_gcBottomShown.buffers[0] || fb == s_gcBottomShown.buffers[1])) {
+        /* Already in this buffer and flushed when it was written. */
+        s_bottomCache.reused = true;
+        return;
+    }
+    const u32 *in = (const u32 *)(const void *)pic;
+    u32 *out = (u32 *)(void *)fb;
+    for (unsigned i = 0; i < 240 * 320 / 2; ++i) {
+        u32 w = in[i];
+        out[i] = (w & 0xFFC0FFC0u) | ((w >> 1) & 0x001F001Fu);
+    }
+    PbW2_MasterBright565(fb, 240 * 320, bright);
+    if (same) {
+        s_gcBottomShown.buffers[1] = fb;
+    } else {
+        s_gcBottomShown.valid = true;
+        s_gcBottomShown.seq = seq;
+        s_gcBottomShown.bright = bright;
+        s_gcBottomShown.buffers[0] = fb;
+        s_gcBottomShown.buffers[1] = NULL;
+    }
+}
+
 void Present_DrawBottomCached(const u16 *src, uint32_t options, const u32 *ink) {
     s_bottomCache.reused = false;
+    s_gcBottomShown.valid = false;
     u16 stride, width;
     u16 *fb = src ? landscape_fb(GFX_BOTTOM, &stride, &width) : NULL;
     if (!fb || stride != 240 || width != 320) {
