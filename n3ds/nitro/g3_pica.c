@@ -2719,6 +2719,41 @@ static void gc_draw_window_regions(const GcFrame *frame) {
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 }
 
+/* The brightness effect (setting gpu_compose_bright), after every
+ * layer: the 3D layer's whole-screen quad in a constant colour (white
+ * to brighten, black to darken) mixed in by brightFactor/16 over the
+ * pixels whose stencil bit 0 says their top layer is a target, and,
+ * with windows, whose region enables the effect. compose_engine's
+ * apply_layer_brightness: c + (63 - c) * f / 16 up, c - c * f / 16
+ * down; the GPU does it in 8 bits, at most one level apart per 5-bit
+ * channel (test-g3 "GPU compose brightness"). */
+static void gc_draw_brightness(const GcFrame *frame) {
+    u32 k = (u32)(frame->brightFactor * 255.0f / 16.0f + 0.5f);
+    C3D_BlendingColor((k << 24) | (k << 16) | (k << 8) | k);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_COLOR, GPU_ONE_MINUS_CONSTANT_COLOR, GPU_ZERO, GPU_ONE);
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+    C3D_TexEnvColor(env, frame->layerBright == GC_BRIGHT_UP ? 0xffffffffu : 0xff000000u);
+    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+    if (!frame->windows) {
+        C3D_StencilTest(true, GPU_EQUAL, 1, 0x01, 0);
+        C3D_DrawArrays(GPU_TRIANGLES, (int)frame->count * 6, 6);
+    } else {
+        for (unsigned r = 0; r < 4; ++r) {
+            if (!(frame->regionsUsed & (1u << r)) || !(frame->regionLayers[r] & 0x20)) continue;
+            C3D_StencilTest(true, GPU_EQUAL, (int)((r << 2) | 1), 0x0d, 0);
+            C3D_DrawArrays(GPU_TRIANGLES, (int)frame->count * 6, 6);
+        }
+    }
+    /* C3D_GetTexEnv again marks the stage dirty (see
+     * gc_draw_window_regions). */
+    env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+}
+
 /* gc_emit for a frame with an alpha blend (grok/mega-perf-9) or windows
  * (mega-perf-10). The stencil is the held target's depth/stencil
  * buffer, borrowed: the 3D layer is finished with it by now (its
@@ -2772,6 +2807,7 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
         gc_draw_runs(frame, frame->backCount, frame->count);
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     }
+    if (frame->layerBright) gc_draw_brightness(frame);
     C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
     gc_queue_output(set);
     return true;
@@ -2790,7 +2826,7 @@ static bool gc_emit(const GcFrame *frame) {
     gc_emit_bottom(frame->bottom, set);
     gc_fill_atlas(&frame->atlas, &s_gc.atlas);
     gc_build_vertices(frame);
-    if (frame->blend || frame->windows) return gc_emit_blend(frame, set);
+    if (frame->blend || frame->windows || frame->layerBright) return gc_emit_blend(frame, set);
     C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_COLOR, gc_rgba(frame->backdrop, true), 0);
     C3D_FrameDrawOn(s_gcr.target);
     C3D_SetViewport(0, 0, GCR_FB_W, GCR_FB_H);

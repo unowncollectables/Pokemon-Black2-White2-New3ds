@@ -135,6 +135,21 @@ void PbW2_GpuComposeSetWindows(bool allowed) {
     __atomic_store_n(&PbW2_GcObjWindowSkip, allowed, __ATOMIC_RELAXED);
 }
 
+/* Brightness effects on the GPU pass (setting gpu_compose_bright,
+ * default off): off keeps the effect veto exactly as before. */
+static bool s_brightAllowed;
+void PbW2_GpuComposeSetBright(bool allowed) {
+    if (allowed != __atomic_load_n(&s_brightAllowed, __ATOMIC_RELAXED))
+        Log_Line("GPUC", "GPU compositor effects: %s (setting gpu_compose_bright, SYSTEM tab)",
+                 allowed ? "on (brightness up/down frames compose on the GPU; the CPU keeps the native top for them)"
+                         : "off");
+    __atomic_store_n(&s_brightAllowed, allowed, __ATOMIC_RELAXED);
+}
+
+bool PbW2_GpuComposeBrightAllowed(void) {
+    return __atomic_load_n(&s_brightAllowed, __ATOMIC_RELAXED);
+}
+
 /* BG2/BG3 in this mode is a text BG, or a bitmap BG (modes 3-5 with
  * the colour-mode bit), as ds2d_compose.c's draw_bg_layer tells them
  * apart; false for affine and extended tile BGs. */
@@ -176,6 +191,9 @@ static unsigned classify(const u8 *regs, int is_sub, const u16 *oam, bool *has3d
     /* Alpha: since mega-perf-9 the GPU pass blends one first-target BG
      * over second targets (alpha_plan); the rest stays on the CPU. */
     bool alphaActs = alpha_plan(dc, bldcnt) < 0;
+    /* Brightness: the main engine's GPU pass draws it with the setting
+     * on (PbW2_GpuComposeBuildFrame); the bottom pass never does. */
+    if (brightnessActs && !is_sub && PbW2_GpuComposeBrightAllowed()) brightnessActs = false;
     if (brightnessActs || alphaActs) vetoes |= 1u << VETO_EFFECT;
     u16 bright = reg16(regs, 0x6c);
     if ((bright & 0xc000) && (bright & 31)) vetoes |= 1u << VETO_MASTER_BRIGHT;
@@ -330,8 +348,8 @@ static unsigned window_spans(unsigned a, unsigned b, unsigned limit, short spans
 }
 
 /* The frame's window regions (rectangles + OBJ-window quads). False
- * when a region reaches DS column 0 or 255 and its BG0 bit differs from
- * the outside's: compose samples the wide margins' 3D through the edge
+ * when a region reaches DS column 0 or 255 and its BG0 bit (or, with a
+ * brightness effect, its effect bit) differs from the outside's: compose samples the wide margins' 3D through the edge
  * pixel's window, which the GPU pass does not model. */
 static bool build_windows(GcFrame *frame, const u8 *regs, u32 dc, const GcObjScene *objects) {
     unsigned enabled = (dc >> 13) & 7;
@@ -345,6 +363,9 @@ static bool build_windows(GcFrame *frame, const u8 *regs, u32 dc, const GcObjSce
     frame->regionLayers[3] = inside & 0x3f;
     frame->regionsUsed = 1;
     bool edge = false;
+    /* With a brightness effect the margins also take the edge pixel's
+     * effect bit, which the GPU pass does not model either. */
+    unsigned edgeBits = frame->layerBright ? 0x21 : 0x01;
     /* compose builds an OBJ window from OAM even with OBJs off; the GPU
      * pass needs the readable OBJ scene, so no scene means the CPU. */
     if ((enabled & 4) && !objects) return false;
@@ -354,7 +375,7 @@ static bool build_windows(GcFrame *frame, const u8 *regs, u32 dc, const GcObjSce
         frame->owCount = (unsigned)n;
         frame->regionsUsed |= 2;
         for (int q = 0; q < n; ++q)
-            if (frame->owQuads[q].x <= 0 || frame->owQuads[q].x + 8 > 255) edge = edge || (frame->regionLayers[1] & 1) != (frame->regionLayers[0] & 1);
+            if (frame->owQuads[q].x <= 0 || frame->owQuads[q].x + 8 > 255) edge = edge || (frame->regionLayers[1] & edgeBits) != (frame->regionLayers[0] & edgeBits);
     }
     for (int w = 1; w >= 0; --w) {
         if (!(enabled & (1u << w))) continue;
@@ -373,7 +394,7 @@ static bool build_windows(GcFrame *frame, const u8 *regs, u32 dc, const GcObjSce
                 frame->rects[frame->rectCount].region = (u8)region;
                 ++frame->rectCount;
                 if ((xs[ix][0] == 0 || xs[ix][1] == 256) &&
-                    (frame->regionLayers[region] & 1) != (frame->regionLayers[0] & 1))
+                    (frame->regionLayers[region] & edgeBits) != (frame->regionLayers[0] & edgeBits))
                     edge = true;
             }
     }
@@ -517,6 +538,7 @@ static const GcFrame *build_bottom_frame(void) {
     frame->count = frame->backCount = 0;
     frame->runCount = 0;
     frame->blend = frame->windows = false;
+    frame->layerBright = 0;
     frame->owCount = frame->rectCount = 0;
     frame->bottom = NULL;
     static GcObjScene objects;
@@ -569,6 +591,22 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     frame->runCount = 0;
     frame->eva = frame->evb = 0;
     frame->backdropSecond = frame->bg0Second = 0;
+    /* Brightness (setting gpu_compose_bright; classify vetoes it when
+     * off): compose_engine's layerBrightness terms. The pass keeps "the
+     * pixel's top layer is a target" in the stencil, as alpha keeps
+     * "is a second target", and brightens or darkens those pixels last. */
+    unsigned effect = bldcnt & REG_G2_BLDCNT_EFFECT_MASK, factor = reg16(regs, 0x54) & 31;
+    frame->layerBright = 0;
+    frame->brightFactor = 0;
+    if ((effect == REG_G2_BLDCNT_EFFECT_INCREASE || effect == REG_G2_BLDCNT_EFFECT_DECREASE) && (bldcnt & 0x3f) &&
+        factor) {
+        if (!PbW2_PicaGcCanBlend()) return build_fail(WHY_BLEND);
+        frame->layerBright = effect == REG_G2_BLDCNT_EFFECT_INCREASE ? GC_BRIGHT_UP : GC_BRIGHT_DOWN;
+        frame->brightFactor = (u8)(factor > 16 ? 16 : factor);
+        second = bldcnt & 0x3f;
+        frame->backdropSecond = (second >> 5) & 1;
+        frame->bg0Second = second & 1;
+    }
     if (frame->blend) {
         u16 alpha = reg16(regs, 0x52);
         unsigned eva = alpha & 31, evb = (alpha >> 8) & 31;
@@ -587,6 +625,10 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
      * stayed on the CPU (cpu because: sharp-text), which in battle
      * was nearly every frame. */
     frame->text = atlas->text;
+    /* The present stamps sharp glyphs over the finished picture without
+     * the effect: a brightened BG keeps such frames on the CPU (whose
+     * native text is off under the effect). */
+    if (frame->text && frame->layerBright && (second & 0x1e)) return build_fail(WHY_EFFECT);
     const u16 *palette = (const u16 *)PbW2_VramMap((void *)HW_BG_PLTT);
     u16 c = palette[0];
     frame->backdrop = (u16)(((c & 31) << 11) | (((c >> 5) & 31) << 6) | ((c >> 10) & 31));

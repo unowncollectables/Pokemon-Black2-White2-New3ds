@@ -238,6 +238,7 @@ static const RowDef s_systemRows[] = {
     { "GPU compositor (exp.)", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
     { "GPU compose windows (exp.)", "gpu_compose_windows", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose frames that use windows (spotlights, menus, OBJ windows) on the GPU." },
     { "GPU compose bottom (exp.)", "gpu_compose_bottom", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also draw the bottom screen (C-Gear) on the GPU when Bottom fill and Sharp scaling are on. Same picture." },
+    { "GPU compose effects (exp.)", "gpu_compose_bright", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose brightness effects (the battle's dimming during move animations, field fades) on the GPU, and keep the sharp widescreen picture while they run." },
     { "Readback split (exp.)", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
@@ -410,6 +411,7 @@ static void apply_display(void) {
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 0));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 0));
     PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", false));
+    PbW2_GpuComposeSetBright(PbW2_ConfigGetBool("gpu_compose_bright", false));
     PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", true));
     Audio_SetDspLimiter(PbW2_ConfigGetBool("audio_dsp_limiter", false));
     WaveOut_SetLoudness(PbW2_ConfigGetInt("audio_loudness", 0));
