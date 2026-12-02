@@ -15,7 +15,7 @@ struct Worker {
 };
 
 /* Main is one thread. The rest of the budget is for workers. */
-#define PBW2_WORKER_MAX 8
+#define PBW2_WORKER_MAX 10
 
 /* Per-worker join budget at shutdown. Every worker loop is built to
  * notice the run flag within ~50 ms (the slowest idle wait in the
