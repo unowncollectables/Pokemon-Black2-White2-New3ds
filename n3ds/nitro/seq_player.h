@@ -16,6 +16,9 @@ uint16_t SeqPlayer_ReadTracks(struct NNSSndHandle *handle, struct SNDTrackInfo *
  * stall cannot starve the music. */
 void SeqPlayer_Init(void);
 void SeqPlayer_Tick(void);
+/* One driver tick (~5.21 ms) regardless of wall time: the CPU mixer's
+ * clock (audio.c), so the sequence moves with the mixed output. */
+void SeqPlayer_TickDriver(void);
 /* True once the core-2 audio thread has started: the game-thread
  * NNS_SndMain stops ticking and the audio thread owns SeqPlayer_Tick.
  * False (the default) keeps the game-thread tick, so sequences still

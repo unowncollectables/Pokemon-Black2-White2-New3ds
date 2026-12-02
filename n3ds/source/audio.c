@@ -19,6 +19,13 @@
 #include <string.h>
 
 enum { STREAM_CHANNEL = 0, BUFFER_COUNT = 3, BUFFER_FRAMES = 2048 };
+/* CPU mixer output (setting audio_mixer): NDSP 23, the last channel,
+ * which the mixer mode leaves free (no voice uses NDSP then). One
+ * buffer per driver tick, 170 or 171 frames (174592 / 1024 = 170.5 at
+ * 32728.5 Hz, the DS mixer rate and NDSP's own). MIX_LEAD_DEFAULT
+ * ticks are kept queued: ~31 ms ahead, so a 25 ms audio-thread stall
+ * still plays through. */
+enum { MIX_CHANNEL = 23, MIX_BUFFERS = 24, MIX_FRAMES_MAX = 171, MIX_LEAD_DEFAULT = 6 };
 typedef enum { STREAM_IDLE, STREAM_START, STREAM_STOP } StreamCommand;
 
 static struct {
@@ -31,6 +38,9 @@ static struct {
 
 static bool s_ndsp;
 static s16 *s_pcm;
+static s16 *s_mixPcm;
+static bool s_mixer;
+static unsigned s_mixLead = MIX_LEAD_DEFAULT;
 /* NNS_SndSetMonoFlag / NNS_SndSetMasterVolume (were link stubs that did
  * nothing): the game's Options "Sound: Mono" and its mute/unmute calls
  * now reach NDSP. Remembered so a call made before ndspInit applies. */
@@ -114,6 +124,57 @@ static void set_mix(float volume) {
 
 static u64 monotonic_ms(void) {
     return svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000u);
+}
+
+/* The CPU mixer's clock: keep s_mixLead driver ticks queued, running
+ * the sequencer one driver tick before mixing each block, so the
+ * music advances in exact output time. An empty queue after the start
+ * is an underrun (a gap the listener hears); it is counted and
+ * logged with the mix peak every 10 s. */
+static void mix_pump(void) {
+    static ndspWaveBuf buffers[MIX_BUFFERS];
+    static unsigned next, ticks, underruns, blocks;
+    static bool started;
+    static u64 windowStart;
+    static u64 mixTicksMax;
+    unsigned queued = 0;
+    for (unsigned i = 0; i < MIX_BUFFERS; ++i)
+        if (buffers[i].status == NDSP_WBUF_QUEUED || buffers[i].status == NDSP_WBUF_PLAYING) ++queued;
+    if (started && !queued) ++underruns;
+    while (queued < s_mixLead) {
+        ndspWaveBuf *buf = &buffers[next];
+        if (buf->status == NDSP_WBUF_QUEUED || buf->status == NDSP_WBUF_PLAYING) break;
+        unsigned frames = 170 + (ticks++ & 1);
+        s16 *samples = s_mixPcm + next * MIX_FRAMES_MAX * 2;
+        u64 begin = svcGetSystemTick();
+        SeqPlayer_TickDriver();
+        WaveOut_SoftMixRender(samples, frames);
+        u64 spent = svcGetSystemTick() - begin;
+        if (spent > mixTicksMax) mixTicksMax = spent;
+        memset(buf, 0, sizeof *buf);
+        buf->data_pcm16 = samples;
+        buf->nsamples = frames;
+        DSP_FlushDataCache(samples, frames * 2 * sizeof *samples);
+        ndspChnWaveBufAdd(MIX_CHANNEL, buf);
+        next = (next + 1) % MIX_BUFFERS;
+        ++queued;
+        ++blocks;
+        started = true;
+    }
+    u64 now = svcGetSystemTick();
+    if (!windowStart) windowStart = now;
+    if (now - windowStart >= 10ull * SYSCLOCK_ARM11) {
+        int peak;
+        unsigned clipped, voices;
+        WaveOut_SoftMixStats(&peak, &clipped, &voices);
+        Log_Line("AUDIO", "mixer 10s: peak %d of 32767, clamped samples %u, voices max %u, underruns %u, "
+                 "blocks %u, slowest block %llu us",
+                 peak, clipped, voices, underruns, blocks,
+                 (unsigned long long)(mixTicksMax * 1000000ull / SYSCLOCK_ARM11));
+        windowStart = now;
+        underruns = blocks = 0;
+        mixTicksMax = 0;
+    }
 }
 
 static void Audio_Thread(void *arg) {
@@ -216,7 +277,8 @@ static void Audio_Thread(void *arg) {
         LightLock_Lock(&s_request.lock);
         if (s_request.command == STREAM_IDLE) s_request.positionMs = pos;
         LightLock_Unlock(&s_request.lock);
-        SeqPlayer_Tick();
+        if (s_mixer) mix_pump();
+        else SeqPlayer_Tick();
         /* Keep the worker on a 5 ms clock even when refilling takes time. */
         u64 tick = svcGetSystemTick();
         if (tick < nextUpdate) {
@@ -229,6 +291,7 @@ static void Audio_Thread(void *arg) {
     }
 
     ndspChnWaveBufClear(STREAM_CHANNEL);
+    if (s_mixer) ndspChnWaveBufClear(MIX_CHANNEL);
     StrmPcm_Close(stream);
 }
 
@@ -257,6 +320,28 @@ void Audio_Start(void) {
         Audio_NdspExit();
         return;
     }
+    /* Setting audio_mixer (SYSTEM, default off), read once here. */
+    s_mixer = PbW2_ConfigGetBool("audio_mixer", false);
+    if (s_mixer) {
+        s_mixPcm = linearAlloc(MIX_BUFFERS * MIX_FRAMES_MAX * 2 * sizeof *s_mixPcm);
+        if (!s_mixPcm) {
+            Log_Error("AUDIO", "could not allocate mixer buffers; one NDSP channel per voice");
+            s_mixer = false;
+        }
+    }
+    if (s_mixer) {
+        int lead = PbW2_ConfigGetInt("audio_mix_lead", MIX_LEAD_DEFAULT);
+        s_mixLead = lead < 2 ? 2 : lead > MIX_BUFFERS - 2 ? MIX_BUFFERS - 2 : (unsigned)lead;
+        ndspChnReset(MIX_CHANNEL);
+        ndspChnSetFormat(MIX_CHANNEL, NDSP_FORMAT_STEREO_PCM16);
+        ndspChnSetInterp(MIX_CHANNEL, NDSP_INTERP_NONE);
+        ndspChnSetRate(MIX_CHANNEL, 33513982.0f / 1024.0f);
+        float mix[12] = {1.0f, 1.0f};
+        ndspChnSetMix(MIX_CHANNEL, mix);
+        Log_Line("AUDIO", "CPU mixer on: DS sound chip math at 32728 Hz, sequencer on the driver tick, "
+                 "%u ticks queued (setting audio_mixer)", s_mixLead);
+    }
+    WaveOut_SetSoftMix(s_mixer);
     WaveOut_Init();
     ndspSetOutputMode(s_mono ? NDSP_OUTPUT_MONO : NDSP_OUTPUT_STEREO);
     s_dspLimiter = PbW2_ConfigGetBool("audio_dsp_limiter", false);
@@ -265,6 +350,13 @@ void Audio_Start(void) {
     LightLock_Init(&s_request.lock);
     s_request.ready = Workers_Start("audio", Audio_Thread, 0x20, 2, NULL);
     if (s_request.ready) SeqPlayer_SetAudioThreadTick(true);
+    else if (s_mixer) {
+        /* Nothing would pump the mixer, so voices would never finish
+         * and the game would wait on its cries: fall back to NDSP. */
+        Log_Error("AUDIO", "audio worker did not start; CPU mixer off, one NDSP channel per voice");
+        s_mixer = false;
+        WaveOut_SetSoftMix(false);
+    }
 #endif
 }
 
@@ -275,6 +367,8 @@ void Audio_NdspExit(void) {
         WaveOut_Shutdown();
         if (s_pcm) linearFree(s_pcm);
         s_pcm = NULL;
+        if (s_mixPcm) linearFree(s_mixPcm);
+        s_mixPcm = NULL;
         s_ndsp = false;
         s_request.ready = false;
         /* Hand the sequence tick back to the game thread, so music

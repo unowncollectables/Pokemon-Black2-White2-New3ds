@@ -151,11 +151,80 @@ static const char *check_arena(void) {
     return NULL;
 }
 
+/* audio_mixer: the DS channel math on the CPU (wave_out.c SoftVoice). */
+static const char *check_soft_mix(void) {
+    static s16 out[2 * 512];
+    static s16 flat[64], ramp[64], loud[64];
+    static s8 flat8[64];
+    for (int i = 0; i < 64; ++i) {
+        flat[i] = 16384;
+        ramp[i] = (s16)(i * 100);
+        loud[i] = 32767;
+        flat8[i] = 64;
+    }
+    int peak;
+    unsigned clipped, voices;
+    WaveOut_SetSoftMix(true);
+    unsigned queued = s_count;
+    NNSSndWaveOutHandle wave = NNS_SndWaveOutAllocChannel(3);
+    /* 32728 Hz is one source sample per output sample (period 512). */
+    if (!NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM16, flat, FALSE, 0, 64, 32728, 127, 32768, 64))
+        return "mixer accepts a voice";
+    if (s_count != queued) return "mixer voices never touch NDSP";
+    WaveOut_SoftMixRender(out, 8);
+    if (out[0] != 8192 || out[1] != 8192 || out[14] != 8192) return "mixer: centred full volume is half level per side";
+    NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM8, flat8, FALSE, 0, 64, 32728, 127, 32768, 64);
+    WaveOut_SoftMixRender(out, 4);
+    if (out[0] != 8192 || out[7] != 8192) return "mixer: PCM8 counts as << 8";
+    /* Half rate: each sample held for two outputs, nearest sample. */
+    NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM16, ramp, FALSE, 0, 64, 16364, 127, 32768, 0);
+    WaveOut_SoftMixRender(out, 8);
+    if (out[0] != 0 || out[2] != 0 || out[4] != 100 || out[6] != 100 || out[12] != 300 || out[1] != 0)
+        return "mixer: half-rate stepping, hard left";
+    /* Far above 48 kHz: no cap, no decimation, four samples per output. */
+    NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM16, ramp, FALSE, 0, 64, 32728, 127, 131072, 0);
+    WaveOut_SoftMixRender(out, 4);
+    if (out[0] != 0 || out[2] != 400 || out[4] != 800) return "mixer: 4x rate skips samples like the DS";
+    /* One-shot end and loop wrap. */
+    NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM16, ramp, FALSE, 0, 64, 32728, 127, 32768, 0);
+    WaveOut_SoftMixRender(out, 100);
+    if (NNS_SndWaveOutIsPlaying(wave) || out[2 * 70] != 0) return "mixer: one-shot ends";
+    NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM16, ramp, TRUE, 60, 64, 32728, 127, 32768, 0);
+    WaveOut_SoftMixRender(out, 100);
+    if (!NNS_SndWaveOutIsPlaying(wave) || out[2 * 63] != 6300 || out[2 * 64] != 6000 || out[2 * 68] != 6000)
+        return "mixer: loop wraps to its start";
+    NNS_SndWaveOutStop(wave);
+    if (NNS_SndWaveOutIsPlaying(wave)) return "mixer: stop";
+    /* Sequence volume with the 1/16 data shift. */
+    NNSSndWaveOutHandle seq = WaveOut_AllocSequenceChannel(4);
+    NNS_SndWaveOutStart(seq, NNS_SND_WAVE_FORMAT_PCM16, flat, TRUE, 0, 64, 32728, 0x37f, 32768, 64);
+    WaveOut_SoftMixRender(out, 4);
+    if (out[0] != 512 || out[1] != 512) return "mixer: volume shift divides by 16";
+    NNS_SndWaveOutFreeChannel(seq);
+    /* Overs clamp to 16 bits, as the DS output stage does. */
+    NNSSndWaveOutHandle extra[3];
+    NNS_SndWaveOutStart(wave, NNS_SND_WAVE_FORMAT_PCM16, loud, TRUE, 0, 64, 32728, 127, 32768, 0);
+    for (int i = 0; i < 3; ++i) {
+        extra[i] = WaveOut_AllocSequenceChannel(5 + i);
+        NNS_SndWaveOutStart(extra[i], NNS_SND_WAVE_FORMAT_PCM16, loud, TRUE, 0, 64, 32728, 127, 32768, 0);
+    }
+    WaveOut_SoftMixStats(&peak, &clipped, &voices);
+    WaveOut_SoftMixRender(out, 4);
+    WaveOut_SoftMixStats(&peak, &clipped, &voices);
+    if (out[0] != 32767 || out[1] != 0 || clipped != 4 || voices != 4 || peak < 4 * 32767)
+        return "mixer: clamp and stats";
+    for (int i = 0; i < 3; ++i) NNS_SndWaveOutFreeChannel(extra[i]);
+    NNS_SndWaveOutFreeChannel(wave);
+    WaveOut_SetSoftMix(false);
+    return NULL;
+}
+
 int main(void) {
     archiveMountSdmc();
     const char *failure = check_arena(); /* first: check_waves leaves voices allocated */
     WaveOut_Init();
     if (!failure) failure = check_waves();
+    if (!failure) failure = check_soft_mix();
     FILE *out = fopen("sdmc:/wave-out-test.txt", "w");
     if (out) {
         fprintf(out, "%s\n", failure ? failure : "PASS");

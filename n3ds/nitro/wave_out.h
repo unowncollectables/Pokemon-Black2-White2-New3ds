@@ -23,6 +23,16 @@ struct NNSSndWaveOut *WaveOut_AllocSequenceOverflowChannel(int overflow);
 void WaveOut_SetPan(struct NNSSndWaveOut *handle, int pan);
 /* Setting audio_low_notes: lowest playback rate 256 Hz instead of 4 kHz. */
 void PbW2_WaveOutSetLowNotes(_Bool on);
+/* Setting audio_mixer: mix every voice on the CPU with the DS sound
+ * chip's math instead of one NDSP channel per voice. Set before the
+ * first wave starts (audio start); it does not change while running. */
+void WaveOut_SetSoftMix(_Bool on);
+_Bool WaveOut_SoftMixOn(void);
+/* Mix `frames` (<= 512) stereo PCM16 frames at 32728.5 Hz. */
+void WaveOut_SoftMixRender(short *out, unsigned frames);
+/* Peak |sample| before the clamp, clamped samples and most voices
+ * sounding at once since the last call; resets them. */
+void WaveOut_SoftMixStats(int *peak, unsigned *clipped, unsigned *voicesMax);
 #endif
 
 #endif
