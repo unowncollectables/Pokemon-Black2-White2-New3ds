@@ -109,6 +109,52 @@ static bool wave_pending(const ndspWaveBuf *buf);
  * zero-initialized LightLock is unlocked, so this needs no init hook. */
 static LightLock s_waveLock;
 
+/* CPU mixer (setting audio_mixer, SYSTEM, default off; read at audio
+ * start). On: no voice touches NDSP. Each voice is stepped the way
+ * the DS sound chip steps a channel, and WaveOut_SoftMixRender sums
+ * them into one stereo stream that audio.c queues on its own NDSP
+ * channel. That removes the 48 kHz cap and its decimation (the DS has
+ * no cap: a 93.5 kHz note just skips samples), the 4 kHz floor, and
+ * lets audio.c run the sequencer on the driver's own tick between
+ * mixed blocks, so notes start at their DS moment.
+ *
+ * DS channel math (GBATEK, melonDS; the SoulSilver port's sas mixer):
+ * the timer counts at 16756991 Hz from 0x10000 - period, one source
+ * sample per period; the mixer runs at 33513982 / 1024 = 32728.5 Hz,
+ * the NDSP rate, so each output sample is 512 timer ticks. Nearest
+ * sample, no interpolation. A channel adds sample * volume (127 = 128)
+ * >> shift (1, 2, 4, 16) * (128 - pan | pan) / 128, PCM8 counted as
+ * << 8, and the sum is clamped to 16 bits. Here: factor
+ * F = (16 / divisor) * volume * (128 - pan), mix += sample * F >> 10,
+ * output = mix >> 8, which is that same product. */
+typedef struct {
+    const u8 *pcm;
+    u32 samples, loopStart;
+    u32 pos, frac, period;
+    int left, right; /* F for each side */
+    bool on, looping, pcm8;
+} SoftVoice;
+static SoftVoice s_soft[WAVE_HOST_CHANNELS];
+static bool s_softMix;
+static int s_softPeak;
+static unsigned s_softClipped, s_softVoicesMax;
+
+void WaveOut_SetSoftMix(bool on) {
+    s_softMix = on;
+}
+
+bool WaveOut_SoftMixOn(void) {
+    return s_softMix;
+}
+
+/* The DS timer period for a raw playback rate, in 16756991 Hz ticks. */
+static u32 soft_period(float rawRate) {
+    float period = 16756991.0f / rawRate + 0.5f;
+    if (period < 16.0f) return 16;
+    if (period > 65535.0f) return 65535;
+    return (u32)period;
+}
+
 void WaveOut_Init(void) {
     LightLock_Lock(&s_waveLock);
     if (!s_arena) {
@@ -162,7 +208,7 @@ static void *wave_buffer(unsigned slot, unsigned bytes) {
             /* Reclaim every arena block the DSP has finished reading. */
             for (unsigned i = 0; i < WAVE_HOST_CHANNELS; ++i) {
                 if (i == slot || !s_blockSize[i]) continue;
-                if (wave_pending(&s_channels[i].buf) || wave_pending(&s_channels[i].loopBuf)) continue;
+                if (s_soft[i].on || wave_pending(&s_channels[i].buf) || wave_pending(&s_channels[i].loopBuf)) continue;
                 wave_release(i);
                 ++s_reclaims;
             }
@@ -266,6 +312,13 @@ static void wave_set_mix(struct NNSSndWaveOut *waveOut) {
     /* The DS treats the maximum volume and pan values as 128. */
     if (volume == 127) volume = 128;
     unsigned pan = waveOut->pan == 127 ? 128 : waveOut->pan;
+    if (s_softMix) {
+        SoftVoice *voice = &s_soft[waveOut->dsCh];
+        int factor = (int)(16 / divisor * volume);
+        voice->left = factor * (int)(128 - pan);
+        voice->right = factor * (int)pan;
+        return;
+    }
     float gain = (float)volume / (128 * 128 * divisor);
     float mix[12] = {gain * (128 - pan), gain * pan};
     ndspChnSetMix(waveOut->ndspCh, mix);
@@ -305,6 +358,17 @@ static void decode_ima(s16 *pcm, const u8 *data, unsigned samples) {
 
 static bool wave_pending(const ndspWaveBuf *buf) {
     return buf->status == NDSP_WBUF_QUEUED || buf->status == NDSP_WBUF_PLAYING;
+}
+
+/* Whether this voice is still sounding, on either path. */
+static bool voice_pending(const struct NNSSndWaveOut *waveOut) {
+    if (s_softMix) return s_soft[waveOut->dsCh].on;
+    return wave_pending(&waveOut->buf) || wave_pending(&waveOut->loopBuf);
+}
+
+static void voice_clear(struct NNSSndWaveOut *waveOut) {
+    if (s_softMix) s_soft[waveOut->dsCh].on = false;
+    else ndspChnWaveBufClear(waveOut->ndspCh);
 }
 
 /* `channel` is a host voice slot (see the dsCh field comment):
@@ -399,7 +463,7 @@ void NNS_SndWaveOutFreeChannel(NNSSndWaveOutHandle handle) {
     if (!waveOut) return;
     if (!waveOut->sequenceNote) Log_Line("AUDIO", "WaveOutFreeChannel ch=%d", waveOut->dsCh);
     LightLock_Lock(&s_waveLock);
-    if (waveOut->active) ndspChnWaveBufClear(waveOut->ndspCh);
+    if (waveOut->active) voice_clear(waveOut);
     waveOut->active = FALSE;
     waveOut->inUse = FALSE;
     LightLock_Unlock(&s_waveLock);
@@ -444,7 +508,7 @@ BOOL NNS_SndWaveOutStart(NNSSndWaveOutHandle handle, NNSSndWaveFormat format, co
     }
     /* Clear this voice before its buffer can move: the old code cleared
      * it here too, just before overwriting the same buffer. */
-    if (waveOut->active) ndspChnWaveBufClear(waveOut->ndspCh);
+    if (waveOut->active) voice_clear(waveOut);
     void **pcm = &s_pcm[waveOut->dsCh];
     /* +3: the loop realignment below shifts the sustain up to 3 bytes. */
     if (!wave_buffer((unsigned)waveOut->dsCh, (unsigned)samples * sampleBytes + 3)) {
@@ -456,6 +520,33 @@ BOOL NNS_SndWaveOutStart(NNSSndWaveOutHandle handle, NNSSndWaveFormat format, co
     if (adpcm) decode_ima(*pcm, data, samples);
     else memcpy(*pcm, data, bytes);
     float rawRate = wave_raw_rate(rate, speed);
+    if (s_softMix) {
+        SoftVoice *voice = &s_soft[waveOut->dsCh];
+        waveOut->sampleRate = rate;
+        waveOut->speed = speed;
+        waveOut->decim = 1;
+        if (!waveOut->sequenceNote) volume = volume < 0 ? 0 : volume > 127 ? 127 : volume;
+        waveOut->volume = volume & 0x37f;
+        waveOut->pan = pan < 0 ? 0 : pan > 127 ? 127 : pan;
+        voice->pcm = *pcm;
+        voice->samples = (u32)samples;
+        voice->loopStart = (u32)loopStart;
+        voice->looping = loop;
+        voice->pcm8 = sampleBytes == 1;
+        voice->pos = 0;
+        voice->frac = 0;
+        voice->period = soft_period(rawRate);
+        wave_set_mix(waveOut);
+        voice->on = true;
+        waveOut->active = TRUE;
+        if (!waveOut->sequenceNote) {
+            waveOut->startTick = svcGetSystemTick();
+            Log_Line("AUDIO", "WaveOutStart slot=%d mixed at %.0f Hz, %d samples", waveOut->dsCh, (double)rawRate,
+                     samples);
+        }
+        LightLock_Unlock(&s_waveLock);
+        return TRUE;
+    }
     unsigned decim = 1;
     while (rawRate / (float)decim > 48000.0f && decim < (1u << 30)) decim *= 2;
     if (decim > 1) {
@@ -533,7 +624,7 @@ BOOL NNS_SndWaveOutIsPlaying(NNSSndWaveOutHandle handle) {
         LightLock_Unlock(&s_waveLock);
         return FALSE;
     }
-    playing = wave_pending(&waveOut->buf) || wave_pending(&waveOut->loopBuf);
+    playing = voice_pending(waveOut);
     if (!playing) {
         if (!waveOut->sequenceNote) {
             Log_Line("AUDIO", "WaveOutIsPlaying ch=%d ended status=%d samplePos=%lu after %llu ms", waveOut->dsCh,
@@ -555,7 +646,7 @@ void NNS_SndWaveOutStop(NNSSndWaveOutHandle handle) {
                  (unsigned long long)((svcGetSystemTick() - waveOut->startTick) / (SYSCLOCK_ARM11 / 1000)));
     }
     LightLock_Lock(&s_waveLock);
-    if (waveOut->active) ndspChnWaveBufClear(waveOut->ndspCh);
+    if (waveOut->active) voice_clear(waveOut);
     waveOut->active = FALSE;
     LightLock_Unlock(&s_waveLock);
 }
@@ -574,10 +665,10 @@ void NNS_SndWaveOutWaitForChannelStop(NNSSndWaveOutHandle handle) {
         LightLock_Unlock(&s_waveLock);
         return;
     }
-    ndspChnWaveBufClear(waveOut->ndspCh);
+    voice_clear(waveOut);
     LightLock_Unlock(&s_waveLock);
     for (i = 0; i < 200; ++i) {
-        if (!wave_pending(&waveOut->buf) && !wave_pending(&waveOut->loopBuf)) break;
+        if (!voice_pending(waveOut)) break;
         svcSleepThread(1000000LL);
     }
     LightLock_Lock(&s_waveLock);
@@ -619,6 +710,11 @@ void NNS_SndWaveOutSetSpeed(NNSSndWaveOutHandle handle, int speed) {
         return;
     }
     waveOut->speed = speed;
+    if (s_softMix) {
+        s_soft[waveOut->dsCh].period = soft_period(wave_raw_rate(waveOut->sampleRate, speed));
+        LightLock_Unlock(&s_waveLock);
+        return;
+    }
     /* Same rule as Start: the raw rate divided by this channel's
      * decimation factor (the buffer was downsampled at Start, so a bend
      * that pushes the raw rate over 48 kHz must not re-clamp to 48 kHz
@@ -628,6 +724,70 @@ void NNS_SndWaveOutSetSpeed(NNSSndWaveOutHandle handle, int speed) {
     if (playRate < wave_rate_floor()) playRate = wave_rate_floor();
     ndspChnSetRate(waveOut->ndspCh, playRate);
     LightLock_Unlock(&s_waveLock);
+}
+
+/* Mix every sounding voice into `frames` stereo PCM16 frames at the
+ * DS mixer rate (see SoftVoice). Called from the audio thread. */
+void WaveOut_SoftMixRender(short *out, unsigned frames) {
+    static int mix[2 * 512];
+    unsigned voices = 0;
+    if (frames > 512) frames = 512;
+    memset(mix, 0, frames * 2 * sizeof *mix);
+    LightLock_Lock(&s_waveLock);
+    for (unsigned v = 0; v < WAVE_HOST_CHANNELS; ++v) {
+        SoftVoice *voice = &s_soft[v];
+        if (!voice->on) continue;
+        ++voices;
+        const s16 *pcm16 = (const s16 *)voice->pcm;
+        const s8 *pcm8 = (const s8 *)voice->pcm;
+        u32 pos = voice->pos, frac = voice->frac;
+        const u32 period = voice->period, end = voice->samples;
+        const int left = voice->left, right = voice->right;
+        for (unsigned i = 0; i < frames; ++i) {
+            int sample = voice->pcm8 ? pcm8[pos] * 256 : pcm16[pos];
+            /* F reaches 2^18 and a sample 2^15, so the product needs 64 bits. */
+            mix[2 * i] += (int)(((s64)sample * left) >> 10);
+            mix[2 * i + 1] += (int)(((s64)sample * right) >> 10);
+            frac += 512;
+            while (frac >= period) {
+                frac -= period;
+                if (++pos >= end) {
+                    if (!voice->looping || voice->loopStart >= end) {
+                        voice->on = false;
+                        break;
+                    }
+                    pos = voice->loopStart;
+                }
+            }
+            if (!voice->on) break;
+        }
+        voice->pos = pos;
+        voice->frac = frac;
+    }
+    LightLock_Unlock(&s_waveLock);
+    if (voices > s_softVoicesMax) s_softVoicesMax = voices;
+    for (unsigned i = 0; i < frames * 2; ++i) {
+        int sample = mix[i] >> 8;
+        int magnitude = sample < 0 ? -sample : sample;
+        if (magnitude > s_softPeak) s_softPeak = magnitude;
+        if (sample > 32767) {
+            sample = 32767;
+            ++s_softClipped;
+        } else if (sample < -32768) {
+            sample = -32768;
+            ++s_softClipped;
+        }
+        out[i] = (s16)sample;
+    }
+}
+
+void WaveOut_SoftMixStats(int *peak, unsigned *clipped, unsigned *voicesMax) {
+    *peak = s_softPeak;
+    *clipped = s_softClipped;
+    *voicesMax = s_softVoicesMax;
+    s_softPeak = 0;
+    s_softClipped = 0;
+    s_softVoicesMax = 0;
 }
 
 #endif
