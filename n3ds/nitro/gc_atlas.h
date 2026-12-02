@@ -161,6 +161,13 @@ typedef struct GcFrame {
         short x0, y0, x1, y1; /* DS pixels, end exclusive */
         u8 region;
     } rects[8];
+    /* The bottom screen (setting gpu_compose_bottom): the sub engine's
+     * frame, built with this one when it is in the bottom subset (no
+     * 3D, windows or acting effects), drawn by the same pass at 5/4
+     * over the whole 320x240 bottom LCD and presented beside this
+     * frame's top picture. NULL = the bottom stays on the CPU. Only
+     * quads, count, backdrop and bright are used. */
+    const struct GcFrame *bottom;
 } GcFrame;
 
 /* g3_pica.c: whether the GPU pass can draw a blended frame (its

@@ -233,6 +233,10 @@ uint16_t PbW2_GcBright(int set);
 /* Whether the set's frame shows sharp-text glyph tiles (GcFrame.text):
  * the present then stamps the native glyphs over the picture. */
 bool PbW2_GcText(int set);
+/* The set's bottom-screen picture (GcFrame.bottom), 240x320 RGB5A1 in
+ * bottom-framebuffer layout, and its MASTER_BRIGHT; NULL when the set
+ * has none. Read between Acquire and Release, like the top. */
+const uint16_t *PbW2_GcBottom(int set, uint16_t *bright);
 void PbW2_GcRelease(void);
 void PbW2_GcCounters(unsigned *emitted, unsigned *fenced, unsigned *recomposed, unsigned *refused);
 

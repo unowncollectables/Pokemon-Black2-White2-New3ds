@@ -48,6 +48,16 @@ const u16 *PbW2_ComposeGcTop(u32 *seq);
 u16 PbW2_ComposeGcTopBright(void);
 void PbW2_MasterBright565(u16 *fb, unsigned pixels, u16 reg);
 void PbW2_ComposeReleaseGcTop(void);
+/* The bottom screen (setting gpu_compose_bottom). Present thread,
+ * after Begin and before the engine composes: takes the GPU-composed
+ * top now (as ComposeMainScreen would, flat with the main engine on
+ * top), so the present knows before it kicks the sub engine's compose
+ * whether the taken frame carries the bottom picture. ComposeGcBottom
+ * returns that picture (240x320 RGB5A1 in bottom-framebuffer layout)
+ * and its MASTER_BRIGHT, or NULL; held with the top until
+ * PbW2_ComposeReleaseGcTop. */
+void PbW2_ComposeTakeGcTop(void);
+const u16 *PbW2_ComposeGcBottom(u16 *bright);
 /* Snapshot of the inputs to the main engine's wide-extension gate
  * from its most recent compose, kept only for present's
  * variant-change logging: the five extend terms (published wide,

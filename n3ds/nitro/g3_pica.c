@@ -1884,6 +1884,11 @@ static struct {
         uint32_t seq;
         u16 bright; /* the frame's MASTER_BRIGHT, for the present */
         bool text;  /* the frame shows sharp-text glyph tiles */
+        /* The bottom screen (GcFrame.bottom): 240x320 RGB5A1 in
+         * bottom-framebuffer layout, written by the same frame. */
+        u16 *bottomOut;
+        bool hasBottom;
+        u16 bottomBright;
     } set[GCR_SETS];
     int queued;  /* set riding in the open or last unfenced frame */
     int reading; /* set the present thread is reading */
@@ -1892,6 +1897,19 @@ static struct {
     bool lastFinishGc;
     unsigned emitted, fenced, recomposed, refused;
 } s_gcr = { .queued = -1, .reading = -1, .claimed = -1 };
+
+/* The bottom screen's pass (setting gpu_compose_bottom): its own atlas
+ * and vertices (the top pass's are still queued when it is built) and
+ * a 240x320 target in the bottom LCD's rotated layout. Allocated on
+ * first use behind its own budget gate; game thread only. */
+enum { GCB_FB_H = 320 };
+static struct {
+    int ready; /* 0 not tried, 1 allocated, -1 declined or failed */
+    C3D_Tex atlas;
+    bool atlasInit;
+    float *verts;
+    C3D_RenderTarget *target;
+} s_gcb;
 
 static C3D_RenderTarget *gc_held_target(void) {
     return s_gcr.heldTarget;
@@ -1926,6 +1944,20 @@ static void gc_core_free(void) {
     s_gc.init = false;
 }
 
+static void gcb_free(bool deleteTarget) {
+    for (unsigned i = 0; i < GCR_SETS; ++i) {
+        if (s_gcr.set[i].bottomOut) linearFree(s_gcr.set[i].bottomOut);
+        s_gcr.set[i].bottomOut = NULL;
+        s_gcr.set[i].hasBottom = false;
+    }
+    if (s_gcb.target && deleteTarget) C3D_RenderTargetDelete(s_gcb.target);
+    s_gcb.target = NULL;
+    if (s_gcb.atlasInit) C3D_TexDelete(&s_gcb.atlas);
+    s_gcb.atlasInit = false;
+    if (s_gcb.verts) linearFree(s_gcb.verts);
+    s_gcb.verts = NULL;
+}
+
 static void gc_pass_free(bool deleteTarget) {
     if (s_gc.target && deleteTarget) C3D_RenderTargetDelete(s_gc.target);
     s_gc.target = NULL;
@@ -1943,6 +1975,8 @@ static void gc_pass_free(bool deleteTarget) {
     s_gcr.target = NULL;
     s_gcr.queued = -1;
     if (s_gcr.ready == 1) s_gcr.ready = 0;
+    gcb_free(deleteTarget);
+    if (s_gcb.ready == 1) s_gcb.ready = 0;
     gc_core_free();
 }
 
@@ -1988,7 +2022,7 @@ static u32 gc_rgba(u16 c, bool opaque) {
  * order (t = row / 256, rows downward), stored in the tile layout
  * PbW2_PicaUpload's walk writes: block rows from the bottom, Morton
  * order inside a block, each block row flipped. */
-static void gc_fill_atlas(const GcAtlas *atlas) {
+static void gc_fill_atlas(const GcAtlas *atlas, C3D_Tex *tex) {
     static u8 s_morton[64];
     if (!s_morton[1]) {
         for (unsigned m = 0; m < 64; ++m) {
@@ -1997,7 +2031,7 @@ static void gc_fill_atlas(const GcAtlas *atlas) {
             s_morton[m] = (u8)((7 - dy) * 8 + dx);
         }
     }
-    u32 *data = s_gc.atlas.data;
+    u32 *data = tex->data;
     for (unsigned slot = 0; slot < atlas->used; ++slot) {
         const GcTile *tile = &atlas->tiles[slot];
         unsigned bx = slot % (GC_ATLAS_DIM / 8), by = slot / (GC_ATLAS_DIM / 8);
@@ -2024,7 +2058,7 @@ static void gc_quad_uv(const GcQuad *quad, float *u0, float *u1, float *t0, floa
     *t1 = (float)((slot / 32) * 8 + (quad->vflip ? 0 : 8)) * inv;
 }
 
-static void gc_bind_pass_state(void) {
+static void gc_bind_pass_state_verts(const float *verts) {
     C3D_BindProgram(&s_program);
     C3D_AttrInfo *attrs = C3D_GetAttrInfo();
     AttrInfo_Init(attrs);
@@ -2034,7 +2068,7 @@ static void gc_bind_pass_state(void) {
     C3D_FixedAttribSet(2, 1.0f, 1.0f, 1.0f, 1.0f);
     C3D_BufInfo *buffers = C3D_GetBufInfo();
     BufInfo_Init(buffers);
-    BufInfo_Add(buffers, s_gc.verts, 4 * sizeof(float), 2, 0x10);
+    BufInfo_Add(buffers, verts, 4 * sizeof(float), 2, 0x10);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -2047,12 +2081,16 @@ static void gc_bind_pass_state(void) {
     C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
 }
 
+static void gc_bind_pass_state(void) {
+    gc_bind_pass_state_verts(s_gc.verts);
+}
+
 bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned count, uint16_t backdrop,
                         uint16_t *out) {
     if (count > GC_PASS_QUADS || atlas->used > (GC_ATLAS_DIM / 8) * (GC_ATLAS_DIM / 8)) return false;
     if (s_pending.active || s_pairStage.staged) return false;
     if (!gc_pass_init()) return false;
-    gc_fill_atlas(atlas);
+    gc_fill_atlas(atlas, &s_gc.atlas);
     float *v = s_gc.verts;
     for (unsigned q = 0; q < count; ++q) {
         const GcQuad *quad = &quads[q];
@@ -2167,6 +2205,90 @@ static bool gcr_ensure(void) {
     return true;
 }
 
+/* Game thread, outside any frame, after gcr_ensure: the bottom pass's
+ * buffers. The same budget terms as gcr_ensure's (the texture cache's
+ * unused budget and a 1 MiB margin in linear, 512 KiB in VRAM); a
+ * decline leaves the bottom on the CPU for the rest of the session. */
+static bool gcb_ensure(void) {
+    if (s_gcb.ready) return s_gcb.ready == 1;
+    if (s_gcr.ready != 1) return false;
+    size_t outBytes = (size_t)GCR_FB_W * GCB_FB_H * sizeof(u16);
+    size_t laneLinear = (size_t)GCR_SETS * outBytes + (size_t)GC_ATLAS_DIM * GC_ATLAS_DIM * 4 +
+                        (size_t)GC_FRAME_QUADS * 96 + 64 * 1024;
+    size_t laneVram = (size_t)GCR_FB_W * GCB_FB_H * 4;
+    size_t texReserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
+    size_t linFree = linearSpaceFree(), vramFree = vramSpaceFree();
+    size_t linNeed = laneLinear + texReserve + 1024 * 1024, vramNeed = laneVram + 512 * 1024;
+    if (linFree < linNeed || vramFree < vramNeed) {
+        s_gcb.ready = -1;
+        Log_Line("GPUC", "bottom: declined, not enough memory (linear free %u KiB, needs %u; vram free %u KiB, "
+                         "needs %u); the bottom screen stays on the CPU compositor",
+                 (unsigned)(linFree / 1024), (unsigned)(linNeed / 1024), (unsigned)(vramFree / 1024),
+                 (unsigned)(vramNeed / 1024));
+        return false;
+    }
+    unsigned before = (unsigned)(linFree / 1024);
+    s_gcb.verts = linearAlloc((size_t)GC_FRAME_QUADS * 6 * 4 * sizeof(float));
+    bool ok = s_gcb.verts != NULL;
+    if (ok) ok = s_gcb.atlasInit = C3D_TexInit(&s_gcb.atlas, GC_ATLAS_DIM, GC_ATLAS_DIM, GPU_RGBA8);
+    for (unsigned i = 0; i < GCR_SETS && ok; ++i) {
+        s_gcr.set[i].bottomOut = linearAlloc(outBytes);
+        s_gcr.set[i].hasBottom = false;
+        ok = s_gcr.set[i].bottomOut != NULL;
+    }
+    if (ok) {
+        s_gcb.target = C3D_RenderTargetCreate(GCR_FB_W, GCB_FB_H, GPU_RB_RGBA8, -1);
+        ok = s_gcb.target != NULL;
+    }
+    if (!ok) {
+        gcb_free(true);
+        s_gcb.ready = -1;
+        Log_Line("GPUC", "bottom: allocation failed (linear free %u KiB); the bottom screen stays on the CPU "
+                         "compositor", before);
+        return false;
+    }
+    C3D_TexSetFilter(&s_gcb.atlas, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&s_gcb.atlas, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    s_gcb.ready = 1;
+    Log_Line("GPUC", "bottom: buffers allocated (linear free %u KiB -> %u KiB, vram free %u KiB)", before,
+             (unsigned)(linearSpaceFree() / 1024), (unsigned)(vramSpaceFree() / 1024));
+    return true;
+}
+
+/* Inside the open frame, before the top pass: the bottom frame's
+ * quads at 5/4 over the whole 240x320 target (landscape column 5/4 x,
+ * the top pass's exact edge and sampling offsets), over the backdrop,
+ * then its own output transfer into the set. No 3D layer, blend or
+ * windows (gpu_compose.c keeps such frames on the CPU). */
+static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH);
+
+static void gc_emit_bottom(const GcFrame *bottom, int set) {
+    s_gcr.set[set].hasBottom = false;
+    if (!bottom || s_gcb.ready != 1 || bottom->count > GC_FRAME_QUADS) return;
+    s_gcr.set[set].bottomBright = bottom->bright;
+    gc_fill_atlas(&bottom->atlas, &s_gcb.atlas);
+    float *v = s_gcb.verts;
+    for (unsigned q = 0; q < bottom->count; ++q) {
+        gc_quad_vertices_on(&bottom->quads[q], v, 0.0f, GCB_FB_H);
+        v += 24;
+    }
+    if (bottom->count) GSPGPU_FlushDataCache(s_gcb.verts, bottom->count * 6 * 4 * sizeof(float));
+    C3D_RenderTargetClear(s_gcb.target, C3D_CLEAR_COLOR, gc_rgba(bottom->backdrop, true), 0);
+    C3D_FrameDrawOn(s_gcb.target);
+    C3D_SetViewport(0, 0, GCR_FB_W, GCB_FB_H);
+    gc_bind_pass_state_verts(s_gcb.verts);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_TexBind(0, &s_gcb.atlas);
+    if (bottom->count) C3D_DrawArrays(GPU_TRIANGLES, 0, bottom->count * 6);
+    /* Flushed like every hand-off here (see gc_emit_blend). */
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer((u32 *)s_gcb.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
+                       (u32 *)s_gcr.set[set].bottomOut, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
+                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
+    s_gcr.set[set].hasBottom = true;
+}
+
 static int gcr_newest_done(void) {
     int best = -1;
     for (int i = 0; i < GCR_SETS; ++i) {
@@ -2192,13 +2314,19 @@ static int gcr_claim(void) {
 /* Landscape (X, Y) on the 400x240 LCD -> the rotated target's clip
  * space: clip (1 - 2Y/240, 2X/400 - 1), so the output transfer lands
  * landscape column X at framebuffer column X (test-g3 checks it). */
-static inline void gc_clip(float x, float y, float *cx, float *cy) {
+static inline void gc_clip_on(float x, float y, float fbH, float *cx, float *cy) {
     *cx = 1.0f - 2.0f * y / GCR_FB_W;
-    *cy = 2.0f * x / GCR_FB_H - 1.0f;
+    *cy = 2.0f * x / fbH - 1.0f;
 }
 
-/* One atlas quad's six vertices, scaled into the native centre. */
-static void gc_quad_vertices(const GcQuad *quad, float *v) {
+static inline void gc_clip(float x, float y, float *cx, float *cy) {
+    gc_clip_on(x, y, GCR_FB_H, cx, cy);
+}
+
+/* One atlas quad's six vertices, scaled 5/4 to landscape column
+ * left + 5/4 x on a target fbH columns wide: the native centre of the
+ * top (40, 400) or the whole bottom LCD (0, 320). */
+static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH) {
     const float scale = 1.25f, edge = 1.0f / 16.0f, bias = 0.1f / GC_ATLAS_DIM;
     float u0, u1, t0, t1;
     gc_quad_uv(quad, &u0, &u1, &t0, &t1);
@@ -2211,19 +2339,23 @@ static void gc_quad_vertices(const GcQuad *quad, float *v) {
      * tile edge + 0.05 DS pixel along the quad's direction. */
     float shift = (edge / scale) / GC_ATLAS_DIM;
     float su = quad->hflip ? shift : -shift, st = quad->vflip ? shift : -shift;
-    float X0 = 40.0f + scale * quad->x - edge, X1 = X0 + 8.0f * scale;
+    float X0 = left + scale * quad->x - edge, X1 = X0 + 8.0f * scale;
     float Y0 = scale * quad->y - edge, Y1 = Y0 + 8.0f * scale;
     float a0 = u0 + su + du, a1 = u1 + su + du, b0 = t0 + st + dt, b1 = t1 + st + dt;
     float c[4][2];
-    gc_clip(X0, Y0, &c[0][0], &c[0][1]);
-    gc_clip(X1, Y0, &c[1][0], &c[1][1]);
-    gc_clip(X0, Y1, &c[2][0], &c[2][1]);
-    gc_clip(X1, Y1, &c[3][0], &c[3][1]);
+    gc_clip_on(X0, Y0, fbH, &c[0][0], &c[0][1]);
+    gc_clip_on(X1, Y0, fbH, &c[1][0], &c[1][1]);
+    gc_clip_on(X0, Y1, fbH, &c[2][0], &c[2][1]);
+    gc_clip_on(X1, Y1, fbH, &c[3][0], &c[3][1]);
     const float corner[6][4] = {
         {c[0][0], c[0][1], a0, b0}, {c[1][0], c[1][1], a1, b0}, {c[2][0], c[2][1], a0, b1},
         {c[2][0], c[2][1], a0, b1}, {c[1][0], c[1][1], a1, b0}, {c[3][0], c[3][1], a1, b1},
     };
     memcpy(v, corner, sizeof corner);
+}
+
+static void gc_quad_vertices(const GcQuad *quad, float *v) {
+    gc_quad_vertices_on(quad, v, 40.0f, GCR_FB_H);
 }
 
 /* The frame's vertices: its quads scaled into the native centre, then
@@ -2448,7 +2580,8 @@ static bool gc_emit(const GcFrame *frame) {
     if (set < 0) return false;
     s_gcr.set[set].bright = frame->bright;
     s_gcr.set[set].text = frame->text;
-    gc_fill_atlas(&frame->atlas);
+    gc_emit_bottom(frame->bottom, set);
+    gc_fill_atlas(&frame->atlas, &s_gc.atlas);
     gc_build_vertices(frame);
     if (frame->blend || frame->windows) return gc_emit_blend(frame, set);
     C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_COLOR, gc_rgba(frame->backdrop, true), 0);
@@ -2509,6 +2642,7 @@ static const GcFrame *gc_take_armed(bool native) {
         ++s_gcr.refused;
         return NULL;
     }
+    if (frame->bottom) gcb_ensure();
     /* The set is chosen now: once the 3D layer is drawn into the held
      * texture, the frame has no readback to fall back on. */
     s_gcr.claimed = gcr_claim();
@@ -2521,6 +2655,7 @@ static const GcFrame *gc_take_armed(bool native) {
 
 bool PbW2_PicaGcRecompose(const GcFrame *frame) {
     if (s_gcr.ready != 1 || s_pending.active || s_pairStage.staged) return false;
+    if (frame->bottom) gcb_ensure();
     if (!C3D_FrameBegin(0)) return false;
     gp_fenced();
     bool ok = gc_emit(frame);
@@ -2545,6 +2680,13 @@ const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
     }
     GSPGPU_InvalidateDataCache(s_gcr.set[set].out, GCR_FB_W * GCR_FB_H * sizeof(u16));
     return s_gcr.set[set].out;
+}
+
+const uint16_t *PbW2_GcBottom(int set, uint16_t *bright) {
+    if (set < 0 || set >= GCR_SETS || !s_gcr.set[set].hasBottom || !s_gcr.set[set].bottomOut) return NULL;
+    GSPGPU_InvalidateDataCache(s_gcr.set[set].bottomOut, GCR_FB_W * GCB_FB_H * sizeof(u16));
+    *bright = s_gcr.set[set].bottomBright;
+    return s_gcr.set[set].bottomOut;
 }
 
 bool PbW2_GcText(int set) {

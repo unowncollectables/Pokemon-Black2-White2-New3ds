@@ -2272,6 +2272,124 @@ static void gc_frame_setup(void) {
     random_oam(4 + fuzz32() % 10, -1);
 }
 
+/* GPU compositor bottom screen (setting gpu_compose_bottom): a random
+ * sub-engine state (four text BGs with random priorities and scroll,
+ * plain OBJs, master brightness) beside a GPU-composed native top. The
+ * frame's bottom picture, taken the way present takes it
+ * (PbW2_ComposeGcBottom, converted like draw_gc_bottom), must equal the
+ * CPU path: the sub engine composed (PbW2_ComposeScreens) and scaled to
+ * 320x240 by draw_scaled's nearest map (bottom fill + sharp scaling).
+ * A sub engine with a window enabled must stay on the CPU. */
+static u16 s_gcBotRef[320 * 240], s_gcBotPic[320 * 240];
+
+/* Atlas budget: 64 tiles x 4 palette rows across the four BGs (the
+ * frame's 1024 slots), and few enough OBJs for the quad list. */
+static void gc_bottom_setup(void) {
+    PBW2_VU32(0x04001000) = (1u << REG_GX_DISPCNT_MODE_SHIFT) | 0xf00u | 0x1000u | 0x10u;
+    u8 *vram = PbW2_VramMap((void *)HW_DB_BG_VRAM);
+    for (unsigned i = 0; i < 0x4000; ++i) vram[i] = fuzz32() % 3 ? (u8)fuzz32() : 0;
+    for (unsigned bg = 0; bg < 4; ++bg) {
+        u16 *map = (u16 *)(void *)(vram + 0x4000 + bg * 0x800);
+        for (unsigned i = 0; i < 1024; ++i)
+            map[i] = fuzz32() % 4 ? (u16)((fuzz32() % 64) | ((fuzz32() & 3) << 12) | ((fuzz32() & 3) << 10)) : 0;
+        PBW2_VU16(0x04001008 + bg * 2) = (u16)(((8u + bg) << REG_G2_BG0CNT_SCREENBASE_SHIFT) | (fuzz32() % 4));
+        PBW2_VU16(0x04001010 + bg * 4) = (u16)(fuzz32() & 0x1ff);
+        PBW2_VU16(0x04001012 + bg * 4) = (u16)(fuzz32() & 0x1ff);
+    }
+    u16 *palette = PbW2_VramMap((void *)HW_DB_BG_PLTT);
+    for (unsigned i = 0; i < 256; ++i) palette[i] = fuzz32() & 0x7fff;
+    u8 *tiles = PbW2_VramMap((void *)HW_DB_OBJ_VRAM);
+    for (unsigned i = 0; i < 0x20000; ++i) tiles[i] = fuzz32() % 3 ? (u8)fuzz32() : 0;
+    u16 *objPltt = PbW2_VramMap((void *)HW_DB_OBJ_PLTT);
+    for (unsigned i = 0; i < 256; ++i) objPltt[i] = fuzz32() & 0x7fff;
+    /* random_oam fills the main OAM; the sub engine takes a copy. */
+    random_oam(4 + fuzz32() % 6, -1);
+    memcpy(PbW2_VramMap((void *)HW_DB_OAM), PbW2_VramMap((void *)HW_OAM), 1024);
+    PBW2_VU16(0x0400106c) = (u16)(((fuzz32() & 3) << 14) | (fuzz32() % 20));
+}
+
+/* The newest GPU frame's bottom picture, as present takes and draws it. */
+static bool gc_take_bottom(void) {
+    for (int i = 0; i < 200; ++i) {
+        unsigned emitted, fenced, recomposed, refused;
+        PbW2_GcCounters(&emitted, &fenced, &recomposed, &refused);
+        if (fenced == emitted) break;
+        PbW2_PicaPresentIdle();
+        svcSleepThread(1000000);
+    }
+    PbW2_ComposeScreens(pixels, NULL);
+    u16 bright = 0;
+    const u16 *pic = PbW2_ComposeGcBottom(&bright);
+    if (!pic) {
+        PbW2_ComposeReleaseGcTop();
+        return false;
+    }
+    for (unsigned x = 0; x < 320; ++x)
+        for (unsigned y = 0; y < 240; ++y) {
+            u16 w = pic[x * 240 + 239 - y];
+            s_gcBotPic[y * 320 + x] = (u16)((w & 0xffc0u) | ((w >> 1) & 0x1fu));
+        }
+    PbW2_MasterBright565(s_gcBotPic, 320 * 240, bright);
+    PbW2_ComposeReleaseGcTop();
+    return true;
+}
+
+static const char *check_gc_bottom(char *detail, size_t size) {
+    static u16 bottom[256 * 192];
+    unsigned frames = 0, faded = 0;
+    s_fuzz = 0x3c6ef372fe94f82bull;
+    PbW2_GpuComposeSetPresentState(true, false);
+    PbW2_GpuComposeSetBottomState(true, false);
+    for (unsigned state = 0; state < 16; ++state) {
+        gc_frame_setup();
+        gc_bottom_setup();
+        u16 bright = PBW2_VU16(0x0400106c);
+        if ((bright & 0xc000) == 0x4000 || (bright & 0xc000) == 0x8000) faded += (bright & 31) != 0;
+        u16 seed = (u16)fuzz32();
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, seed);
+        if (!PbW2_G3PublishedGc() || !gc_take_bottom()) {
+            snprintf(detail, size, "state %u (sub dispcnt %08lx): no GPU bottom picture", state,
+                     (unsigned long)PBW2_VU32(0x04001000));
+            return detail;
+        }
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        PbW2_ComposeScreens(NULL, bottom);
+        for (unsigned y = 0; y < 240; ++y)
+            for (unsigned x = 0; x < 320; ++x)
+                s_gcBotRef[y * 320 + x] = bottom[((2 * y + 1) * 192 / 480) * 256 + (2 * x + 1) * 256 / 640];
+        unsigned differ = 0, first = 0;
+        for (unsigned i = 0; i < 320 * 240; ++i)
+            if (s_gcBotRef[i] != s_gcBotPic[i] && !differ++) first = i;
+        if (differ) {
+            FILE *d = fopen("sdmc:/gc-bottom-ref.bin", "wb");
+            if (d) { fwrite(s_gcBotRef, sizeof s_gcBotRef, 1, d); fclose(d); }
+            d = fopen("sdmc:/gc-bottom-pic.bin", "wb");
+            if (d) { fwrite(s_gcBotPic, sizeof s_gcBotPic, 1, d); fclose(d); }
+            snprintf(detail, size, "state %u (bright %04x): %u pixels differ, first (%u,%u) cpu %04x gpu %04x", state,
+                     bright, differ, first % 320, first / 320, s_gcBotRef[first], s_gcBotPic[first]);
+            return detail;
+        }
+        ++frames;
+    }
+    /* A window on the sub engine keeps the bottom on the CPU (the top
+     * still composes on the GPU). */
+    gc_frame_setup();
+    gc_bottom_setup();
+    PBW2_VU32(0x04001000) |= 0x2000u;
+    PbW2_GpuComposeSetLevel(GPUC_DRAW);
+    gc_scene_triangles(31, 0x1234);
+    bool kept = PbW2_G3PublishedGc() && !gc_take_bottom();
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    PbW2_GpuComposeSetBottomState(false, false);
+    PbW2_GpuComposeSetPresentState(false, false);
+    PbW2_G3SetWide(false);
+    if (!kept) return "a sub engine with a window got a GPU bottom picture";
+    snprintf(detail, size, "%u frames equal (%u with an active master brightness), window frame kept on the CPU", frames,
+             faded);
+    return frames == 16 && faded ? NULL : detail;
+}
+
 /* GPU compositor effects (mega-perf-7): colour effects compose_engine
  * does not act on (brightness with BLDY 0, alpha without both target
  * sets and without BG0) and master brightness (every mode and factor,
@@ -3001,6 +3119,8 @@ int main(void) {
         fprintf(f, "GPU compose bitmap BGs vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         failure = PbW2_PicaEnabled() ? check_gc_sharp_text(detail, sizeof detail) : "GPU initialization";
         fprintf(f, "GPU compose sharp text ink vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
+        failure = PbW2_PicaEnabled() ? check_gc_bottom(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose bottom screen vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         fprintf(f, "Wide edge layouts %s %s\n", check_wide_edge(detail, sizeof detail) ? "PASS" : "FAIL", detail);
         fprintf(f, "Readback split identical %s (%u frames compared, %u converted split, %u pixels differ)\n",
                 s_splitChecked == 12 && s_splitRan == 12 && !s_splitDiffer ? "PASS" : "FAIL", s_splitChecked,
