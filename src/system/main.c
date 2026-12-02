@@ -29,9 +29,8 @@
 #include "host.h"
 #include "log.h"
 #include "upd_prof.h"
-#include <stdio.h>
-#include <string.h>
 #include "vram_host_api.h"
+#include <string.h>
 #endif
 #include "system/printsys.h"
 #include "system/savedata/save_control.h"
@@ -61,13 +60,15 @@ BOOL g_MainMemoryPriorityBlocked;
  * progress, rolled up and cleared by LogFramePhases. */
 uint64_t PbW2_UpdProf[UPD_COUNT];
 
-/* One update split as a tree, times in tenths of a millisecond so a
- * 0.3 ms zone and a 45 ms one read on the same line. Zones that nest
- * are printed inside their parent; "rest" is the parent's time that
- * no child zone covers. */
-static void FormatUpdateSplit(char *out, unsigned cap, const u64 *z, u64 updateUsec, unsigned frames, u32 readCalls,
-                              u32 readBytes, u32 readUsec) {
+/* One update split as a tree, in two log lines (the log caps a line
+ * at 512 bytes): the update's top level and the field's routines.
+ * Times are tenths of a millisecond so a 0.3 ms zone and a 45 ms one
+ * read on the same line. Zones that nest print inside their parent;
+ * "rest" is the parent's time that no child zone covers. */
+static void LogUpdateSplit(const char *tag, const char *label, const u64 *z, u64 updateUsec, unsigned frames,
+                           u32 readCalls, u32 readBytes, u32 readUsec) {
 #define T(ticks) (unsigned)((ticks) / frames / 26811ull) / 10, (unsigned)((ticks) / frames / 26811ull) % 10
+#define REST(parent, children) T((parent) > (children) ? (parent) - (children) : 0)
     /* update= comes in microseconds (OS ticks); the zones in system ticks (~268 per us) */
     u64 update = updateUsec * 268111856ull / 1000000ull;
     u64 top = z[UPD_INPUT] + z[UPD_PROCS] + z[UPD_RTC] + z[UPD_GAME];
@@ -75,21 +76,23 @@ static void FormatUpdateSplit(char *out, unsigned cap, const u64 *z, u64 updateU
     u64 run = z[UPD_R_ZONE] + z[UPD_R_CTRL] + z[UPD_R_MISC] + z[UPD_R_ACTOR] + z[UPD_R_PORT] + z[UPD_R_EFF] +
               z[UPD_R_TASK] + z[UPD_R_G3D] + z[UPD_R_MAP] + z[UPD_R_DRAW];
     u64 alt = z[UPD_A_LOAD] + z[UPD_A_MISC] + z[UPD_A_DRAW];
-    snprintf(out, cap,
-             "update %u.%u = input %u.%u, procs %u.%u [events %u.%u, subproc %u.%u {field %u.%u: run %u.%u "
-             "(zone %u.%u, ctrl %u.%u, misc %u.%u, actors %u.%u, port %u.%u, effects %u.%u, tasks %u.%u, g3d %u.%u, "
-             "map %u.%u, draw %u.%u, rest %u.%u), alt %u.%u (loader %u.%u, misc %u.%u, draw %u.%u, rest %u.%u), "
-             "rest %u.%u}, gsys tail %u.%u, rest %u.%u], rtc %u.%u, game %u.%u (sound %u.%u), outside %u.%u; "
-             "FS reads %u (%u KiB, %u.%u ms)",
-             T(update), T(z[UPD_INPUT]), T(z[UPD_PROCS]), T(z[UPD_EVENTS]), T(z[UPD_SUBPROC]), T(z[UPD_FIELD]),
-             T(z[UPD_RUN]), T(z[UPD_R_ZONE]), T(z[UPD_R_CTRL]), T(z[UPD_R_MISC]), T(z[UPD_R_ACTOR]),
-             T(z[UPD_R_PORT]), T(z[UPD_R_EFF]), T(z[UPD_R_TASK]), T(z[UPD_R_G3D]), T(z[UPD_R_MAP]),
-             T(z[UPD_R_DRAW]), T(z[UPD_RUN] > run ? z[UPD_RUN] - run : 0), T(z[UPD_ALT]), T(z[UPD_A_LOAD]),
-             T(z[UPD_A_MISC]), T(z[UPD_A_DRAW]), T(z[UPD_ALT] > alt ? z[UPD_ALT] - alt : 0),
-             T(z[UPD_SUBPROC] > z[UPD_FIELD] ? z[UPD_SUBPROC] - z[UPD_FIELD] : 0), T(z[UPD_GSTAIL]),
-             T(z[UPD_PROCS] > gsys ? z[UPD_PROCS] - gsys : 0), T(z[UPD_RTC]), T(z[UPD_GAME]), T(z[UPD_SOUND]),
-             T(update > top ? update - top : 0), readCalls / frames, readBytes / frames / 1024,
+    Log_Line(tag,
+             "%s: update %u.%u = input %u.%u, procs %u.%u [events %u.%u, subproc %u.%u (field %u.%u, other procs "
+             "%u.%u), gsys tail %u.%u, rest %u.%u], rtc %u.%u, game %u.%u (sound %u.%u), outside %u.%u; FS reads %u "
+             "(%u KiB, %u.%u ms)",
+             label, T(update), T(z[UPD_INPUT]), T(z[UPD_PROCS]), T(z[UPD_EVENTS]), T(z[UPD_SUBPROC]), T(z[UPD_FIELD]),
+             REST(z[UPD_SUBPROC], z[UPD_FIELD]), T(z[UPD_GSTAIL]), REST(z[UPD_PROCS], gsys), T(z[UPD_RTC]),
+             T(z[UPD_GAME]), T(z[UPD_SOUND]), REST(update, top), readCalls / frames, readBytes / frames / 1024,
              readUsec / frames / 1000, readUsec / frames / 100 % 10);
+    Log_Line(tag,
+             "%s field: run %u.%u (zone %u.%u, ctrl %u.%u, misc %u.%u, actors %u.%u, port %u.%u, effects %u.%u, "
+             "tasks %u.%u, g3d %u.%u, map %u.%u, draw %u.%u, rest %u.%u), alt %u.%u (loader %u.%u, misc %u.%u, "
+             "draw %u.%u, rest %u.%u), other routines %u.%u",
+             label, T(z[UPD_RUN]), T(z[UPD_R_ZONE]), T(z[UPD_R_CTRL]), T(z[UPD_R_MISC]), T(z[UPD_R_ACTOR]),
+             T(z[UPD_R_PORT]), T(z[UPD_R_EFF]), T(z[UPD_R_TASK]), T(z[UPD_R_G3D]), T(z[UPD_R_MAP]), T(z[UPD_R_DRAW]),
+             REST(z[UPD_RUN], run), T(z[UPD_ALT]), T(z[UPD_A_LOAD]), T(z[UPD_A_MISC]), T(z[UPD_A_DRAW]),
+             REST(z[UPD_ALT], alt), REST(z[UPD_FIELD], z[UPD_RUN] + z[UPD_ALT]));
+#undef REST
 #undef T
 }
 
@@ -195,12 +198,8 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
             (unsigned)(OS_TicksToMicroSeconds(profile.transfers) / profile.samples),
             (unsigned)(OS_TicksToMicroSeconds(profile.render) / profile.samples), fillCount, fillUsec / 1000);
         /* Update split, window average per frame (upd_prof.h). */
-        {
-            char line[768];
-            FormatUpdateSplit(line, sizeof line, profile.updWin, OS_TicksToMicroSeconds(profile.update),
-                              profile.samples, profile.readCalls, profile.readBytes, profile.readUsec);
-            Log_Line("PERF2", "update split avg ms: %s", line);
-        }
+        LogUpdateSplit("PERF2", "update split avg ms", profile.updWin, OS_TicksToMicroSeconds(profile.update),
+                       profile.samples, profile.readCalls, profile.readBytes, profile.readUsec);
         /* GX share of the same window (grok/field-perf): the time
          * inside the 3D FIFO decoder (part of update=) and the
          * geometry it produced, per main-loop frame. The field had no
@@ -269,14 +268,11 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                 Log_Line("SPIKE",
                          "worst frame split: 3D worker waits %u ms, LZ decode %u ms, VRAM loads %u KiB, 3D commands %u",
                          (unsigned)(profile.worstWait / 268111ull), /* ARM11 system ticks */
-                         (unsigned)(profile.worstUncompress / 268111ull),
-                         (unsigned)(profile.worstVram / 1024), (unsigned)profile.worstCmds);
-                {
-                    char line[768];
-                    FormatUpdateSplit(line, sizeof line, profile.updWorst, OS_TicksToMicroSeconds(profile.worst[0]), 1,
-                                      profile.worstReadCalls, profile.worstReadBytes, profile.worstReadUsec);
-                    Log_Line("SPIKE", "worst frame update split ms: %s", line);
-                }
+                         (unsigned)(profile.worstUncompress / 268111ull), (unsigned)(profile.worstVram / 1024),
+                         (unsigned)profile.worstCmds);
+                LogUpdateSplit("SPIKE", "worst frame update split ms", profile.updWorst,
+                               OS_TicksToMicroSeconds(profile.worst[0]), 1, profile.worstReadCalls,
+                               profile.worstReadBytes, profile.worstReadUsec);
                 if (fillCount) {
                     Log_Line("SPIKE",
                              "worst frame %u ms, dominant %s (%u ms); frame fills=%u fillms=%u; window fills=%u "
