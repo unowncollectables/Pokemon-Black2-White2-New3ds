@@ -181,11 +181,11 @@ static const char *const kCstickLabels[] = { "OFF", "D-PAD" };
 enum {
     TAB_LOOK = 0, TAB_BATTLE = 1, TAB_PLAY = 2, TAB_SYSTEM = 3, TAB_DEBUG = 4,
     TAB_COUNT = 5,
-    /* Capacity for the widest tab's staged values. LOOK is the
-     * widest (ROWS display rows + Scale + stereo_2d + 3D strength
-     * + sharp menu text); the old 8 silently aliased LOOK's rows
-     * past index 7 into the next tab's stage cells. */
-    MAX_ROWS = 16,
+    /* Capacity for the widest tab's staged values: SYSTEM (17 rows
+     * with the CPU mixer) and LOOK (ROWS display rows + Scale +
+     * stereo_2d + 3D strength + sharp menu text); the old 8 silently aliased LOOK's rows past index 7 into the
+     * next tab's stage cells. */
+    MAX_ROWS = 20,
 };
 __attribute__((unused)) static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
 
@@ -229,6 +229,7 @@ static const RowDef s_systemRows[] = {
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
     { "DS pitch clock", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play music and sound effects at the DS's true sample clock. Off plays everything about 2 cents sharp, as before. Takes effect at next launch." },
     { "Low notes in tune", "audio_low_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play very low sampled notes (Kyurem's roars, some sweeps) at their true pitch instead of clamping them up to 4 kHz." },
+    { "CPU sound mixer (exp.)", "audio_mixer", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Mix all sound on the CPU with the DS sound chip's own math: notes start on time and high notes keep their bite. Takes effect at next launch." },
     { "3DS sound limiter", "audio_dsp_limiter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Off clamps loud peaks like the DS. On uses the 3DS's own limiter, which turns the music down while a loud sound plays (old behaviour, for comparison)." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },

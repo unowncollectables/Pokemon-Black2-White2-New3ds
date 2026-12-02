@@ -2237,13 +2237,60 @@ static void seq_envelope_step(SeqSlot *slot, float dt) {
 #define SEQ_TICK_CHUNK_SECONDS 0.1f
 #define SEQ_CATCHUP_MAX_SECONDS 0.5f
 
+/* Sequence ticks per second at tempo 1: the driver adds the tempo to
+ * a counter once per driver tick and steps the sequence each time it
+ * passes 240, so tempo / (240 * tick seconds) = tempo * 0.79982 per
+ * second (the port used 0.8, 0.023% fast). */
+#define SEQ_TICKS_PER_TEMPO_SECOND (1.0f / (240.0f * SEQ_ENV_TICK_SECONDS))
+
+/* Fades, then sequences and envelopes over dt, in <= 100 ms chunks. */
+static bool seq_run(float dt, u64 now) {
+    bool playing = false;
+    int i;
+    for (i = 0; i < SEQ_SLOTS; ++i) {
+        SeqSlot *slot = &s_slots[i];
+        if (!slot->inUse) continue;
+        seq_fade_step(slot, now);
+        if (!slot->inUse) continue;
+        if (!slot->paused) playing = true;
+    }
+    float remaining = dt;
+    while (remaining > 0.0f) {
+        float chunk = remaining > SEQ_TICK_CHUNK_SECONDS ? SEQ_TICK_CHUNK_SECONDS : remaining;
+        remaining -= chunk;
+        for (i = 0; i < SEQ_SLOTS; ++i) {
+            SeqSlot *slot = &s_slots[i];
+            float ticks;
+            if (!slot->inUse) continue;
+            if (slot->paused) continue;
+            playing = true;
+            seq_envelope_step(slot, chunk);
+            ticks = chunk * (float)slot->tempo * SEQ_TICKS_PER_TEMPO_SECOND * ((float)slot->tempoRatio / 256.0f);
+            seq_advance(slot, ticks);
+            if (slot->inUse && !seq_slot_has_tracks(slot)) seq_begin_drain(i);
+        }
+    }
+    return playing;
+}
+
+/* One driver tick (~5.21 ms of OUTPUT time), for the CPU mixer: audio.c
+ * calls it between mixed blocks, so the sequence and its envelopes
+ * move in the driver's own steps and every change lands at its exact
+ * sample, as on the DS. Fades still follow wall time (game frames). */
+void SeqPlayer_TickDriver(void) {
+    LightLock_Lock(&s_seqLock);
+    u64 now = svcGetSystemTick();
+    s_lastTick = now;
+    seq_run(SEQ_ENV_TICK_SECONDS, now);
+    LightLock_Unlock(&s_seqLock);
+}
+
 void SeqPlayer_Tick(void) {
     static u64 windowStart, longestGap, discardedMs;
     static unsigned stalledUpdates;
     u64 now, gap;
     float dt = 0.0f, discarded = 0.0f;
-    bool playing = false;
-    int i;
+    bool playing;
     LightLock_Lock(&s_seqLock);
     /* now/gap/dt live inside the lock: two threads ticking at once
      * (the startup handover) must not both advance the same span. */
@@ -2258,34 +2305,9 @@ void SeqPlayer_Tick(void) {
         }
     }
     s_lastTick = now;
-    /* Fades are functions of absolute time; step them once per call. */
-    for (i = 0; i < SEQ_SLOTS; ++i) {
-        SeqSlot *slot = &s_slots[i];
-        if (!slot->inUse) continue;
-        seq_fade_step(slot, now);
-        if (!slot->inUse) continue;
-        if (!slot->paused) playing = true;
-    }
-    /* Advance sequence + envelopes over dt in <=100 ms chunks. A
-     * normal ~5 ms tick is a single chunk — exactly the old path. */
-    {
-        float remaining = dt;
-        while (remaining > 0.0f) {
-            float chunk = remaining > SEQ_TICK_CHUNK_SECONDS ? SEQ_TICK_CHUNK_SECONDS : remaining;
-            remaining -= chunk;
-            for (i = 0; i < SEQ_SLOTS; ++i) {
-                SeqSlot *slot = &s_slots[i];
-                float ticks;
-                if (!slot->inUse) continue;
-                if (slot->paused) continue;
-                playing = true;
-                seq_envelope_step(slot, chunk);
-                ticks = chunk * (float)slot->tempo * 0.8f * ((float)slot->tempoRatio / 256.0f);
-                seq_advance(slot, ticks);
-                if (slot->inUse && !seq_slot_has_tracks(slot)) seq_begin_drain(i);
-            }
-        }
-    }
+    /* Fades are functions of absolute time; seq_run steps them once.
+     * A normal ~5 ms tick is a single chunk. */
+    playing = seq_run(dt, now);
     if (playing && windowStart) {
         if (gap > longestGap) longestGap = gap;
         if (gap > SYSCLOCK_ARM11 / 10) ++stalledUpdates;
