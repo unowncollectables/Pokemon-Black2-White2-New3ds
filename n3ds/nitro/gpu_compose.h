@@ -16,6 +16,13 @@ struct GcFrame;
 enum { GPUC_OFF = 0, GPUC_CENSUS = 1, GPUC_DRAW = 2 };
 void PbW2_GpuComposeSetLevel(int level);
 void PbW2_GpuComposeSetWindows(bool allowed);
+/* Setting gpu_compose_bright (SYSTEM, default off): brightness effects
+ * (BLDCNT increase/decrease with BLDY > 0: the battle's 3D dimming,
+ * 0x00c1, and field fades, 0x00c8) compose on the GPU, and the CPU
+ * compose keeps the native top for them (ds2d_compose.c). Off: both
+ * paths exactly as before. */
+void PbW2_GpuComposeSetBright(bool allowed);
+bool PbW2_GpuComposeBrightAllowed(void);
 int PbW2_GpuComposeLevel(void);
 /* The census runs at level 1 and 2. */
 bool PbW2_GpuComposeEnabled(void);
