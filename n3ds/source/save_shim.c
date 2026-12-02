@@ -94,20 +94,6 @@ static bool seek_flash(FILE *file, uint32_t offset) {
            fseek(file, offset, SEEK_SET) == 0;
 }
 
-bool Save_GameRead(uint32_t offset, void *data, uint32_t size) {
-    save_burst_flush_if_settled();
-    if (!flash_range(offset, size) || (size && !data)) return false;
-    if (!size) return true;
-    FILE *file = fopen(s_savePath, "rb");
-    if (!file) {
-        if (errno != ENOENT) return false;
-        memset(data, 0xff, size);
-        return true;
-    }
-    bool read = seek_flash(file, offset) && fread(data, 1, size, file) == size;
-    return fclose(file) == 0 && read;
-}
-
 static bool write_erased_flash(FILE *file) {
     uint8_t erased[SAVE_ERASE_CHUNK];
     memset(erased, 0xff, sizeof erased);
@@ -130,6 +116,46 @@ static bool write_erased_flash(FILE *file) {
  * the cached handle is closed and dropped, and the next call falls
  * back to a fresh open. */
 static FILE *s_writeFile;
+
+/* Reads share the cached handle (save pause fix). The game's save
+ * first compares the whole save with the card in 256-byte reads,
+ * about 600 of them, and each one used to pay its own fopen and
+ * fclose on the game thread. Reads now go through the same "r+b"
+ * handle the writes keep open: opening for update changes nothing
+ * in the file, and one handle means one stdio buffer, so a read
+ * after a write always sees it (newlib's fseek on an update stream
+ * flushes and drops its buffer). A handle that fails is dropped and
+ * the read is retried once on a fresh open; if "r+b" is refused the
+ * read falls back to a one-off "rb" open, exactly as before. */
+static FILE *open_cached_save(void) {
+    if (!s_writeFile) s_writeFile = fopen(s_savePath, "r+b");
+    return s_writeFile;
+}
+
+static void drop_cached_save(void) {
+    if (s_writeFile) fclose(s_writeFile);
+    s_writeFile = NULL;
+}
+
+bool Save_GameRead(uint32_t offset, void *data, uint32_t size) {
+    save_burst_flush_if_settled();
+    if (!flash_range(offset, size) || (size && !data)) return false;
+    if (!size) return true;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        FILE *file = open_cached_save();
+        if (!file) break;
+        if (seek_flash(file, offset) && fread(data, 1, size, file) == size) return true;
+        drop_cached_save();
+    }
+    FILE *file = fopen(s_savePath, "rb");
+    if (!file) {
+        if (errno != ENOENT) return false;
+        memset(data, 0xff, size);
+        return true;
+    }
+    bool read = seek_flash(file, offset) && fread(data, 1, size, file) == size;
+    return fclose(file) == 0 && read;
+}
 
 bool Save_GameWrite(uint32_t offset, const void *data, uint32_t size) {
     save_burst_flush_if_settled();
@@ -178,4 +204,39 @@ bool Save_GameWrite(uint32_t offset, const void *data, uint32_t size) {
         s_lastWriteTick = svcGetSystemTick();
     }
     return written;
+}
+
+/* Save pacing (save pause fix). The game's save is a state machine
+ * that the DS ran one step per frame, because a card write took a
+ * frame or more: it compares 2 KB of the card per frame, then spends
+ * two frames on each changed block, both copies, CRCs and footer.
+ * Here each step is a synchronous SD call, so SaveData_SaveStep runs
+ * further steps in the same frame while the frame's save work is
+ * under budget. The steps, their order, their data and the fflush +
+ * fsync that ends every write are unchanged; only fewer frames pass
+ * between them. A step is never interrupted, so a frame can run one
+ * step past the budget, as a single step does today. */
+enum { SAVE_STEP_BUDGET_MS = 10 };
+static uint64_t s_stepFrameStart;
+static uint64_t s_stepSaveStart;
+static uint32_t s_stepFrames;
+static uint32_t s_stepCount; /* extra steps run inside a frame */
+
+void Save_StepFrameBegin(void) {
+    s_stepFrameStart = svcGetSystemTick();
+    if (!s_stepFrames) s_stepSaveStart = s_stepFrameStart;
+    ++s_stepFrames;
+}
+
+bool Save_StepFrameHasTime(void) {
+    ++s_stepCount;
+    return svcGetSystemTick() - s_stepFrameStart < SAVE_STEP_BUDGET_MS * kTicksPerSecond / 1000;
+}
+
+void Save_StepSaveEnd(const char *outcome) {
+    if (!s_stepFrames) return;
+    Log_Line("SAVE", "save %s: %u steps in %u frames, %u ms", outcome, s_stepFrames + s_stepCount, s_stepFrames,
+             ticks_to_ms(svcGetSystemTick() - s_stepSaveStart));
+    s_stepFrames = 0;
+    s_stepCount = 0;
 }
