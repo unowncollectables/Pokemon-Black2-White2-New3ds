@@ -30,9 +30,18 @@ void WaveOut_SetSoftMix(_Bool on);
 _Bool WaveOut_SoftMixOn(void);
 /* Mix `frames` (<= 512) stereo PCM16 frames at 32728.5 Hz. */
 void WaveOut_SoftMixRender(short *out, unsigned frames);
-/* Peak |sample| before the clamp, clamped samples and most voices
- * sounding at once since the last call; resets them. */
-void WaveOut_SoftMixStats(int *peak, unsigned *clipped, unsigned *voicesMax);
+/* Since the last call (which resets them): peak |sample| of the DS
+ * mix and of the output, clamped output samples, most voices sounding
+ * at once, and the limiter's lowest gain in percent. */
+typedef struct {
+    int peak, outPeak;
+    unsigned clipped, voicesMax;
+    int limiterMinPercent, loudness;
+} WaveOutMixStats;
+void WaveOut_SoftMixStats(WaveOutMixStats *stats);
+/* Setting audio_loudness: 0 ORIGINAL (DS clamp), 1 CLEAN (DS level,
+ * limited), 2 LOUD (+6 dB, limited), 3 MAX (+9.5 dB, limited). Live. */
+void WaveOut_SetLoudness(int level);
 #endif
 
 #endif
