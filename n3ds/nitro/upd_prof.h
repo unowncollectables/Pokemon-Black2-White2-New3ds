@@ -45,6 +45,10 @@ enum {
     UPD_A_LOAD,  /*     FieldG3DMapper_CallAllLoaderUpdate */
     UPD_A_MISC,  /*     subscreen, message BG, place name, mission */
     UPD_A_DRAW,  /*     render phase 2 */
+    UPD_D_MAP,   /*       the map's models (FieldG3D_RenderFieldmap) */
+    UPD_D_OBJ,   /*       skill effects, field effects, 3D objects */
+    UPD_D_ACTOR, /*       billboard actors (people, effects), follower, union effects */
+    UPD_D_REST,  /*       async procs, weather, exp objects, particles, cut-ins */
     UPD_COUNT
 };
 
