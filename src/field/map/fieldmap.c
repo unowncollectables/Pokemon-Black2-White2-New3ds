@@ -54,6 +54,7 @@
 #include "g3_raster.h"
 #include "log.h"
 #include "pbw2_follower_feed.h"
+#include "upd_prof.h"
 #include "constants/directions.h"
 #include "constants/pokemon.h"
 #include "pml/poke_party.h"
@@ -642,11 +643,22 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
         return FIELD_ROUTINE_CONTINUE;
     }
     GCTX_HIDResetFrameCount();
+#ifdef PBW2_N3DS
+    PBW2_UPD_BEGIN(UPD_R_ZONE);
+#endif
     Field_CheckDoRealTimeLoad(field);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_R_ZONE);
+    PBW2_UPD_BEGIN(UPD_R_CTRL);
+#endif
     if (!GSYS_GetEventRunningFlag(gsys)) {
         field->ctrlVTable->update(field, &field->playerPos);
         EvTime_Update(field->gameData);
     }
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_R_CTRL);
+    PBW2_UPD_BEGIN(UPD_R_MISC);
+#endif
     if (field->placeName != NULL) {
         PlaceName_Main(field->placeName);
     }
@@ -659,12 +671,18 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
         UnionMain_Update(GSYS_GetGameCommSystem(gsys), field);
     }
     FieldSubscreen_Update(field->subscreen);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_R_MISC);
+    PBW2_UPD_BEGIN(UPD_R_ACTOR);
+#endif
     if (field->actorSystem != NULL) {
         MI_SetMainMemoryPriority(MI_PROCESSOR_ARM9);
         FldActSys_Update(field->actorSystem);
         MI_SetMainMemoryPriority(MI_PROCESSOR_ARM7);
     }
 #ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_R_ACTOR);
+    PBW2_UPD_BEGIN(UPD_R_PORT);
     PbW2_FollowerPublish(gsys, field);
     /* Stereo parallax scene signal: one note per field update, at
      * the follower feed's publication point, so the rasterizer can
@@ -680,6 +698,8 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
      * feature's toggle is off. */
     PbW2_PrefetchNoteZone(field->zoneId);
     PbW2_FsPrefetchAdopt();
+    PBW2_UPD_END(UPD_R_PORT);
+    PBW2_UPD_BEGIN(UPD_R_EFF);
 #endif
     Field_UpdateGimmick(field);
     FieldEffects_Update(field->fieldEffects);
@@ -690,16 +710,29 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
     if (field->msgBGSys != NULL) {
         MsgBGPrinter_Main(field->msgBGSys);
     }
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_R_EFF);
+    PBW2_UPD_BEGIN(UPD_R_TASK);
+#endif
     GFL_TCBMgrUpdate(field->tcbManager);
     FieldTaskManager_Update(field->taskManager);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_R_TASK);
+#endif
     if (field->playerPosPtr != NULL) {
         field->playerPos = *field->playerPosPtr;
     }
     FieldG3DMapper_SetPlayerPos(field->g3DMapper, &field->playerPos);
     FieldG3D_Update(field);
     PleasureBoat_AckEvent(*GameData_GetPleasureBoatPtr(field->gameData));
+#ifdef PBW2_N3DS
+    PBW2_UPD_BEGIN(UPD_R_DRAW);
+#endif
     ClActSys_Draw();
     Field_RenderStart(field);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_R_DRAW);
+#endif
     return FIELD_ROUTINE_CONTINUE;
 }
 
@@ -717,9 +750,16 @@ u32 FieldRoutine_RunAltFrame(GameSystem *gsys, Field *field) {
         GameData_ResetSkipFrame(GSYS_GetGameData(gsys));
         return FIELD_ROUTINE_CONTINUE;
     }
+#ifdef PBW2_N3DS
+    PBW2_UPD_BEGIN(UPD_A_LOAD);
+#endif
     MI_SetMainMemoryPriority(MI_PROCESSOR_ARM9);
     FieldG3DMapper_CallAllLoaderUpdate(field->g3DMapper);
     MI_SetMainMemoryPriority(MI_PROCESSOR_ARM7);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_A_LOAD);
+    PBW2_UPD_BEGIN(UPD_A_MISC);
+#endif
     FieldSubscreen_UpdateAltFrame(field->subscreen);
     if (field->msgBGSys != NULL) {
         MsgBGPrinter_Main(field->msgBGSys);
@@ -730,9 +770,16 @@ u32 FieldRoutine_RunAltFrame(GameSystem *gsys, Field *field) {
     if (field->fmissionInfo != NULL) {
         FieldFMissionInfo_UpdateDisplay(field->fmissionInfo);
     }
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_A_MISC);
+    PBW2_UPD_BEGIN(UPD_A_DRAW);
+#endif
     MI_SetMainMemoryPriority(MI_PROCESSOR_ARM9);
     FieldG3D_RenderPhase2(field);
     MI_SetMainMemoryPriority(MI_PROCESSOR_ARM7);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_A_DRAW);
+#endif
     GameData_ResetSkipFrame(GSYS_GetGameData(gsys));
     return FIELD_ROUTINE_CONTINUE;
 }
@@ -835,9 +882,23 @@ BOOL Field_CallRoutines(GameSystem *gsys, Field *field) {
     }
 #endif
     routine = FIELDMAP_ROUTINES[field->routineID][field->routineAlternator];
+#ifdef PBW2_N3DS
+    PBW2_UPD_BEGIN(UPD_FIELD);
+#endif
     if (routine != NULL) {
         result = routine(gsys, field);
     }
+#ifdef PBW2_N3DS
+    {
+        uint64_t ticks = svcGetSystemTick() - pbw2UpdStart_UPD_FIELD;
+        PbW2_UpdProf[UPD_FIELD] += ticks;
+        if (routine == FieldRoutine_Run) {
+            PbW2_UpdProf[UPD_RUN] += ticks;
+        } else if (routine == FieldRoutine_RunAltFrame) {
+            PbW2_UpdProf[UPD_ALT] += ticks;
+        }
+    }
+#endif
     switch (result) {
     case FIELD_ROUTINE_CONTINUE:
         field->routineAlternator = field->routineAlternator == 0 ? 1 : 0;
@@ -1132,6 +1193,9 @@ void FieldG3D_Init(Field *field) {
 void FieldG3D_Update(Field *field) {
     BOOL loading;
 
+#ifdef PBW2_N3DS
+    PBW2_UPD_BEGIN(UPD_R_G3D);
+#endif
     BillboardActorSys_UpdateActors(field->actorBillboardActor);
     BillboardActorSys_UpdateActors(field->effectBillboardActor);
     BillboardActorSys_UpdateActors(field->wildEffectBillboardActor);
@@ -1142,9 +1206,16 @@ void FieldG3D_Update(Field *field) {
     FieldLensFlare_Update(field->lensFlare, field->cameraSystem);
     FieldFog_Update(field->fog);
     FieldLight_Update(field->lightSystem, RTC_ConvertDaySecondsCached());
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_R_G3D);
+    PBW2_UPD_BEGIN(UPD_R_MAP);
+#endif
     MI_SetMainMemoryPriority(MI_PROCESSOR_ARM9);
     loading = FieldG3DMapper_Update(field->g3DMapper);
     MI_SetMainMemoryPriority(MI_PROCESSOR_ARM7);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_R_MAP);
+#endif
     if (loading) {
         GFL_NetHoldScan(2);
     }
