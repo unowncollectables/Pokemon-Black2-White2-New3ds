@@ -27,6 +27,11 @@ void PbW2_FsTakeFrameFillStats(uint32_t *fills, uint32_t *usec);
  * caller's buffer (truncated to cap) and its block number out, and
  * returns the fill's fseek+fread time in microseconds (0 when no
  * fill happened since the previous drain). Game thread only. */
+/* Update split (upd_prof.h): FS_ReadFile calls, bytes and wall time
+ * since the previous call, cache hits included; resets all three.
+ * Drained once per game frame by LogFramePhases. */
+void PbW2_FsTakeFrameReadStats(uint32_t *calls, uint32_t *bytes, uint32_t *usec);
+
 uint32_t PbW2_FsTakeSlowestFill(char *path, unsigned cap, uint32_t *block);
 
 /* Shell boot, after Settings_Init and the other workers: starts the

@@ -25,6 +25,7 @@
 
 #ifdef PBW2_N3DS
 #include "log.h"
+#include "upd_prof.h"
 #endif
 
 // The game's setup of the GFL library, which the ROM names: the heaps, the archive paths, the tasks that run in the
@@ -192,16 +193,28 @@ void GFLAppUpdate(void) {
 #ifdef PBW2_N3DS
     static int s_logged_proc_mgr;
 #endif
+#ifdef PBW2_N3DS
+    PBW2_UPD_BEGIN(UPD_INPUT);
+#endif
     GCTX_HIDUpdate();
     NetDefine_Update();
 #ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_INPUT);
     if (!s_logged_proc_mgr) {
         s_logged_proc_mgr = 1;
         Log_Line("game", "GFLAppUpdate first GCTX_ProcMgrUpdate");
     }
+    PBW2_UPD_BEGIN(UPD_PROCS);
 #endif
     GCTX_ProcMgrUpdate();
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_PROCS);
+    PBW2_UPD_BEGIN(UPD_RTC);
+#endif
     RTCCache_Update();
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_RTC);
+#endif
 }
 
 void GflUse_NoOpFrameHook(void) {
