@@ -308,6 +308,19 @@ table, and `audio_low_notes` (SYSTEM, default off) lowers wave_out's
 rate floor from 4 kHz to 256 Hz so sub-4 kHz notes (Kyurem, evolution
 sweeps; `tests/se_rate_clamps.py`) stop playing sharp. The 48 kHz
 ceiling (bends after note-on decimation) is not changed.
+GPU bottom screen: setting `gpu_compose_bottom` (SYSTEM, default on, only
+acts with `gpu_compose` = DRAW). A GPU-composed top frame also carries the
+sub engine's frame (gpu_compose.c `build_bottom_frame`, same live state,
+same text/bitmap BG and plain OBJ subset plus master brightness; windows,
+acting alpha and sharp-text glyph tiles stay on the CPU). g3_pica.c's
+`gc_emit_bottom` draws it at 5/4 over a 240x320 target (its own atlas
+and vertices) and transfers it into the set beside the top picture. The
+present takes the GPU top before kicking the sub compose; when the set
+has a bottom it skips the sub engine's compose and the scaler and widens
+the picture into the bottom framebuffer (`draw_gc_bottom`). Only with
+`bottom_fill` and `sharp_pixels` on, where the CPU bottom is the same
+nearest 5/4 map. `[GPUC] bottom` every 240 asks says how many and why
+not. test-g3 "GPU compose bottom screen vs CPU".
 GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
 int64->float, lighting memo, clip cache on RESTORE, material memo,
 whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and

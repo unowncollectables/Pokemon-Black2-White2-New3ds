@@ -28,6 +28,7 @@ static const struct {
     { "g3_tex_cache", 0 },
     { "gpu_compose", 0 },
     { "gpu_compose_windows", 0 },
+    { "gpu_compose_bottom", 1 },
     { "bottom_fill", 1 },
     { "frame_pacing", 1 },
     { "audio_low_notes", 1 },

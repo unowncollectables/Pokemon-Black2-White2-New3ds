@@ -1125,6 +1125,7 @@ static const u16 *s_gcTop;
 static u32 s_gcTopSeq;
 static u16 s_gcTopBright;
 static bool s_gcTopText;
+static int s_gcTopSet = -1;
 
 u16 PbW2_ComposeGcTopBright(void) {
     return s_gcTop ? s_gcTopBright : 0;
@@ -1144,6 +1145,7 @@ void PbW2_ComposeReleaseGcTop(void) {
     if (s_gcTop) PbW2_GcRelease();
 #endif
     s_gcTop = NULL;
+    s_gcTopSet = -1;
 }
 
 /* GPU compositor stage 2: a flat present of a GPU-composed published
@@ -1164,6 +1166,7 @@ static bool take_gc_top(void) {
             s_gcTopSeq = seq;
             s_gcTopBright = PbW2_GcBright(set);
             s_gcTopText = PbW2_GcText(set);
+            s_gcTopSet = set;
             return true;
         }
     }
@@ -1815,6 +1818,19 @@ void PbW2_ComposeBegin(u32 *topInk, u32 *bottomInk) {
     s_mode5_diag.compose_frames++;
 }
 
+void PbW2_ComposeTakeGcTop(void) {
+    if (s_frameMainUpper && !s_eyeShiftSetting && !s_gcTop) take_gc_top();
+}
+
+const u16 *PbW2_ComposeGcBottom(u16 *bright) {
+#ifdef PBW2_GPU_GEOMETRY
+    if (s_gcTop && s_frameMainUpper) return PbW2_GcBottom(s_gcTopSet, bright);
+#else
+    (void)bright;
+#endif
+    return NULL;
+}
+
 int PbW2_ComposeMainUpper(void) {
     return s_frameMainUpper;
 }
@@ -1829,7 +1845,7 @@ void PbW2_ComposeMainScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u3
         s_mainEyeShift = (s_eyeShiftSetting && main_upper && top_rgb565) ? s_eyeShiftSetting : 0;
         /* Flat top only: stereo eyes and the bottom LCD compose on the
          * CPU (the composed picture is the flat native top). */
-        if (main_upper && top_rgb565 && !s_eyeShiftSetting && take_gc_top()) {
+        if (main_upper && top_rgb565 && !s_eyeShiftSetting && (s_gcTop || take_gc_top())) {
             s_mainEyeShift = 0;
             /* Sharp text over a GPU-composed top: the ink pass fills
              * topInk and the DS picture (top_rgb565, glyph colours) for
