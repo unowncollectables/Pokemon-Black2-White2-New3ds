@@ -25,4 +25,11 @@ uint64_t Save_LastWriteTick(void);
  * (zone prefetch): not writing now, and not within the last 10 s. */
 bool Save_WriteInProgress(void);
 
+/* Pacing for the game's stepped save (src/gfl/backup_system.c): call
+ * Begin once per SaveData_SaveStep, HasTime after each step to ask
+ * for another step this frame, and End when the save finishes. */
+void Save_StepFrameBegin(void);
+bool Save_StepFrameHasTime(void);
+void Save_StepSaveEnd(const char *outcome);
+
 #endif
