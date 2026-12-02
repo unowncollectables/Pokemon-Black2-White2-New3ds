@@ -2260,6 +2260,8 @@ static bool gcb_ensure(void) {
  * the top pass's exact edge and sampling offsets), over the backdrop,
  * then its own output transfer into the set. No 3D layer, blend or
  * windows (gpu_compose.c keeps such frames on the CPU). */
+static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH);
+
 static void gc_emit_bottom(const GcFrame *bottom, int set) {
     s_gcr.set[set].hasBottom = false;
     if (!bottom || s_gcb.ready != 1 || bottom->count > GC_FRAME_QUADS) return;
