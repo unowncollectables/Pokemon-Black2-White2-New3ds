@@ -17,6 +17,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum { WIDTH = 256, HEIGHT = 192, PIXELS = WIDTH * HEIGHT, WIDE_WIDTH = 320, MAX_PIXELS = WIDE_WIDTH * HEIGHT };
@@ -1468,8 +1469,13 @@ static uint32_t gpu_texel(const void *source, unsigned x, unsigned y) {
  * (COMP4x4), the follower strip (port RAM, not VRAM) and spans over
  * the scratch size return false and keep the per-texel path. */
 enum { BULK_SPAN_MAX = 256 * 1024 };
-static u8 s_bulkSpan[BULK_SPAN_MAX];
-static u8 s_bulkPal[512];
+/* One scratch per upload lane (upload_split converts on up to three
+ * threads at once). Lane 0, the calling thread, keeps the static
+ * buffer; the helper lanes allocate theirs on first use, and a lane
+ * whose allocation fails takes the per-texel walk instead. */
+static u8 s_bulkSpan0[BULK_SPAN_MAX];
+static u8 *s_bulkSpanLane[PICA_UPLOAD_LANES] = {s_bulkSpan0};
+static u8 s_bulkPalLane[PICA_UPLOAD_LANES][512];
 
 static u32 bulk_rgba(u16 color, unsigned alpha) {
     return ((color & 31) * 255u / 31) << 24 | (((color >> 5) & 31) * 255u / 31) << 16
@@ -1525,8 +1531,13 @@ static void bulk_span_palette(const Texture *t, unsigned address, unsigned bytes
     }
 }
 
-static bool gpu_bulk_convert(const void *source, u32 *tiles, unsigned *alphaOut) {
+static bool gpu_bulk_convert(const void *source, u32 *tiles, unsigned *alphaOut, unsigned lane) {
     const Texture *t = source;
+    if (lane >= PICA_UPLOAD_LANES) return false;
+    if (!s_bulkSpanLane[lane]) s_bulkSpanLane[lane] = malloc(BULK_SPAN_MAX);
+    u8 *span = s_bulkSpanLane[lane];
+    u8 *pal = s_bulkPalLane[lane];
+    if (!span) return false;
     unsigned width = t->width, height = t->height;
     unsigned count = width * height;
     unsigned spanBytes, paletteBytes;
@@ -1540,10 +1551,10 @@ static bool gpu_bulk_convert(const void *source, u32 *tiles, unsigned *alphaOut)
     default: return false;
     }
     if (follower_texture(t)) return false;
-    if (!bulk_span_tiles(t, t->address, spanBytes, s_bulkSpan)) return false;
+    if (!bulk_span_tiles(t, t->address, spanBytes, span)) return false;
     u32 palRgba[256];
     if (paletteBytes) {
-        bulk_span_palette(t, t->paletteAddress, paletteBytes, s_bulkPal);
+        bulk_span_palette(t, t->paletteAddress, paletteBytes, pal);
         /* A3I5/A5I3 alpha is per-texel, so their palette entries are
          * stored with a zero alpha byte and the scatter ORs the real
          * alpha in. The PLTT formats carry final alpha in the table,
@@ -1554,7 +1565,7 @@ static bool gpu_bulk_convert(const void *source, u32 *tiles, unsigned *alphaOut)
         bool color0Transparent = (t->param & (1u << 29)) != 0;
         unsigned entries = paletteBytes / 2;
         for (unsigned i = 0; i < entries; ++i) {
-            u16 color = (u16)((s_bulkPal[2 * i] | (s_bulkPal[2 * i + 1] << 8)) & 0x7fff);
+            u16 color = (u16)((pal[2 * i] | (pal[2 * i + 1] << 8)) & 0x7fff);
             unsigned alpha = perTexelAlpha ? 0 : (color0Transparent && i == 0 ? 0 : 31);
             palRgba[i] = bulk_rgba(color, alpha);
         }
@@ -1569,27 +1580,27 @@ static bool gpu_bulk_convert(const void *source, u32 *tiles, unsigned *alphaOut)
                 u32 rgba;
                 switch (t->format) {
                 case GX_TEXFMT_PLTT4:
-                    rgba = palRgba[(s_bulkSpan[i >> 2] >> (2 * (i & 3))) & 3];
+                    rgba = palRgba[(span[i >> 2] >> (2 * (i & 3))) & 3];
                     break;
                 case GX_TEXFMT_PLTT16:
-                    rgba = palRgba[(s_bulkSpan[i >> 1] >> (4 * (i & 1))) & 15];
+                    rgba = palRgba[(span[i >> 1] >> (4 * (i & 1))) & 15];
                     break;
                 case GX_TEXFMT_PLTT256:
-                    rgba = palRgba[s_bulkSpan[i]];
+                    rgba = palRgba[span[i]];
                     break;
                 case GX_TEXFMT_A3I5: {
-                    unsigned byte = s_bulkSpan[i];
+                    unsigned byte = span[i];
                     unsigned a5 = (byte >> 5) * 4 + (byte >> 6);
                     rgba = palRgba[byte & 31] | (a5 * 255 / 31);
                     break;
                 }
                 case GX_TEXFMT_A5I3: {
-                    unsigned byte = s_bulkSpan[i];
+                    unsigned byte = span[i];
                     rgba = palRgba[byte & 7] | ((byte >> 3) * 255 / 31);
                     break;
                 }
                 default: { /* GX_TEXFMT_DIRECT */
-                    u16 color = (u16)(s_bulkSpan[2 * i] | (s_bulkSpan[2 * i + 1] << 8));
+                    u16 color = (u16)(span[2 * i] | (span[2 * i + 1] << 8));
                     rgba = bulk_rgba(color & 0x7fff, (color & 0x8000) ? 31 : 0);
                     break;
                 }
@@ -1983,6 +1994,10 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
     unsigned formats = 0, textured = 0, blank = 0;
     float uvRaw = 0.0f, uvSent = 0.0f, wMin = 1e30f, wMax = 0.0f;
     unsigned modeTris[4] = {0}, plainTris = 0, translucentTris = 0;
+    /* Misses convert together at the batch's end, on up to three
+     * threads (upload_split); the trace's alpha read finishes them
+     * early, so traced frames convert inline as before. */
+    PbW2_PicaUploadBatchBegin();
     for (unsigned i = 0; i < s_gpuMaterialCount; ++i) {
         const Texture *tex = &s_gpuMaterials[i];
         gpuSlots[i] = -1;
@@ -1992,7 +2007,10 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         if (tex->format) {
             PicaTexture image = {tex->width, tex->height, tex->param, tex, gpu_texel, textures[i], gpu_bulk_convert};
             gpuSlots[i] = PbW2_PicaUpload(&image);
-            if (gpuSlots[i] < 0) return refuse_pica(PBW2_GPU_REFUSE_UPLOAD_LINEAR);
+            if (gpuSlots[i] < 0) {
+                PbW2_PicaUploadBatchEnd();
+                return refuse_pica(PBW2_GPU_REFUSE_UPLOAD_LINEAR);
+            }
             if (trace) {
                 formats |= 1u << tex->format;
                 ++textured;
@@ -2000,6 +2018,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
             }
         }
     }
+    PbW2_PicaUploadBatchEnd();
     for (unsigned i = 0; i < s_gpuCount; ++i) {
         const GpuTriangle *tri = &s_gpuTriangles[i];
         unsigned material = tri->material;

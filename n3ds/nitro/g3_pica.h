@@ -25,8 +25,10 @@ typedef struct {
     /* Optional bulk converter (readback-perf lane): fills tiles
      * (width*height u32 in PICA morton order) and *alpha with
      * exactly what the per-texel walk would produce, returning
-     * true, or returns false to use the per-texel walk. */
-    bool (*bulk)(const void *source, uint32_t *tiles, unsigned *alpha);
+     * true, or returns false to use the per-texel walk. lane
+     * (0 .. PICA_UPLOAD_LANES-1) names the thread converting, so a
+     * converter with scratch memory keeps one scratch per lane. */
+    bool (*bulk)(const void *source, uint32_t *tiles, unsigned *alpha, unsigned lane);
 } PicaTexture;
 
 typedef enum {
@@ -66,6 +68,19 @@ void PbW2_PicaInvalidate(void);
  * stale ones age out via the LRU (see g3_pica.c). */
 void PbW2_PicaDropPending(void);
 int PbW2_PicaUpload(const PicaTexture *texture);
+/* Upload split (setting upload_split): between Begin and End, a
+ * cache miss reserves its slot at once and its conversion waits for
+ * End, which converts every waiting texture on the calling thread and
+ * up to two helper threads at once. Same pixels, same slots; only the
+ * wall time of a frame with many misses (door and zone loads) drops.
+ * A waiting texture is finished before anything can read it (alpha,
+ * variety, draw, eviction), so a missed End is slow, never wrong.
+ * Outside Begin/End, or with the setting off, uploads convert inline
+ * as before. */
+enum { PICA_UPLOAD_LANES = 3 };
+void PbW2_PicaUploadBatchBegin(void);
+void PbW2_PicaUploadBatchEnd(void);
+void PbW2_PicaSetUploadSplit(bool enabled);
 unsigned PbW2_PicaTextureAlpha(int texture);
 /* Diagnostics: how varied a resident texture's uploaded RGBA8 data is.
  * Returns the number of distinct texels in an even sample (capped at

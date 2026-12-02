@@ -9,6 +9,7 @@
 
 #include <3ds.h>
 #include <citro3d.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum { WIDTH = 256, HEIGHT = 192, LCD_WIDTH = 400, LCD_HEIGHT = 240, VERTICES = 24576, BATCHES = 1024 };
@@ -107,6 +108,7 @@ static unsigned s_uploadHist[4];
 static unsigned s_alphaRef;
 static uint64_t s_frame;
 static bool s_ready;
+static void finish_uploads(void);
 static void gc_pass_free(bool deleteTarget);
 static void gc_fenced(void);
 static void gc_abandon(void);
@@ -313,6 +315,7 @@ void PbW2_PicaInvalidate(void) {
     /* A pending async frame may still be sampling resident textures;
      * fence it before any eviction (the playdoh lesson). */
     drop_pending();
+    finish_uploads();
     s_pairStage.staged = false;
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) evict(i);
     s_cacheBytes = 0;
@@ -350,6 +353,7 @@ static void pica_exit_step(const char *what) {
 
 void PbW2_PicaExit(void) {
     if (!s_ready) return;
+    finish_uploads();
     /* Round 3: the unparked shutdown state, decided once. A park was
      * requested (so this is Shutdown, not the PicaInit failure path)
      * and the game side never parked — in Run 26 (Build 44) it was
@@ -507,6 +511,8 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
         return false;
     }
     gp_ensure();
+    s_uploadBatchOpen = false;
+    finish_uploads();
     ++s_frame;
     s_batchCount = s_vertexCount = 0;
     /* A fresh walk abandons any staged pair: the arena and batch
@@ -535,6 +541,199 @@ static int upload_fail(int reason) {
     ++s_uploadFailTotal;
     s_refusal = reason;
     return -1;
+}
+
+/* One texture's RGBA8 conversion into tiles: the bulk converter when
+ * it takes the texture, else the per-texel walk. Reads only the
+ * texture source and writes only tiles, so lanes may run it at once
+ * on different textures. Returns whether the bulk converter ran. */
+static bool convert_texture(const void *source, PicaTexel texel,
+                            bool (*bulk)(const void *, uint32_t *, unsigned *, unsigned), u32 *tiles,
+                            unsigned width, unsigned height, unsigned lane, unsigned *alphaOut) {
+    unsigned alpha = 0;
+    if (bulk && bulk(source, tiles, &alpha, lane)) {
+        *alphaOut = alpha;
+        return true;
+    }
+    alpha = 0;
+    /* Walk complete PICA tiles so writes stay within contiguous cache lines.
+     * PICA's origin is below the image while DS T starts at the top. */
+    for (unsigned y = height; y > 0; y -= 8) {
+        for (unsigned x = 0; x < width; x += 8) {
+            for (unsigned morton = 0; morton < 64; ++morton) {
+                unsigned dx = (morton & 1) | ((morton >> 1) & 2) | ((morton >> 2) & 4);
+                unsigned dy = ((morton >> 1) & 1) | ((morton >> 2) & 2) | ((morton >> 3) & 4);
+                u32 rgba = texel(source, x + dx, y - 1 - dy);
+                unsigned texelAlpha = rgba & 255;
+                if (texelAlpha == 255) alpha |= PICA_TEX_ALPHA_OPAQUE;
+                else if (texelAlpha) alpha |= PICA_TEX_ALPHA_FRACTIONAL;
+                *tiles++ = rgba;
+            }
+        }
+    }
+    *alphaOut = alpha;
+    return false;
+}
+
+/* Upload split (setting upload_split, SYSTEM tab, default ON). A door
+ * or zone load misses the cache for most of a new area's textures in
+ * one walk (~2 MB of conversion, the bulk of the 0.2 s door hitch),
+ * and every miss converted inline, one after another, on the game
+ * thread. Between PbW2_PicaUploadBatchBegin and End the raster's
+ * material loop now only reserves each miss's slot (same slot choice,
+ * same eviction, same key), and End converts the waiting textures on
+ * the calling thread plus two helpers (core 2 and core 0), largest
+ * first, each lane claiming the next texture from one shared counter.
+ * The calling thread always claims too, so a helper that is busy or
+ * never wakes costs nothing: the caller simply converts everything,
+ * as before. A texture a helper has claimed is always waited for.
+ *
+ * Same code, same input, same output buffer per texture: the pixels
+ * and alpha classes are identical to the inline path. The tiles are
+ * flushed for the GPU by the calling thread after the join, the same
+ * way the compose worker's core-2 frames reach the GPU (Build 19).
+ *
+ * Waiting textures are pinned (frame == s_frame), so nothing inside
+ * the batch can evict them; every path that reads or evicts texture
+ * data (alpha, variety, emit_eye, Begin, Invalidate, Exit) finishes
+ * the batch first. */
+typedef struct {
+    const void *source;
+    PicaTexel texel;
+    bool (*bulk)(const void *, uint32_t *, unsigned *, unsigned);
+    u32 *tiles;
+    unsigned width, height, slot, bytes, alpha;
+    bool converted;
+} UploadJob;
+enum { UPLOAD_HELPERS = PICA_UPLOAD_LANES - 1, UPLOAD_SPLIT_MIN_BYTES = 64 * 1024 };
+static UploadJob s_uploadJobs[PICA_TEXTURE_SLOTS];
+static const UploadJob *s_uploadOrder[PICA_TEXTURE_SLOTS];
+static unsigned s_uploadJobCount, s_uploadJobBytes, s_uploadJobTotal, s_uploadJobNext;
+static bool s_uploadBatchOpen, s_uploadSplit = true, s_uploadTried;
+static Worker *s_uploadWorker[UPLOAD_HELPERS];
+static Handle s_uploadKick[UPLOAD_HELPERS], s_uploadDone[UPLOAD_HELPERS];
+static int s_uploadPosted[UPLOAD_HELPERS];
+static unsigned s_uploadLaneJobs[PICA_UPLOAD_LANES], s_uploadBatches, s_uploadSplitBatches;
+static unsigned s_uploadWorstUs, s_uploadWorstKiB;
+
+static void upload_run_jobs(unsigned lane) {
+    for (;;) {
+        unsigned i = __atomic_fetch_add(&s_uploadJobNext, 1, __ATOMIC_ACQ_REL);
+        if (i >= s_uploadJobTotal) return;
+        UploadJob *job = (UploadJob *)s_uploadOrder[i];
+        job->converted = convert_texture(job->source, job->texel, job->bulk, job->tiles, job->width, job->height,
+                                         lane, &job->alpha);
+        ++s_uploadLaneJobs[lane];
+    }
+}
+
+static void upload_helper(Worker *worker, unsigned helper) {
+    while (Worker_Run(worker)) {
+        if (R_FAILED(svcWaitSynchronization(s_uploadKick[helper], 50000000LL))) continue;
+        if (!__atomic_exchange_n(&s_uploadPosted[helper], 0, __ATOMIC_ACQUIRE)) continue;
+        upload_run_jobs(helper + 1);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        svcSignalEvent(s_uploadDone[helper]);
+    }
+}
+
+static void upload_helper_core2(void *arg) {
+    upload_helper(arg, 0);
+}
+
+static void upload_helper_core0(void *arg) {
+    upload_helper(arg, 1);
+}
+
+/* Starts the helpers once. A helper that cannot start leaves its lane
+ * empty; the batch still converts on the lanes that exist. */
+static void upload_split_ensure(void) {
+    if (s_uploadTried) return;
+    s_uploadTried = true;
+    static const ThreadFunc entry[UPLOAD_HELPERS] = {upload_helper_core2, upload_helper_core0};
+    static const int core[UPLOAD_HELPERS] = {2, 0};
+    unsigned started = 0;
+    for (unsigned i = 0; i < UPLOAD_HELPERS; ++i) {
+        if (R_FAILED(svcCreateEvent(&s_uploadKick[i], RESET_ONESHOT)) ||
+            R_FAILED(svcCreateEvent(&s_uploadDone[i], RESET_ONESHOT)))
+            continue;
+        /* The readback split's priority: above the compose (0x30) and
+         * 3D (0x31) workers, below audio (0x20) and IO (0x28). The game
+         * thread is waiting on these conversions. */
+        if (Workers_Start(i ? "texconv0" : "texconv2", entry[i], 0x2C, core[i], &s_uploadWorker[i])) ++started;
+    }
+    Log_Line("GPU", "upload split: %u of %u helper threads started", started, UPLOAD_HELPERS);
+}
+
+static int upload_order_larger(const void *a, const void *b) {
+    unsigned x = (*(const UploadJob *const *)a)->bytes, y = (*(const UploadJob *const *)b)->bytes;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void finish_uploads(void) {
+    unsigned count = s_uploadJobCount;
+    if (!count) return;
+    uint64_t start = svcGetSystemTick();
+    for (unsigned i = 0; i < count; ++i) s_uploadOrder[i] = &s_uploadJobs[i];
+    bool split = count > 1 && s_uploadJobBytes >= UPLOAD_SPLIT_MIN_BYTES;
+    if (split) {
+        upload_split_ensure();
+        qsort(s_uploadOrder, count, sizeof *s_uploadOrder, upload_order_larger);
+    }
+    s_uploadJobTotal = count;
+    __atomic_store_n(&s_uploadJobNext, 0, __ATOMIC_RELEASE);
+    bool posted[UPLOAD_HELPERS] = {false};
+    if (split) {
+        for (unsigned i = 0; i < UPLOAD_HELPERS; ++i) {
+            if (!s_uploadWorker[i]) continue;
+            svcClearEvent(s_uploadDone[i]);
+            __atomic_store_n(&s_uploadPosted[i], 1, __ATOMIC_RELEASE);
+            svcSignalEvent(s_uploadKick[i]);
+            posted[i] = true;
+        }
+    }
+    upload_run_jobs(0);
+    for (unsigned i = 0; i < UPLOAD_HELPERS; ++i) {
+        /* Not yet taken: withdraw it, every texture is already claimed. */
+        if (!posted[i] || __atomic_exchange_n(&s_uploadPosted[i], 0, __ATOMIC_ACQUIRE)) continue;
+        svcWaitSynchronization(s_uploadDone[i], U64_MAX);
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < count; ++i) {
+        const UploadJob *job = &s_uploadJobs[i];
+        s_texture[job->slot].alpha = job->alpha;
+        C3D_TexFlush(&s_texture[job->slot].texture);
+        if (job->converted) ++s_bulkWindow;
+    }
+    uint64_t ticks = svcGetSystemTick() - start;
+    s_uploadConvTicks += ticks;
+    unsigned us = (unsigned)(ticks * 1000000ull / SYSCLOCK_ARM11);
+    if (us > s_uploadWorstUs) {
+        s_uploadWorstUs = us;
+        s_uploadWorstKiB = s_uploadJobBytes / 1024;
+    }
+    ++s_uploadBatches;
+    if (split) ++s_uploadSplitBatches;
+    s_uploadJobCount = 0;
+    s_uploadJobBytes = 0;
+}
+
+void PbW2_PicaUploadBatchBegin(void) {
+    finish_uploads();
+    s_uploadBatchOpen = true;
+}
+
+void PbW2_PicaUploadBatchEnd(void) {
+    s_uploadBatchOpen = false;
+    finish_uploads();
+}
+
+void PbW2_PicaSetUploadSplit(bool enabled) {
+    if (enabled != s_uploadSplit)
+        Log_Line("GPU", "upload split: %s (setting upload_split, SYSTEM tab)", enabled ? "on" : "off");
+    /* Read only when a miss is reserved: a batch already waiting still
+     * finishes at its End. */
+    s_uploadSplit = enabled;
 }
 
 int PbW2_PicaUpload(const PicaTexture *texture) {
@@ -613,32 +812,24 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
         ++s_linearEvictions;
     }
     s_cacheBytes += bytes;
-    u32 *tiles = tex->data;
-    unsigned alpha = 0;
     uint64_t convStart = svcGetSystemTick();
-    bool converted = texture->bulk && texture->bulk(texture->source, tiles, &alpha);
-    if (!converted) {
-        /* Walk complete PICA tiles so writes stay within contiguous cache lines.
-         * PICA's origin is below the image while DS T starts at the top. */
-        for (unsigned y = height; y > 0; y -= 8) {
-            for (unsigned x = 0; x < width; x += 8) {
-                for (unsigned morton = 0; morton < 64; ++morton) {
-                    unsigned dx = (morton & 1) | ((morton >> 1) & 2) | ((morton >> 2) & 4);
-                    unsigned dy = ((morton >> 1) & 1) | ((morton >> 2) & 2) | ((morton >> 3) & 4);
-                    u32 rgba = texture->texel(texture->source, x + dx, y - 1 - dy);
-                    unsigned texelAlpha = rgba & 255;
-                    if (texelAlpha == 255) alpha |= PICA_TEX_ALPHA_OPAQUE;
-                    else if (texelAlpha) alpha |= PICA_TEX_ALPHA_FRACTIONAL;
-                    *tiles++ = rgba;
-                }
-            }
-        }
+    bool deferred = s_uploadBatchOpen && s_uploadSplit;
+    unsigned alpha = 0;
+    bool converted = false;
+    if (deferred) {
+        UploadJob *job = &s_uploadJobs[s_uploadJobCount++];
+        *job = (UploadJob){texture->source, texture->texel, texture->bulk, tex->data,
+                           width, height, slot, bytes, 0, false};
+        s_uploadJobBytes += bytes;
+    } else {
+        converted = convert_texture(texture->source, texture->texel, texture->bulk, tex->data, width, height, 0,
+                                    &alpha);
+        C3D_TexFlush(tex);
+        s_uploadConvTicks += svcGetSystemTick() - convStart;
+        if (converted) ++s_bulkWindow;
     }
-    C3D_TexFlush(tex);
-    s_uploadConvTicks += svcGetSystemTick() - convStart;
     s_uploadBytesWindow += bytes;
     ++s_uploadsWindow;
-    if (converted) ++s_bulkWindow;
     ++s_uploadHist[bytes < 16384 ? 0 : bytes < 65536 ? 1 : bytes < 262144 ? 2 : 3];
     C3D_TexSetFilter(tex, GPU_NEAREST, GPU_NEAREST);
     unsigned mode = texture->mode;
@@ -647,12 +838,14 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     s_textureTag[slot] = tag;
     s_texture[slot].frame = s_frame;
     s_texture[slot].bytes = bytes;
+    /* A deferred texture's alpha is written by finish_uploads. */
     s_texture[slot].alpha = alpha;
     ++s_uploads;
     return slot;
 }
 
 unsigned PbW2_PicaTextureVariety(int texture, unsigned *dominantPct) {
+    finish_uploads();
     *dominantPct = 0;
     if (texture < 0 || texture >= PICA_TEXTURE_SLOTS || !s_texture[texture].bytes) return 0;
     const u32 *data = s_texture[texture].texture.data;
@@ -677,6 +870,7 @@ unsigned PbW2_PicaTextureVariety(int texture, unsigned *dominantPct) {
 }
 
 unsigned PbW2_PicaTextureAlpha(int texture) {
+    if (s_uploadJobCount) finish_uploads();
     return texture < 0 ? PICA_TEX_ALPHA_OPAQUE : s_texture[texture].alpha;
 }
 
@@ -933,6 +1127,17 @@ static void finish_stats(uint64_t ticks, uint64_t queueTicks, uint64_t resolveTi
             s_bulkWindow = 0;
             s_evictionsWindow = 0;
             s_uploadFailWindow = 0;
+            if (s_uploadBatches) {
+                /* Upload split: batches converted on several threads, the
+                 * textures each lane converted (caller, core 2, core 0),
+                 * and the window's slowest batch. */
+                Log_Line("GPU", "upload split: %u of %u batches split, textures by lane %u/%u/%u, worst batch %u us (%u KiB)",
+                         s_uploadSplitBatches, s_uploadBatches, s_uploadLaneJobs[0], s_uploadLaneJobs[1],
+                         s_uploadLaneJobs[2], s_uploadWorstUs, s_uploadWorstKiB);
+                s_uploadBatches = s_uploadSplitBatches = 0;
+                s_uploadLaneJobs[0] = s_uploadLaneJobs[1] = s_uploadLaneJobs[2] = 0;
+                s_uploadWorstUs = s_uploadWorstKiB = 0;
+            }
             s_uploadHist[0] = s_uploadHist[1] = s_uploadHist[2] = s_uploadHist[3] = 0;
         }
         if (s_splitCount) {
@@ -1011,6 +1216,7 @@ const uint16_t *PbW2_PicaResolvedCentreRight(void) {
  * pair can split the shared batch table at the eye boundary. */
 static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
                      unsigned viewportWidth, unsigned height, unsigned first, unsigned last) {
+    finish_uploads();
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, (unsigned)(0xffffff * clearDepth));
     C3D_FrameDrawOn(target);
     C3D_SetViewport(0, 0, viewportWidth, height);
