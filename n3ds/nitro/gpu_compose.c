@@ -258,11 +258,11 @@ static bool s_presentAllowed, s_presentSharpText;
 
 enum {
     WHY_LEVEL, WHY_PRESENT, WHY_BLANK, WHY_ROUTE, WHY_NO3D, WHY_SUBSET, WHY_NOT_TEXT, WHY_FULL, WHY_TEXT,
-    WHY_BLEND, WHY_WINDOW_EDGE, WHY_AFFINE, WHY_COUNT,
+    WHY_BLEND, WHY_WINDOW_EDGE, WHY_AFFINE, WHY_WINDOW, WHY_EFFECT, WHY_COUNT,
 };
 static const char *const kWhyNames[WHY_COUNT] = {
     "level", "present", "blank", "bottom-lcd", "no-3d", "subset", "non-text-bg", "atlas-full", "sharp-text",
-    "blend-unavailable", "window-edge", "bitmap-transform",
+    "blend-unavailable", "window-edge", "bitmap-transform", "window", "effect",
 };
 static struct {
     unsigned asked, built, why[WHY_COUNT];
@@ -380,6 +380,167 @@ static bool build_windows(GcFrame *frame, const u8 *regs, u32 dc, const GcObjSce
     return !edge;
 }
 
+/* One engine's layers as quads into frame (atlas and count reset by
+ * the caller), in compose_engine's order: priorities 3..0, within a
+ * priority BG3..BG0 and then that priority's OBJs. On the main engine
+ * BG0 is the 3D layer and only marks backCount; on the sub engine it
+ * is a BG like the others. Returns WHY_COUNT when every layer was
+ * built, else the reason the frame stays on the CPU. */
+static unsigned build_layers(GcFrame *frame, const u8 *regs, int is_sub, bool sharpText, int blendBg,
+                             unsigned second, const GcObjScene *objects) {
+    u32 dc = reg32(regs, 0);
+    GcAtlas *atlas = &frame->atlas;
+    for (int pri = 3; pri >= 0; --pri) {
+        for (int bg = 3; bg >= 0; --bg) {
+            if (!(dc & (0x100u << bg)) || (reg16(regs, 8 + bg * 2) & 3u) != (unsigned)pri) continue;
+            if (bg == 0 && !is_sub) {
+                frame->backCount = frame->count;
+                continue;
+            }
+            static GcTextBg layer;
+            static GcBitmapBg bitmap;
+            int n;
+            if (PbW2_ComposeTextBgSource(regs, is_sub, bg, &layer)) {
+                if (sharpText) layer.liveChars = layer.chars;
+                n = PbW2_GcBuildTextBg(&layer, atlas, frame->quads + frame->count, GC_FRAME_QUADS - frame->count);
+            } else if (PbW2_ComposeBitmapBgSource(regs, is_sub, bg, &bitmap)) {
+                n = PbW2_GcBuildBitmapBg(&bitmap, atlas, frame->quads + frame->count, GC_FRAME_QUADS - frame->count);
+                if (n == -2) return WHY_AFFINE;
+            } else {
+                return WHY_NOT_TEXT;
+            }
+            if (n < 0) return WHY_FULL;
+            if (n && frame->runCount < sizeof frame->runs / sizeof frame->runs[0]) {
+                frame->runs[frame->runCount].start = (u16)frame->count;
+                frame->runs[frame->runCount].count = (u16)n;
+                frame->runs[frame->runCount].second = (second >> bg) & 1;
+                frame->runs[frame->runCount].first = bg == blendBg;
+                frame->runs[frame->runCount].layer = (u8)(1u << bg);
+                ++frame->runCount;
+            }
+            frame->count += (unsigned)n;
+        }
+        if (objects) {
+            int n = PbW2_GcBuildObjs(objects, (unsigned)pri, atlas, frame->quads + frame->count,
+                                     GC_FRAME_QUADS - frame->count);
+            if (n < 0) return WHY_FULL;
+            if (n && frame->runCount < sizeof frame->runs / sizeof frame->runs[0]) {
+                frame->runs[frame->runCount].start = (u16)frame->count;
+                frame->runs[frame->runCount].count = (u16)n;
+                frame->runs[frame->runCount].second = (second >> 4) & 1;
+                frame->runs[frame->runCount].first = 0;
+                frame->runs[frame->runCount].layer = 0x10;
+                ++frame->runCount;
+            }
+            frame->count += (unsigned)n;
+        }
+    }
+    return WHY_COUNT;
+}
+
+/* ---- The bottom screen (setting gpu_compose_bottom) ----
+ *
+ * With a GPU-composed top, the sub engine (routed to the bottom LCD,
+ * as the top build requires) is built into a second frame from the
+ * same live state, and the GPU pass draws it at 5/4 over the whole
+ * 320x240 bottom LCD. That is the CPU bottom exactly when the present
+ * scales it the same way: bottom fill on (the 4:3 picture fills the
+ * LCD) and sharp scaling on (nearest sampling, the pass's own map).
+ * The present publishes whether it does (PbW2_GpuComposeSetBottomState);
+ * the present then skips the sub engine's compose and its scaler.
+ *
+ * Subset: the top's (text and identity bitmap BGs, plain OBJs, no
+ * mosaic or extended palettes; master brightness applied by the
+ * present), without windows or an acting alpha blend (the sub census
+ * logs neither on the C-Gear or the field menus; they stay on the
+ * CPU), and without sharp-text glyph tiles while sharp text is on
+ * (the native glyph stamp needs the CPU compose). */
+static GcFrame s_bottomFrame;
+static bool s_bottomAllowed, s_bottomSharpText;
+static struct {
+    unsigned asked, built, why[WHY_COUNT];
+    uint64_t buildTicks;
+    unsigned shown; /* present thread, atomic */
+} s_bottom;
+
+void PbW2_GpuComposeSetBottomState(bool allowed, bool sharpText) {
+    __atomic_store_n(&s_bottomAllowed, allowed, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_bottomSharpText, sharpText, __ATOMIC_RELAXED);
+}
+
+void PbW2_GpuComposeNoteBottomShown(void) {
+    __atomic_fetch_add(&s_bottom.shown, 1, __ATOMIC_RELAXED);
+}
+
+static const GcFrame *bottom_fail(unsigned why) {
+    ++s_bottom.why[why];
+    return NULL;
+}
+
+static void bottom_window(void) {
+    if (s_bottom.asked < WINDOW_FRAMES) return;
+    char line[160];
+    int n = 0;
+    for (unsigned w = 0; w < WHY_COUNT && n < (int)sizeof line - 24; ++w)
+        if (s_bottom.why[w]) n += snprintf(line + n, sizeof line - (size_t)n, " %s=%u", kWhyNames[w], s_bottom.why[w]);
+    if (!n) snprintf(line, sizeof line, " none");
+    unsigned buildUs = s_bottom.built ? (unsigned)(s_bottom.buildTicks * 1000000ull /
+                                                   ((uint64_t)s_bottom.built * GPUC_TICKS_PER_SEC))
+                                      : 0;
+    Log_Line("GPUC", "bottom (overlay %u): %u/%u GPU-composed with the top (build avg %u us); presents shown=%u; "
+                     "cpu because:%s (setting gpu_compose_bottom, SYSTEM tab)",
+             (unsigned)PbW2_SceneCurrentOverlay(), s_bottom.built, s_bottom.asked, buildUs,
+             __atomic_exchange_n(&s_bottom.shown, 0, __ATOMIC_RELAXED), line);
+    s_bottom.asked = s_bottom.built = 0;
+    s_bottom.buildTicks = 0;
+    memset(s_bottom.why, 0, sizeof s_bottom.why);
+}
+
+/* Game thread, after the top frame was built: the sub engine's frame,
+ * or NULL (the bottom stays on the CPU). */
+static const GcFrame *build_bottom_frame(void) {
+    if (!__atomic_load_n(&s_bottomAllowed, __ATOMIC_RELAXED)) return NULL;
+    ++s_bottom.asked;
+    uint64_t start = svcGetSystemTick();
+    const u8 *regs = pbw2_io + 0x1000;
+    u32 dc = reg32(regs, 0);
+    if (dc & 0x80u) return bottom_fail(WHY_BLANK);
+    const u16 *oam = (dc & 0x1000u) ? (const u16 *)PbW2_VramMap((void *)HW_DB_OAM) : NULL;
+    bool has3d;
+    if (classify(regs, 1, oam, &has3d) & ~(1u << VETO_MASTER_BRIGHT)) return bottom_fail(WHY_SUBSET);
+    /* The sub engine has no 3D layer; its BG0 must be a plain BG. */
+    if ((dc & REG_GX_DISPCNT_BG02D3D_MASK) && (dc & 0x100u)) return bottom_fail(WHY_SUBSET);
+    if (dc & 0xe000u) return bottom_fail(WHY_WINDOW);
+    if (alpha_plan(dc, reg16(regs, 0x50)) != 0) return bottom_fail(WHY_EFFECT);
+    GcFrame *frame = &s_bottomFrame;
+    PbW2_GcAtlasReset(&frame->atlas);
+    frame->count = frame->backCount = 0;
+    frame->runCount = 0;
+    frame->blend = frame->windows = false;
+    frame->owCount = frame->rectCount = 0;
+    frame->bottom = NULL;
+    static GcObjScene objects;
+    bool haveObjs = oam && PbW2_ComposeObjSource(regs, 1, &objects);
+    bool sharpText = __atomic_load_n(&s_bottomSharpText, __ATOMIC_RELAXED);
+    unsigned why = build_layers(frame, regs, 1, sharpText, 0, 0, haveObjs ? &objects : NULL);
+    if (why != WHY_COUNT) return bottom_fail(why);
+    if (frame->atlas.text) return bottom_fail(WHY_TEXT);
+    frame->text = false;
+    const u16 *palette = (const u16 *)PbW2_VramMap((void *)HW_DB_BG_PLTT);
+    u16 c = palette[0];
+    frame->backdrop = (u16)(((c & 31) << 11) | (((c >> 5) & 31) << 6) | ((c >> 10) & 31));
+    frame->bright = reg16(regs, 0x6c);
+    s_bottom.buildTicks += svcGetSystemTick() - start;
+    ++s_bottom.built;
+    return frame;
+}
+
+static const GcFrame *build_bottom(void) {
+    const GcFrame *frame = build_bottom_frame();
+    bottom_window();
+    return frame;
+}
+
 bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     if (PbW2_GpuComposeLevel() != GPUC_DRAW) return false;
     ++s_draw.asked;
@@ -387,6 +548,7 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     uint64_t start = svcGetSystemTick();
     const u8 *regs = pbw2_io;
     u32 dc = reg32(regs, 0);
+    frame->bottom = NULL;
     if (dc & 0x80u) return build_fail(WHY_BLANK);
     if (!(reg16(pbw2_io, 0x304) & 0x8000u)) return build_fail(WHY_ROUTE);
     const u16 *oam = (dc & 0x1000u) ? (const u16 *)PbW2_VramMap((void *)HW_OAM) : NULL;
@@ -417,51 +579,8 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     }
     static GcObjScene objects;
     bool haveObjs = oam && PbW2_ComposeObjSource(regs, 0, &objects);
-    for (int pri = 3; pri >= 0; --pri) {
-        for (int bg = 3; bg >= 0; --bg) {
-            if (!(dc & (0x100u << bg)) || (reg16(regs, 8 + bg * 2) & 3u) != (unsigned)pri) continue;
-            if (bg == 0) {
-                frame->backCount = frame->count;
-                continue;
-            }
-            static GcTextBg layer;
-            static GcBitmapBg bitmap;
-            int n;
-            if (PbW2_ComposeTextBgSource(regs, 0, bg, &layer)) {
-                if (sharpText) layer.liveChars = layer.chars;
-                n = PbW2_GcBuildTextBg(&layer, atlas, frame->quads + frame->count, GC_FRAME_QUADS - frame->count);
-            } else if (PbW2_ComposeBitmapBgSource(regs, 0, bg, &bitmap)) {
-                n = PbW2_GcBuildBitmapBg(&bitmap, atlas, frame->quads + frame->count, GC_FRAME_QUADS - frame->count);
-                if (n == -2) return build_fail(WHY_AFFINE);
-            } else {
-                return build_fail(WHY_NOT_TEXT);
-            }
-            if (n < 0) return build_fail(WHY_FULL);
-            if (n && frame->runCount < sizeof frame->runs / sizeof frame->runs[0]) {
-                frame->runs[frame->runCount].start = (u16)frame->count;
-                frame->runs[frame->runCount].count = (u16)n;
-                frame->runs[frame->runCount].second = (second >> bg) & 1;
-                frame->runs[frame->runCount].first = bg == blendBg;
-                frame->runs[frame->runCount].layer = (u8)(1u << bg);
-                ++frame->runCount;
-            }
-            frame->count += (unsigned)n;
-        }
-        if (haveObjs) {
-            int n = PbW2_GcBuildObjs(&objects, (unsigned)pri, atlas, frame->quads + frame->count,
-                                     GC_FRAME_QUADS - frame->count);
-            if (n < 0) return build_fail(WHY_FULL);
-            if (n && frame->runCount < sizeof frame->runs / sizeof frame->runs[0]) {
-                frame->runs[frame->runCount].start = (u16)frame->count;
-                frame->runs[frame->runCount].count = (u16)n;
-                frame->runs[frame->runCount].second = (second >> 4) & 1;
-                frame->runs[frame->runCount].first = 0;
-                frame->runs[frame->runCount].layer = 0x10;
-                ++frame->runCount;
-            }
-            frame->count += (unsigned)n;
-        }
-    }
+    unsigned why = build_layers(frame, regs, 0, sharpText, blendBg, second, haveObjs ? &objects : NULL);
+    if (why != WHY_COUNT) return build_fail(why);
     if (!build_windows(frame, regs, dc, haveObjs ? &objects : NULL)) return build_fail(WHY_WINDOW_EDGE);
     /* Sharp text: drawn at DS resolution here; the present stamps the
      * native glyphs over it (PbW2_GcText). Until then such frames
@@ -475,6 +594,8 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     s_draw.buildTicks += svcGetSystemTick() - start;
     ++s_draw.built;
     draw_window();
+    /* Timed and logged apart ([GPUC] bottom). */
+    frame->bottom = build_bottom();
     return true;
 }
 

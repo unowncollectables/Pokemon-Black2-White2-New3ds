@@ -39,4 +39,11 @@ bool PbW2_GpuComposeBuildFrame(struct GcFrame *frame);
  * not shown before) or the present had to fall back. Counters only. */
 void PbW2_GpuComposeNoteShown(bool fresh);
 void PbW2_GpuComposeNoteFallback(void);
+/* The bottom screen (setting gpu_compose_bottom, gpu_compose.c has the
+ * subset). Present thread, every present: whether the present would
+ * show a GPU-composed bottom (bottom drawn, filling the LCD with sharp
+ * scaling) and whether sharp text is in use on it. A built top frame
+ * then carries the sub engine's frame in GcFrame.bottom. */
+void PbW2_GpuComposeSetBottomState(bool allowed, bool sharpText);
+void PbW2_GpuComposeNoteBottomShown(void);
 #endif
