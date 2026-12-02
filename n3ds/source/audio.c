@@ -164,13 +164,13 @@ static void mix_pump(void) {
     u64 now = svcGetSystemTick();
     if (!windowStart) windowStart = now;
     if (now - windowStart >= 10ull * SYSCLOCK_ARM11) {
-        int peak;
-        unsigned clipped, voices;
-        WaveOut_SoftMixStats(&peak, &clipped, &voices);
-        Log_Line("AUDIO", "mixer 10s: peak %d of 32767, clamped samples %u, voices max %u, underruns %u, "
-                 "blocks %u, slowest block %llu us",
-                 peak, clipped, voices, underruns, blocks,
-                 (unsigned long long)(mixTicksMax * 1000000ull / SYSCLOCK_ARM11));
+        static const char *const kLoudness[] = {"ORIGINAL", "CLEAN", "LOUD", "MAX"};
+        WaveOutMixStats stats;
+        WaveOut_SoftMixStats(&stats);
+        Log_Line("AUDIO", "mixer 10s: peak %d of 32767 (DS level), out %d, clamped samples %u, loudness %s, "
+                 "limiter min %d%%, voices max %u, underruns %u, blocks %u, slowest block %llu us",
+                 stats.peak, stats.outPeak, stats.clipped, kLoudness[stats.loudness & 3], stats.limiterMinPercent,
+                 stats.voicesMax, underruns, blocks, (unsigned long long)(mixTicksMax * 1000000ull / SYSCLOCK_ARM11));
         windowStart = now;
         underruns = blocks = 0;
         mixTicksMax = 0;

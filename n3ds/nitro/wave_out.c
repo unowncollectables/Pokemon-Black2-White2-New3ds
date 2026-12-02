@@ -136,8 +136,69 @@ typedef struct {
 } SoftVoice;
 static SoftVoice s_soft[WAVE_HOST_CHANNELS];
 static bool s_softMix;
-static int s_softPeak;
+static int s_softPeak, s_softOutPeak;
 static unsigned s_softClipped, s_softVoicesMax;
+
+/* Loudness (setting audio_loudness, SYSTEM, needs the CPU mixer; live).
+ * 0 ORIGINAL: the DS output stage exactly, a plain 16-bit clamp.
+ * 1 CLEAN: DS level, but a look-ahead limiter turns overs down instead
+ *   of clipping them (battles peaked at 62677 of 32767 at DS level in
+ *   the first hardware log: 1069 clamped samples in 10 s).
+ * 2 LOUD: x2 (+6 dB) into the limiter. 3 MAX: x3 (+9.5 dB).
+ * The limiter delays the mix by LIM_LOOKAHEAD frames (2 ms) and holds
+ * the gain at the smallest any of those frames needs to stay under
+ * LIM_CEILING (-0.45 dBFS), approached with a ~10-frame attack, so it
+ * is down before the peak leaves the delay; it recovers with a
+ * ~180 ms release. Both channels share one gain, so the stereo image
+ * holds. A leftover over (none expected) is still clamped and counted. */
+#define LIM_LOOKAHEAD 64
+#define LIM_CEILING 31000.0f
+#define LIM_ATTACK 0.1f
+#define LIM_RELEASE (1.0f / 6000.0f)
+static volatile int s_loudness;
+static int s_limDelay[2 * LIM_LOOKAHEAD];
+static float s_limNeed[LIM_LOOKAHEAD];
+static unsigned s_limPos;
+static float s_limGain = 1.0f, s_limMinGain = 1.0f;
+static bool s_limPrimed;
+
+void WaveOut_SetLoudness(int level) {
+    s_loudness = level < 0 ? 0 : level > 3 ? 3 : level;
+}
+
+/* One frame through the loudness stage; returns the frame to output. */
+static void soft_loudness(int *left, int *right) {
+    static const float gains[] = {1.0f, 1.0f, 2.0f, 3.0f};
+    const int level = s_loudness;
+    if (!s_limPrimed) {
+        for (unsigned i = 0; i < LIM_LOOKAHEAD; ++i) s_limNeed[i] = 1.0f;
+        s_limPrimed = true;
+    }
+    float inL = (float)*left * gains[level], inR = (float)*right * gains[level];
+    float magnitude = inL < 0 ? -inL : inL;
+    float magnitudeR = inR < 0 ? -inR : inR;
+    if (magnitudeR > magnitude) magnitude = magnitudeR;
+    int outL = s_limDelay[2 * s_limPos], outR = s_limDelay[2 * s_limPos + 1];
+    s_limDelay[2 * s_limPos] = (int)inL;
+    s_limDelay[2 * s_limPos + 1] = (int)inR;
+    /* ORIGINAL: no delay, no gain, no limiting. The history keeps
+     * filling, so a switch to a limited level plays on from real audio
+     * (its first 2 ms at the old level). */
+    s_limNeed[s_limPos] = level && magnitude > LIM_CEILING ? LIM_CEILING / magnitude : 1.0f;
+    s_limPos = (s_limPos + 1) % LIM_LOOKAHEAD;
+    if (level == 0) {
+        s_limGain = 1.0f;
+        return;
+    }
+    float target = 1.0f;
+    for (unsigned i = 0; i < LIM_LOOKAHEAD; ++i)
+        if (s_limNeed[i] < target) target = s_limNeed[i];
+    if (target < s_limGain) s_limGain += (target - s_limGain) * LIM_ATTACK;
+    else s_limGain += (target - s_limGain) * LIM_RELEASE;
+    if (s_limGain < s_limMinGain) s_limMinGain = s_limGain;
+    *left = (int)((float)outL * s_limGain + (outL < 0 ? -0.5f : 0.5f));
+    *right = (int)((float)outR * s_limGain + (outR < 0 ? -0.5f : 0.5f));
+}
 
 void WaveOut_SetSoftMix(bool on) {
     s_softMix = on;
@@ -766,28 +827,40 @@ void WaveOut_SoftMixRender(short *out, unsigned frames) {
     }
     LightLock_Unlock(&s_waveLock);
     if (voices > s_softVoicesMax) s_softVoicesMax = voices;
-    for (unsigned i = 0; i < frames * 2; ++i) {
-        int sample = mix[i] >> 8;
-        int magnitude = sample < 0 ? -sample : sample;
-        if (magnitude > s_softPeak) s_softPeak = magnitude;
-        if (sample > 32767) {
-            sample = 32767;
-            ++s_softClipped;
-        } else if (sample < -32768) {
-            sample = -32768;
-            ++s_softClipped;
+    for (unsigned i = 0; i < frames; ++i) {
+        int frame[2] = {mix[2 * i] >> 8, mix[2 * i + 1] >> 8};
+        for (unsigned c = 0; c < 2; ++c) {
+            int magnitude = frame[c] < 0 ? -frame[c] : frame[c];
+            if (magnitude > s_softPeak) s_softPeak = magnitude;
         }
-        out[i] = (s16)sample;
+        soft_loudness(&frame[0], &frame[1]);
+        for (unsigned c = 0; c < 2; ++c) {
+            int sample = frame[c];
+            if (sample > 32767) {
+                sample = 32767;
+                ++s_softClipped;
+            } else if (sample < -32768) {
+                sample = -32768;
+                ++s_softClipped;
+            }
+            int magnitude = sample < 0 ? -sample : sample;
+            if (magnitude > s_softOutPeak) s_softOutPeak = magnitude;
+            out[2 * i + c] = (s16)sample;
+        }
     }
 }
 
-void WaveOut_SoftMixStats(int *peak, unsigned *clipped, unsigned *voicesMax) {
-    *peak = s_softPeak;
-    *clipped = s_softClipped;
-    *voicesMax = s_softVoicesMax;
-    s_softPeak = 0;
+void WaveOut_SoftMixStats(WaveOutMixStats *stats) {
+    stats->peak = s_softPeak;
+    stats->outPeak = s_softOutPeak;
+    stats->clipped = s_softClipped;
+    stats->voicesMax = s_softVoicesMax;
+    stats->limiterMinPercent = (int)(s_limMinGain * 100.0f + 0.5f);
+    stats->loudness = s_loudness;
+    s_softPeak = s_softOutPeak = 0;
     s_softClipped = 0;
     s_softVoicesMax = 0;
+    s_limMinGain = s_limGain;
 }
 
 #endif
