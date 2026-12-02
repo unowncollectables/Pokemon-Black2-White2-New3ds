@@ -37,6 +37,7 @@ static const struct {
     { "audio_mixer", 0 },
     { "audio_loudness", 0 },
     { "readback_split", 0 },
+    { "upload_split", 1 },
     { "battery_warn", 0 },
     { "gx_fast", 1 },
     { "g3_thread", 0 },
