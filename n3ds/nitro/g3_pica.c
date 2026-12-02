@@ -32,8 +32,20 @@ typedef struct {
     int texture;
     PicaAlphaTest test;
     unsigned translucentId;
-    bool decal, writeDepth;
+    bool decal, writeDepth, fog;
 } Batch;
+
+/* DS 3D fog on the PICA fog unit (setting gpu_fog, SoulSilver's
+ * fog3d=1): the raster samples the DS density table into the 128-entry
+ * fog LUT, indexed by the stored depth (the DS 24-bit Z over 2^24), and
+ * marks each triangle with its polygon's fog bit. Each batch turns the
+ * unit on or off; the fog colour blends into the fragment before the
+ * framebuffer blend. s_fogFrame is this frame's state, set before its
+ * finish; emit_eye always leaves the unit off for later passes. */
+static bool s_fogFrame, s_triangleFog;
+static C3D_FogLut s_fogLut;
+static float s_fogFactor[129];
+static uint32_t s_fogColor;
 
 static DVLB_s *s_shader;
 static shaderProgram_s s_program;
@@ -516,6 +528,7 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
     finish_uploads();
     ++s_frame;
     s_batchCount = s_vertexCount = 0;
+    s_fogFrame = s_triangleFog = false; /* PbW2_PicaSetFog turns it on */
     /* A fresh walk abandons any staged pair: the arena and batch
      * table it pointed into are reset by this same call. */
     s_pairStage.staged = false;
@@ -875,6 +888,27 @@ unsigned PbW2_PicaTextureAlpha(int texture) {
     return texture < 0 ? PICA_TEX_ALPHA_OPAQUE : s_texture[texture].alpha;
 }
 
+void PbW2_PicaSetFog(bool enabled, const float factor[129], uint32_t rgb) {
+    s_fogFrame = enabled;
+    s_triangleFog = false;
+    if (!enabled) return;
+    s_fogColor = rgb;
+    if (!memcmp(s_fogFactor, factor, sizeof s_fogFactor)) return;
+    memcpy(s_fogFactor, factor, sizeof s_fogFactor);
+    /* FogLut_FromArray takes the 128 values, then the 128 deltas to
+     * the next entry (the last one to the far plane's value). */
+    float data[256];
+    for (unsigned i = 0; i < 128; ++i) {
+        data[i] = factor[i];
+        data[128 + i] = factor[i + 1] - factor[i];
+    }
+    FogLut_FromArray(&s_fogLut, data);
+}
+
+void PbW2_PicaSetTriangleFog(bool fog) {
+    s_triangleFog = fog;
+}
+
 bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest test,
                       bool decal, unsigned translucentId, bool writeDepth) {
     if (s_vertexCount + 3 > VERTICES) {
@@ -891,15 +925,16 @@ bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest te
         batch = NULL;
         s_pairForceNewBatch = false;
     }
+    bool fog = s_fogFrame && s_triangleFog;
     if (!batch || batch->texture != texture || batch->test != test || batch->translucentId != translucentId
-        || batch->writeDepth != writeDepth || batch->decal != decal) {
+        || batch->writeDepth != writeDepth || batch->decal != decal || batch->fog != fog) {
         if (s_batchCount == BATCHES) {
             s_pairFail = PBW2_PAIR_FAIL_ARENA;
             s_refusal = PBW2_GPU_REFUSE_ARENA;
             return false;
         }
         batch = &s_batch[s_batchCount++];
-        *batch = (Batch){s_vertexCount, 0, texture, test, translucentId, decal, writeDepth};
+        *batch = (Batch){s_vertexCount, 0, texture, test, translucentId, decal, writeDepth, fog};
     }
     for (unsigned i = 0; i < 3; ++i) s_vertices[s_vertexCount++] = vertex[i];
     batch->count += 3;
@@ -1234,9 +1269,16 @@ static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearD
     C3D_DepthMap(true, -1.0f, 0.0f);
     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
     for (unsigned i = 1; i < 6; ++i) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+    if (s_fogFrame) {
+        C3D_FogLutBind(&s_fogLut);
+        C3D_FogColor(s_fogColor);
+    }
     const Batch *previous = NULL;
     for (unsigned i = first; i < last; ++i) {
         const Batch *batch = &s_batch[i];
+        if (s_fogFrame && batch->fog != (previous ? previous->fog : false))
+            C3D_FogGasMode(batch->fog ? GPU_FOG : GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
         if (!previous || batch->test != previous->test) {
             switch (batch->test) {
             case PICA_ALPHA_VISIBLE: C3D_AlphaTest(true, GPU_GREATER, s_alphaRef); break;
@@ -1281,6 +1323,8 @@ static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearD
         C3D_DrawArrays(GPU_TRIANGLES, batch->first, batch->count);
         previous = batch;
     }
+    /* The compositor passes that follow in this frame draw unfogged. */
+    if (s_fogFrame) C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
 }
 
 /* The wide target + readback pair (left eye / mono), allocated on

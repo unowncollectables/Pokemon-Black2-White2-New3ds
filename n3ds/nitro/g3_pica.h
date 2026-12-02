@@ -86,6 +86,13 @@ unsigned PbW2_PicaTextureAlpha(int texture);
  * Returns the number of distinct texels in an even sample (capped at
  * 64) and, through dominantPct, the share of the most common one. */
 unsigned PbW2_PicaTextureVariety(int texture, unsigned *dominantPct);
+/* DS 3D fog on the PICA fog unit (setting gpu_fog). SetFog, before a
+ * frame's triangles: enabled, the fog factor (1 = no fog, 0 = fog
+ * colour) at stored depth i/128 for i = 0..128, and the fog colour as
+ * 0xBBGGRR; disabled, the frame draws without fog. SetTriangleFog
+ * marks the following triangles with their polygon's fog bit. */
+void PbW2_PicaSetFog(bool enabled, const float factor[129], uint32_t rgb);
+void PbW2_PicaSetTriangleFog(bool fog);
 bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest test,
                       bool decal, unsigned translucentId, bool writeDepth);
 void PbW2_PicaSetNativeFine(uint16_t *fine);
@@ -175,6 +182,7 @@ enum {
     PBW2_GPU_REFUSE_ALPHATEST_FRACTIONAL, /* alpha test + translucent polygon + fractional texel alpha */
     PBW2_GPU_REFUSE_VRAM_CHANGED,     /* texture VRAM changed between submission and an immediate swap */
     PBW2_GPU_REFUSE_PAIR,             /* stereo pair stage/finish (other) */
+    PBW2_GPU_REFUSE_FOG_WBUFFER,      /* GPU fog in a W-buffer frame (depth units differ) */
     PBW2_GPU_REFUSE_COUNT
 };
 /* Returns and clears the PICA side's last refusal code. */
