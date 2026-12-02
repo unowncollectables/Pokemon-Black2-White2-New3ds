@@ -615,7 +615,29 @@ static void PbW2_FollowerPublish(GameSystem *gsys, Field *field) {
             slot->present = 1;
             slot->species = (u16)PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
             slot->form = (u8)PokeParty_GetParam(pkm, PKM_PARAM_FORM, NULL);
-            slot->sex = PokeParty_GetSex(pkm);
+            /* The sex comes from the species' personal data, and the
+             * game keeps one species loaded: with a mixed party every
+             * slot reloaded it from the card, ~20 reads and 40 to 130
+             * ms on hardware every 30 field frames (the overworld
+             * stutter, [SPIKE] update split port=). It depends only on
+             * species, form and PID, so derive it once per Pokemon. */
+            {
+                static struct {
+                    u32 pid;
+                    u16 species;
+                    u8 form, sex, valid;
+                } sexMemo[PBW2_FOLLOWER_PARTY_SLOTS];
+                u32 pid = PokeParty_GetParam(pkm, PKM_PARAM_PID, NULL);
+                if (!sexMemo[i].valid || sexMemo[i].pid != pid || sexMemo[i].species != slot->species ||
+                    sexMemo[i].form != slot->form) {
+                    sexMemo[i].pid = pid;
+                    sexMemo[i].species = slot->species;
+                    sexMemo[i].form = slot->form;
+                    sexMemo[i].sex = PokeParty_GetSex(pkm);
+                    sexMemo[i].valid = 1;
+                }
+                slot->sex = sexMemo[i].sex;
+            }
             slot->shiny = PokeParty_IsRare(pkm);
             slot->egg = PokeParty_GetParam(pkm, PKM_PARAM_IS_EGG, NULL) != 0;
             slot->status = PokeParty_GetParam(pkm, PKM_PARAM_STATUS, NULL);
