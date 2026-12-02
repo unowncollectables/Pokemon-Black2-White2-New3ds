@@ -28,7 +28,9 @@
 #include "g3_raster.h"
 #include "host.h"
 #include "log.h"
+#include "upd_prof.h"
 #include "vram_host_api.h"
+#include <string.h>
 #endif
 #include "system/printsys.h"
 #include "system/savedata/save_control.h"
@@ -54,6 +56,46 @@ static void setMonoSnd(const Config *config);
 BOOL g_MainMemoryPriorityBlocked;
 
 #ifdef PBW2_N3DS
+/* Update split (upd_prof.h): the zones' ticks for the frame in
+ * progress, rolled up and cleared by LogFramePhases. */
+uint64_t PbW2_UpdProf[UPD_COUNT];
+
+/* One update split as a tree, in two log lines (the log caps a line
+ * at 512 bytes): the update's top level and the field's routines.
+ * Times are tenths of a millisecond so a 0.3 ms zone and a 45 ms one
+ * read on the same line. Zones that nest print inside their parent;
+ * "rest" is the parent's time that no child zone covers. */
+static void LogUpdateSplit(const char *tag, const char *label, const u64 *z, u64 updateUsec, unsigned frames,
+                           u32 readCalls, u32 readBytes, u32 readUsec) {
+#define T(ticks) (unsigned)((ticks) / frames / 26811ull) / 10, (unsigned)((ticks) / frames / 26811ull) % 10
+#define REST(parent, children) T((parent) > (children) ? (parent) - (children) : 0)
+    /* update= comes in microseconds (OS ticks); the zones in system ticks (~268 per us) */
+    u64 update = updateUsec * 268111856ull / 1000000ull;
+    u64 top = z[UPD_INPUT] + z[UPD_PROCS] + z[UPD_RTC] + z[UPD_GAME];
+    u64 gsys = z[UPD_EVENTS] + z[UPD_SUBPROC] + z[UPD_GSTAIL];
+    u64 run = z[UPD_R_ZONE] + z[UPD_R_CTRL] + z[UPD_R_MISC] + z[UPD_R_ACTOR] + z[UPD_R_PORT] + z[UPD_R_EFF] +
+              z[UPD_R_TASK] + z[UPD_R_G3D] + z[UPD_R_MAP] + z[UPD_R_DRAW];
+    u64 alt = z[UPD_A_LOAD] + z[UPD_A_MISC] + z[UPD_A_DRAW];
+    Log_Line(tag,
+             "%s: update %u.%u = input %u.%u, procs %u.%u [events %u.%u, subproc %u.%u (field %u.%u, other procs "
+             "%u.%u), gsys tail %u.%u, rest %u.%u], rtc %u.%u, game %u.%u (sound %u.%u), outside %u.%u; FS reads %u "
+             "(%u KiB, %u.%u ms)",
+             label, T(update), T(z[UPD_INPUT]), T(z[UPD_PROCS]), T(z[UPD_EVENTS]), T(z[UPD_SUBPROC]), T(z[UPD_FIELD]),
+             REST(z[UPD_SUBPROC], z[UPD_FIELD]), T(z[UPD_GSTAIL]), REST(z[UPD_PROCS], gsys), T(z[UPD_RTC]),
+             T(z[UPD_GAME]), T(z[UPD_SOUND]), REST(update, top), readCalls / frames, readBytes / frames / 1024,
+             readUsec / frames / 1000, readUsec / frames / 100 % 10);
+    Log_Line(tag,
+             "%s field: run %u.%u (zone %u.%u, ctrl %u.%u, misc %u.%u, actors %u.%u, port %u.%u, effects %u.%u, "
+             "tasks %u.%u, g3d %u.%u, map %u.%u, draw %u.%u, rest %u.%u), alt %u.%u (loader %u.%u, misc %u.%u, "
+             "draw %u.%u, rest %u.%u), other routines %u.%u",
+             label, T(z[UPD_RUN]), T(z[UPD_R_ZONE]), T(z[UPD_R_CTRL]), T(z[UPD_R_MISC]), T(z[UPD_R_ACTOR]),
+             T(z[UPD_R_PORT]), T(z[UPD_R_EFF]), T(z[UPD_R_TASK]), T(z[UPD_R_G3D]), T(z[UPD_R_MAP]), T(z[UPD_R_DRAW]),
+             REST(z[UPD_RUN], run), T(z[UPD_ALT]), T(z[UPD_A_LOAD]), T(z[UPD_A_MISC]), T(z[UPD_A_DRAW]),
+             REST(z[UPD_ALT], alt), REST(z[UPD_FIELD], z[UPD_RUN] + z[UPD_ALT]));
+#undef REST
+#undef T
+}
+
 static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u64 transferEnd, u64 finish) {
     static struct {
         u64 start;
@@ -79,6 +121,11 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
          * loaded into VRAM and 3D commands issued. */
         u64 worstWait, worstUncompress;
         u32 worstVram, worstCmds;
+        /* The update split (upd_prof.h): window sums and the worst
+         * frame's own zones, with its FS reads (cache hits too). */
+        u64 updWin[UPD_COUNT], updWorst[UPD_COUNT];
+        u32 readCalls, readBytes, readUsec;
+        u32 worstReadCalls, worstReadBytes, worstReadUsec;
     } profile;
     /* Counter values at the end of the previous frame. */
     static u64 lastWait, lastUncompress;
@@ -96,6 +143,13 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
      * the frame that just ended. */
     u32 frameFillCount = 0, frameFillUsec = 0;
     PbW2_FsTakeFrameFillStats(&frameFillCount, &frameFillUsec);
+    u32 frameReadCalls = 0, frameReadBytes = 0, frameReadUsec = 0;
+    PbW2_FsTakeFrameReadStats(&frameReadCalls, &frameReadBytes, &frameReadUsec);
+    profile.readCalls += frameReadCalls;
+    profile.readBytes += frameReadBytes;
+    profile.readUsec += frameReadUsec;
+    for (unsigned i = 0; i < UPD_COUNT; ++i)
+        profile.updWin[i] += PbW2_UpdProf[i];
     static PbW2_G3ProfCounters gxSnap;
     if (!profile.samples) {
         profile.start = start;
@@ -121,8 +175,13 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
             profile.worstUncompress = frameUncompress;
             profile.worstVram = frameVram;
             profile.worstCmds = frameCmds;
+            memcpy(profile.updWorst, PbW2_UpdProf, sizeof profile.updWorst);
+            profile.worstReadCalls = frameReadCalls;
+            profile.worstReadBytes = frameReadBytes;
+            profile.worstReadUsec = frameReadUsec;
         }
     }
+    memset(PbW2_UpdProf, 0, sizeof PbW2_UpdProf);
     if (finish - profile.start >= OS_MilliSecondsToTicks(4000)) {
         /* Fill accounting for the same window (find #5's instrument):
          * how many content-cache fills hit the card and what their
@@ -138,6 +197,9 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
             (unsigned)(OS_TicksToMicroSeconds(profile.wait) / profile.samples),
             (unsigned)(OS_TicksToMicroSeconds(profile.transfers) / profile.samples),
             (unsigned)(OS_TicksToMicroSeconds(profile.render) / profile.samples), fillCount, fillUsec / 1000);
+        /* Update split, window average per frame (upd_prof.h). */
+        LogUpdateSplit("PERF2", "update split avg ms", profile.updWin, OS_TicksToMicroSeconds(profile.update),
+                       profile.samples, profile.readCalls, profile.readBytes, profile.readUsec);
         /* GX share of the same window (grok/field-perf): the time
          * inside the 3D FIFO decoder (part of update=) and the
          * geometry it produced, per main-loop frame. The field had no
@@ -206,8 +268,11 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                 Log_Line("SPIKE",
                          "worst frame split: 3D worker waits %u ms, LZ decode %u ms, VRAM loads %u KiB, 3D commands %u",
                          (unsigned)(profile.worstWait / 268111ull), /* ARM11 system ticks */
-                         (unsigned)(profile.worstUncompress / 268111ull),
-                         (unsigned)(profile.worstVram / 1024), (unsigned)profile.worstCmds);
+                         (unsigned)(profile.worstUncompress / 268111ull), (unsigned)(profile.worstVram / 1024),
+                         (unsigned)profile.worstCmds);
+                LogUpdateSplit("SPIKE", "worst frame update split ms", profile.updWorst,
+                               OS_TicksToMicroSeconds(profile.worst[0]), 1, profile.worstReadCalls,
+                               profile.worstReadBytes, profile.worstReadUsec);
                 if (fillCount) {
                     Log_Line("SPIKE",
                              "worst frame %u ms, dominant %s (%u ms); frame fills=%u fillms=%u; window fills=%u "
@@ -229,6 +294,8 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
         }
         profile.update = profile.submit = profile.wait = profile.transfers = profile.render = 0;
         profile.samples = 0;
+        memset(profile.updWin, 0, sizeof profile.updWin);
+        profile.readCalls = profile.readBytes = profile.readUsec = 0;
     }
 }
 #endif
@@ -258,9 +325,13 @@ void main(void) {
 
         Machine_ProcessExitRequest();
         GFLAppUpdate();
+#ifdef PBW2_N3DS
+        PBW2_UPD_BEGIN(UPD_GAME);
+#endif
         GameUpdate();
         GflUse_NoOpFrameHook();
 #ifdef PBW2_N3DS
+        PBW2_UPD_END(UPD_GAME);
         u64 updateEnd = OS_GetTick();
         Pbw2_HostGamePhaseSet(PBW2_PHASE_SUBMIT);
         PbW2_G3RasterDeferSwap(true);
@@ -388,8 +459,14 @@ static void GameUpdate(void) {
     BrightnessController_Update();
     GFL_WipeMain();
     GFL_NetErrUpdate();
+#ifdef PBW2_N3DS
+    PBW2_UPD_BEGIN(UPD_SOUND);
+#endif
     GFL_SndUpdate();
     PokeVoice_Update();
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_SOUND);
+#endif
     GameBeaconSys_Update();
     PassPower_Update();
 }

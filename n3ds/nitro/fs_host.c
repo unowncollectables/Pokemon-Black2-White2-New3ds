@@ -1261,7 +1261,7 @@ BOOL FS_OpenFile(FSFile *file, const char *path) {
     return TRUE;
 }
 
-s32 FS_ReadFile(FSFile *file, void *dest, s32 size) {
+static s32 fs_read_file_body(FSFile *file, void *dest, s32 size) {
     if (!file || !FS_IsFile(file) || size < 0 || (size > 0 && !dest)) {
         if (file) {
             file->error = FS_RESULT_INVALID_PARAMETER;
@@ -1379,6 +1379,31 @@ s32 FS_ReadFile(FSFile *file, void *dest, s32 size) {
     }
     range->position += size;
     return size;
+}
+
+/* Update split (upd_prof.h): every FS_ReadFile's count, bytes and wall
+ * time, cache hits included, so the SPIKE autopsy can tell game CPU
+ * from reads served out of the content cache (the fills counters only
+ * see reads that reached the card). Counters only. */
+static uint32_t s_readCalls, s_readBytes;
+static uint64_t s_readTicks;
+
+void PbW2_FsTakeFrameReadStats(uint32_t *calls, uint32_t *bytes, uint32_t *usec) {
+    if (calls) *calls = s_readCalls;
+    if (bytes) *bytes = s_readBytes;
+    if (usec) *usec = (uint32_t)(s_readTicks * 1000000ull / SYSCLOCK_ARM11);
+    s_readCalls = 0;
+    s_readBytes = 0;
+    s_readTicks = 0;
+}
+
+s32 FS_ReadFile(FSFile *file, void *dest, s32 size) {
+    uint64_t start = svcGetSystemTick();
+    s32 got = fs_read_file_body(file, dest, size);
+    s_readTicks += svcGetSystemTick() - start;
+    ++s_readCalls;
+    if (got > 0) s_readBytes += (uint32_t)got;
+    return got;
 }
 
 BOOL FS_SeekFile(FSFile *file, s32 offset, FSSeekFileMode whence) {
