@@ -94,13 +94,13 @@ GAME_RSP := $(CURDIR)/../build/n3ds/$(shell echo $(GAME) | tr A-Z a-z)/game_obje
 GAME_LDFLAGS := @$(GAME_RSP)
 ifneq ($(PBW2_GPU_GEOMETRY),0)
 CFLAGS += -DPBW2_GPU_GEOMETRY
-SHELL_SRC += nitro/g3_pica.c
+SHELL_SRC += nitro/g3_pica.c nitro/fps60.c
 GPU_SHADER := $(BUILD)/g3_pass.o
 LIBS := -lcitro3d $(LIBS)
 .PHONY: test-g3
 test-g3: $(BUILD)/g3_fidelity.3dsx
 
-G3_TEST_SRC := tests/g3_fidelity.c nitro/g3_pica.c nitro/g3_intercept.c nitro/g3_raster.c nitro/g3_replay.c nitro/ds2d_compose.c nitro/gpu_compose.c \
+G3_TEST_SRC := tests/g3_fidelity.c nitro/g3_pica.c nitro/g3_intercept.c nitro/g3_raster.c nitro/g3_replay.c nitro/ds2d_compose.c nitro/gpu_compose.c nitro/fps60.c \
 	nitro/vram_host.c nitro/vram_dma.c nitro/affine_track.c nitro/cp_div_host.c nitro/fx_host.c nitro/game_text.c \
 	nitro/wide_layout.c nitro/scene.c nitro/gc_atlas.c source/workers.c
 G3_TEST_MTX := $(foreach size,43 44,../build/n3ds/$(GAME_SYM)/obj/lib/nitro/src/fx/fx_mtx$(size).o)
