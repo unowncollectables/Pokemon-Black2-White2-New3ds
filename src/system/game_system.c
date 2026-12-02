@@ -27,6 +27,9 @@
 #include "system/playtime_ctrl.h"
 #include "system/savedata/c_gear_savedata.h"
 #include "system/savedata/save_control.h"
+#ifdef PBW2_N3DS
+#include "upd_prof.h"
+#endif
 
 // The game system: the process that runs the game from the title screen's choice on, and the accessors of what it
 // owns. The file's name is a guess, from the GameSystem and GSYS names: the ROM has no string for it. The functions'
@@ -261,17 +264,31 @@ static BOOL GSYS_Update(GameSystem *gsys) {
     if (GameData_Is30FPSMode(gsys->gameData)) {
         GCTX_HIDSetUpdateRate(30);
     }
+#ifdef PBW2_N3DS
+    PBW2_UPD_BEGIN(UPD_EVENTS);
+#endif
     if (!GameData_Is30FPSSkipFrame(gsys->gameData)) {
         GSYS_FeedEventsFromProvider(gsys, gsys->eventProvider, gsys->eventProviderData);
         GSYS_UpdateGameCommBoot(gsys);
         GSYS_UpdateEvents(gsys);
         GameCommSys_Main(gsys->comm);
     }
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_EVENTS);
+    PBW2_UPD_BEGIN(UPD_SUBPROC);
+#endif
     gsys->procManagerState = GFL_ProcMgrUpdate(gsys->procManager);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_SUBPROC);
+    PBW2_UPD_BEGIN(UPD_GSTAIL);
+#endif
     FieldSnd_Update(GameData_GetFieldSoundSystem(gsys->gameData));
     ISS_Update(gsys->iss);
     GameSystemTimer_Update(gsys->gameData);
     LinkFestival_Update(gsys->festival);
+#ifdef PBW2_N3DS
+    PBW2_UPD_END(UPD_GSTAIL);
+#endif
     if (GameData_Is30FPSMode(gsys->gameData)) {
         GCTX_HIDSetUpdateRate(60);
     }
