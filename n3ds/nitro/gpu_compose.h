@@ -56,6 +56,12 @@ void PbW2_GpuComposeSetStereoState(bool allowed);
 bool PbW2_GpuComposeStereoAllowed(void);
 bool PbW2_GpuComposeBuildStereoFrame(struct GcFrame *frame, bool layerDepth);
 void PbW2_GpuComposeNoteStereoTranslucent(void);
+/* Setting gpu_compose_stereo_blend (present thread, every present): a
+ * stereo pair may also carry an acting alpha blend, a brightness effect
+ * or translucent 3D, which the GPU blends in 8 bits where the CPU stereo
+ * path uses five (pixels can be one level apart, as on the flat path). */
+void PbW2_GpuComposeSetStereoBlend(bool allowed);
+bool PbW2_GpuComposeStereoBlend(void);
 /* Present thread: a GPU-composed picture was shown (fresh = a picture
  * not shown before) or the present had to fall back. Counters only. */
 void PbW2_GpuComposeNoteShown(bool fresh);
