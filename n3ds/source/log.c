@@ -525,7 +525,8 @@ bool Log_Init(void) {
                             : !strcmp(fate, "first") ? "none" : fate;
     health_append("[boot] prev=%s prev_errors=%u mode=%s\n", health_fate, prev_errors,
                   s_verbose ? "verbose" : "quiet");
-    Log_Line("3DS", "%s port log (build %d)", PBW2_GAME_NAME, PBW2_BUILD_NUMBER);
+    Log_Line("3DS", "%s port log (build %d, %s, %s)", PBW2_GAME_NAME, PBW2_BUILD_NUMBER, PBW2_BUILD_COMMIT,
+             __DATE__);
     Log_Line("3DS", "optimised library trees: %s (-O2; PBW2_GAME_OPT_LIBS=none = all game C at -O0)",
              PBW2_GAME_OPT_LIBS);
     Log_Line("3DS", "optimised game trees: %s (-O2; PBW2_GAME_OPT_SRC=none = src/ at -O0)",
