@@ -1,0 +1,50 @@
+# Changelog
+
+What changed in the New 3DS port, newest first, one line per merged pull
+request. Earlier work (before #50) is in the git history and in
+[archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
+notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
+
+## 2026-12-03
+
+- #83 60 fps field: an in-between 3D picture between field frames (setting
+  `fps60`, off by default; needs the GPU compositor on DRAW).
+
+## 2026-12-02
+
+- Defaults: the owner's proven setup is the built-in default (GPU compositor
+  on DRAW with windows, split readback, async readback); the texture-state
+  cache row is removed. Short HANDOFF, this changelog and release notes.
+- #76 Split the field's 3D draw and measure the game core at boot.
+- #75 Convert a door's new textures on three cores at once.
+- #74 Draw the bottom screen on the GPU compositor.
+- #73 Shorten the in-game save pause.
+- #72 Serve cached file reads without reopening files on the SD card (zone swap hitches).
+- #71 Stop the follower feed reloading species data every second (overworld stutter).
+- #70 Split the game update by subsystem in the stutter log.
+- #69 Sound pass 3: Loudness setting with a look-ahead limiter.
+- #68 Sound pass 2: CPU mixer with the DS sound chip's math.
+
+## 2026-12-01
+
+- #67 Sound pass 1: DS clamp, envelope decibels, proven pitch defaults.
+- #66 Sharp text on the GPU compositor, and a stutter breakdown in the log.
+- #65 Compose door transitions on the GPU.
+- #64 Fix the flat Pokémon Center and the area preloader.
+- #63 3D worker thread: finish the frame during the VBlank wait.
+- #62 3D worker thread on core 2 (off by default).
+- #61 Deferred raster submission, step 1 of the 3D worker thread.
+- #60 Default shell links again; test targets build on their own.
+- #59 Display defaults on (GPU geometry, widescreen 3D, sharp text) and port rules aligned with SoulSilver.
+- #58 Interiors: texture-state diagnostics and texcoord hardening.
+- #57 Deep audit: port-layer bug fixes, stub implementations (Mono, bag sort).
+- #56 Run 37 bug-fix pass: frame pacing, full bottom screen, battle Y page.
+- #55 QoL pack C: hunt sidecar, ZR hunt page, first Battle Y info overlay.
+- #54 QoL pack B: DS soft reset, fast text, hold-B and auto-advance, auto-run.
+- #53 QoL pack A: 3D strength, sharp menu text, follower slot, date effects, screenshot dump.
+
+## 2026-11-30
+
+- #52 GPU compose windows, lighting memo table, battle-bottom wide edge, low notes.
+- #51 Fix a battle hang from #50: flush the command list before the alpha-blend compose split.
+- #50 GPU 2D alpha blends and an exit crash fix in the GSP thread.
