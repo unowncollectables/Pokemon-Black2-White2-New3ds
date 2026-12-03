@@ -761,6 +761,10 @@ void GxShim_Present(uint32_t flags) {
                               (options & DISPLAY_WIDE_FIELD) && (options & DISPLAY_SHARP_PIXELS) &&
                               PbW2_ConfigGetBool("gpu_compose_stereo", false);
             PbW2_GpuComposeSetStereoState(gcStereoOk);
+            /* Stereo pairs with blends or translucent 3D on the GPU
+             * too (setting gpu_compose_stereo_blend, SYSTEM tab,
+             * default off): up to one level apart from the CPU's. */
+            PbW2_GpuComposeSetStereoBlend(gcStereoOk && PbW2_ConfigGetBool("gpu_compose_stereo_blend", false));
             /* The bottom screen on the GPU (setting gpu_compose_bottom,
              * SYSTEM tab, default on; only with gpu_compose = DRAW): a
              * GPU-composed top frame also carries the sub engine's

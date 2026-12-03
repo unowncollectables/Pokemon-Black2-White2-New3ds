@@ -272,7 +272,7 @@ void PbW2_GpuComposeCensus(const u8 *regs, int is_sub, const u16 *oam) {
  * within a priority BG3..BG0 (BG0, the 3D layer, wins a tie among BGs)
  * and then that priority's OBJs. Everything drawn before BG0 is
  * behind the 3D layer. */
-static bool s_presentAllowed, s_presentSharpText, s_presentStereoAllowed;
+static bool s_presentAllowed, s_presentSharpText, s_presentStereoAllowed, s_presentStereoBlend;
 
 enum {
     WHY_LEVEL, WHY_PRESENT, WHY_BLANK, WHY_ROUTE, WHY_NO3D, WHY_SUBSET, WHY_NOT_TEXT, WHY_FULL, WHY_TEXT,
@@ -306,6 +306,14 @@ void PbW2_GpuComposeSetStereoState(bool allowed) {
 
 bool PbW2_GpuComposeStereoAllowed(void) {
     return __atomic_load_n(&s_presentStereoAllowed, __ATOMIC_RELAXED);
+}
+
+void PbW2_GpuComposeSetStereoBlend(bool allowed) {
+    __atomic_store_n(&s_presentStereoBlend, allowed, __ATOMIC_RELAXED);
+}
+
+bool PbW2_GpuComposeStereoBlend(void) {
+    return __atomic_load_n(&s_presentStereoBlend, __ATOMIC_RELAXED);
 }
 
 void PbW2_GpuComposeNoteStereoTranslucent(void) {
@@ -612,8 +620,12 @@ static bool build_frame(GcFrame *frame, bool stereo, bool layerDepth) {
     if (blendBg > 0 && !PbW2_PicaGcCanBlend()) return build_fail(WHY_BLEND);
     /* An acting alpha blend agrees with the CPU only within a level
      * (the native top re-blends to approach it; the DS-resolution
-     * stereo compose blends in five bits): stereo stays exact. */
-    if (stereo && blendBg > 0) return build_fail(WHY_STEREO_BLEND);
+     * stereo compose blends in five bits): stereo stays exact unless
+     * gpu_compose_stereo_blend accepts that level, as the flat path
+     * does (the field's haze blends every frame, so without it the 3D
+     * slider kept the whole field on the CPU at 15-18 fps). */
+    bool stereoBlend = stereo && __atomic_load_n(&s_presentStereoBlend, __ATOMIC_RELAXED);
+    if (stereo && !stereoBlend && blendBg > 0) return build_fail(WHY_STEREO_BLEND);
     unsigned second = (bldcnt >> 8) & 0x3f;
     frame->blend = blendBg > 0;
     frame->runCount = 0;
@@ -633,7 +645,7 @@ static bool build_frame(GcFrame *frame, bool stereo, bool layerDepth) {
         frame->brightFactor = (u8)(factor > 16 ? 16 : factor);
         /* The GPU's 8-bit brightness is within a level of compose's:
          * stereo stays exact, as for an acting blend. */
-        if (stereo) return build_fail(WHY_STEREO_BLEND);
+        if (stereo && !stereoBlend) return build_fail(WHY_STEREO_BLEND);
         second = bldcnt & 0x3f;
         frame->backdropSecond = (second >> 5) & 1;
         frame->bg0Second = second & 1;
