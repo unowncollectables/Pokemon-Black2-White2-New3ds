@@ -751,6 +751,16 @@ void GxShim_Present(uint32_t flags) {
             PbW2_GpuComposeSetPresentState(PbW2_GpuComposeLevel() == GPUC_DRAW && top && !s_stereoOn &&
                                                (options & DISPLAY_WIDE_FIELD),
                                            topInk != NULL);
+            /* The 3D slider on the GPU (setting gpu_compose_stereo,
+             * SYSTEM tab, default off; only with gpu_compose = DRAW):
+             * the stereo eyes (each the 320x192 wide sides picture)
+             * are the GPU pass's pictures exactly when the present
+             * scales them its way - nearest 5/4 over the whole LCD,
+             * sharp scaling on. */
+            bool gcStereoOk = PbW2_GpuComposeLevel() == GPUC_DRAW && top && s_stereoOn &&
+                              (options & DISPLAY_WIDE_FIELD) && (options & DISPLAY_SHARP_PIXELS) &&
+                              PbW2_ConfigGetBool("gpu_compose_stereo", false);
+            PbW2_GpuComposeSetStereoState(gcStereoOk);
             /* The bottom screen on the GPU (setting gpu_compose_bottom,
              * SYSTEM tab, default on; only with gpu_compose = DRAW): a
              * GPU-composed top frame also carries the sub engine's
@@ -759,7 +769,8 @@ void GxShim_Present(uint32_t flags) {
              * fill) with nearest sampling (sharp scaling) - so the
              * pictures are the same pixels. */
             u16 gcbStride = 0, gcbWidth = 0;
-            bool gcBottomOk = PbW2_GpuComposeLevel() == GPUC_DRAW && top && bottom && !s_stereoOn && bottomFill &&
+            bool gcBottomOk = PbW2_GpuComposeLevel() == GPUC_DRAW && top && bottom && (!s_stereoOn || gcStereoOk) &&
+                              bottomFill &&
                               (bottomOptions & DISPLAY_SHARP_PIXELS) && landscape_fb(GFX_BOTTOM, &gcbStride, &gcbWidth) &&
                               gcbStride == 240 && gcbWidth == 320 && PbW2_ConfigGetBool("gpu_compose_bottom", true);
             PbW2_GpuComposeSetBottomState(gcBottomOk, bottomInk != NULL);
@@ -849,7 +860,12 @@ void GxShim_Present(uint32_t flags) {
                  * breaks the reuse streak (see the cache's comment). */
                 s_wideBotValid = false;
             }
-            if (s_stereoOn && top) {
+            /* A stereo GPU-composed top carries both eyes: no right
+             * compose (and no snapshot for it). */
+            const u16 *gcTop = top ? PbW2_ComposeGcTop(NULL) : NULL;
+            const u16 *gcRight = gcTop ? PbW2_ComposeGcTopRight() : NULL;
+            bool cpuStereo = s_stereoOn && top && !gcRight;
+            if (cpuStereo) {
                 const u16 *snapSides = PbW2_TopSides();
                 if (snapSides) {
                     memcpy(s_leftSides, snapSides, sizeof s_leftSides);
@@ -868,7 +884,7 @@ void GxShim_Present(uint32_t flags) {
             }
             u32 *rightInk = NULL;
             bool rightKicked = false;
-            if (s_stereoOn && top) {
+            if (cpuStereo) {
                 rightInk = sharpText && ((options & DISPLAY_TOP_FIT) | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD)
                                ? s_topInkRight : NULL;
                 PbW2_ComposeSetEyeShift(eyeShift);
@@ -876,15 +892,15 @@ void GxShim_Present(uint32_t flags) {
                 if (!rightKicked)
                     PbW2_ComposeScreensWithText(s_topRight, NULL, rightInk, NULL);
             }
-            const u16 *gcTop = top ? PbW2_ComposeGcTop(NULL) : NULL;
             if (gcTop) {
                 draw_gc_top(gcTop, PbW2_ComposeGcTopBright());
                 /* Sharp text over the GPU picture: the compose's ink
                  * pass left the ink and the DS picture in topInk / top
                  * (only for frames with glyph tiles; else no ink). */
                 if (topInk) draw_native_text(GFX_TOP, top, GAME_WIDTH, topInk, true);
-                /* A GPU bottom reads the same set: released after it. */
-                if (!gcBottom) PbW2_ComposeReleaseGcTop();
+                /* A GPU bottom or right eye reads the same set:
+                 * released after them. */
+                if (!gcBottom && !gcRight) PbW2_ComposeReleaseGcTop();
             } else if (top) {
                 /* Through the configured presentation chain (wide
                  * layout / native / wide sides / centre), for the
@@ -899,7 +915,7 @@ void GxShim_Present(uint32_t flags) {
             if (gcBottom) {
                 draw_gc_bottom(gcBottom, gcBottomSeq, gcBottomBright);
                 PbW2_GpuComposeNoteBottomShown();
-                PbW2_ComposeReleaseGcTop();
+                if (!gcRight) PbW2_ComposeReleaseGcTop();
             } else {
                 if (bottom && wideBottom && (options & DISPLAY_WIDE_FIELD) && !bottomFill) {
                     Present_DrawBottomCached(NULL, 0, NULL);
@@ -920,7 +936,16 @@ void GxShim_Present(uint32_t flags) {
             }
             uint64_t phBottomDraw = svcGetSystemTick();
             uint64_t phRightJoin = phBottomDraw, phEnd = phBottomDraw;
-            if (s_stereoOn && top) {
+            if (gcRight) {
+                /* The right eye of the GPU pair: its own 3D layer under
+                 * the same 2D frame, so the same ink stamps it. */
+                s_drawSide = GFX_RIGHT;
+                draw_gc_top(gcRight, PbW2_ComposeGcTopBright());
+                if (topInk) draw_native_text(GFX_TOP, top, GAME_WIDTH, topInk, true);
+                s_drawSide = GFX_LEFT;
+                PbW2_ComposeReleaseGcTop();
+                phEnd = svcGetSystemTick();
+            } else if (s_stereoOn && top) {
                 /* The bottom screen has no second eye and was already
                  * drawn from the left pass; draw the right eye the
                  * worker composed (or the inline compose above),
