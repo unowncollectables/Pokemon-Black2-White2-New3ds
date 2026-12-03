@@ -339,12 +339,46 @@ static u16 s_toon[32];
 static bool s_edgeEnabled;
 static u16 s_edgeColors[8];
 typedef struct {
-    bool enabled, alphaOnly;
+    /* gpu: this frame's fog draws on the PICA fog unit (setting
+     * gpu_fog) instead of sending the frame to the software path. */
+    bool enabled, alphaOnly, gpu;
     unsigned offset, shift;
     u32 color;
     u8 density[32];
 } FogState;
 static FogState s_fog;
+/* Setting gpu_fog (SYSTEM tab, default on): fog frames (rain, haze)
+ * stay on the GPU. Off sends them to the software rasterizer, as
+ * before (4 fps in the field in the rain on hardware). */
+static bool s_gpuFogSetting = true;
+
+void PbW2_G3RasterSetGpuFog(bool enabled) {
+    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
+    if (enabled != s_gpuFogSetting)
+        Log_Line("GPU", "fog on the GPU: %s (setting gpu_fog, SYSTEM tab)", enabled ? "on" : "off");
+    s_gpuFogSetting = enabled;
+}
+
+#ifdef PBW2_GPU_GEOMETRY
+/* One line per new fog setup (the first eight of a boot) and a count
+ * every 600 GPU fog frames, so a log shows when rain or haze is up. */
+static void log_gpu_fog(void) {
+    static unsigned frames, lines;
+    static u32 lastColor = ~0u, lastOffset = ~0u;
+    ++frames;
+    if (lines < 8 && (s_fog.color != lastColor || s_fog.offset != lastOffset)) {
+        ++lines;
+        lastColor = s_fog.color;
+        lastOffset = s_fog.offset;
+        Log_Line("GPU", "fog on the GPU: colour %05x alpha %u, offset %04x, shift %u, density %u..%u, clear fog %u "
+                 "(setting gpu_fog, SYSTEM tab)",
+                 (unsigned)(s_fog.color & 0x7fff), (unsigned)((s_fog.color >> 16) & 31), s_fog.offset >> 9,
+                 s_fog.shift, s_fog.density[0], s_fog.density[31],
+                 (s_clearColor & REG_G3X_CLEAR_COLOR_F_MASK) ? 1u : 0u);
+    }
+    if (frames % 600 == 0) Log_Line("GPU", "fog on the GPU: %u fog frames so far", frames);
+}
+#endif
 enum { FOG_ENABLED = 0x80, FOG_CLEAR_DEPTH = 0x40 };
 #ifdef PBW2_GPU_GEOMETRY
 enum { GPU_TRIANGLES_MAX = 8192, GPU_TEXTURES_MAX = 256 };
@@ -367,6 +401,7 @@ typedef struct {
 typedef struct {
     unsigned triangles, materials, width, alphaRef, flags;
     u32 clearColor, clearDepth;
+    u32 fog; /* fog_key(): a frame reuses only under the same fog */
 } PicaFrameKey;
 
 static GpuTriangle s_geometry[2][GPU_TRIANGLES_MAX];
@@ -815,7 +850,7 @@ static void start_frame(void) {
     if (s_edgeEnabled) {
         for (unsigned i = 0; i < 8; ++i) s_edgeColors[i] = r->edge[i];
     }
-    s_fog.enabled = false;
+    s_fog.enabled = s_fog.gpu = false;
     if (control & REG_G3X_DISP3DCNT_FME_MASK) {
         s_fog.alphaOnly = (control & REG_G3X_DISP3DCNT_FMOD_MASK) != 0;
         s_fog.shift = (control & REG_G3X_DISP3DCNT_FOG_SHIFT_MASK) >> REG_G3X_DISP3DCNT_FOG_SHIFT_SHIFT;
@@ -864,9 +899,18 @@ static void start_frame(void) {
         report_gpu_fallback(GPU_FALLBACK_EDGE, "edge marking");
         s_gpuFrame = false;
     }
-    if (s_gpuFrame && s_fog.enabled && (s_clearColor & REG_G3X_CLEAR_COLOR_F_MASK)) {
-        report_gpu_fallback(GPU_FALLBACK_FOG, "fog");
-        s_gpuFrame = false;
+    if (s_gpuFrame && s_fog.enabled) {
+        /* The PICA fog unit fogs colour only and indexes Z depth: an
+         * alpha-only fog and a W-buffer frame keep the software fog. */
+        s_fog.gpu = s_gpuFogSetting && !s_fog.alphaOnly && !s_wBuffer;
+        if (s_fog.gpu) {
+            log_gpu_fog();
+        } else if (s_clearColor & REG_G3X_CLEAR_COLOR_F_MASK) {
+            report_gpu_fallback(GPU_FALLBACK_FOG, !s_gpuFogSetting ? "fog (setting gpu_fog off)"
+                                                  : s_fog.alphaOnly ? "fog (alpha only)"
+                                                                    : "fog (W-buffer)");
+            s_gpuFrame = false;
+        }
     }
     s_gpuCount = s_gpuMaterialCount = s_lastMaterial = 0;
     ++s_materialGen;
@@ -1321,6 +1365,58 @@ static void apply_fog(void) {
         s_drawing->color[i] = color | (alpha != 0 ? 0x8000 : 0);
     }
 }
+
+#ifdef PBW2_GPU_GEOMETRY
+/* GPU fog (setting gpu_fog). The PICA fog unit takes the fog factor
+ * (1 = fragment, 0 = fog colour) from a 128-entry LUT indexed by the
+ * stored depth, which is the DS Z (vertex z after the depth map, see
+ * render_eye_with_pica), so entry i is the DS density at 24-bit depth
+ * i << 17, converted as apply_fog converts a software depth. A
+ * fragment takes the fog by its own polygon's fog bit; the DS ANDs
+ * the bits of a pixel's opaque and translucent polygons and fogs the
+ * blended pixel once, which differs only where a translucent polygon
+ * and the one behind it disagree. The fog's alpha is left out: the
+ * unit blends colour only. SoulSilver's fog3d=1 is the same model. */
+static void set_pica_fog(void) {
+    if (!s_fog.gpu) {
+        PbW2_PicaSetFog(false, NULL, 0);
+        return;
+    }
+    float factor[129];
+    for (unsigned i = 0; i <= 128; ++i) {
+        unsigned z = i == 128 ? 0xffffff : i << 17;
+        z = z > 512 ? z - 512 : 0;
+        factor[i] = 1.0f - fog_density(z) / 128.0f;
+    }
+    u32 c = s_fog.color;
+    u32 rgb = ((c & 31) * 255 / 31) | (((c >> 5) & 31) * 255 / 31) << 8 | (((c >> 10) & 31) * 255 / 31) << 16;
+    PbW2_PicaSetFog(true, factor, rgb);
+}
+
+/* The clear plane's fog, as apply_fog gives a cleared pixel: one
+ * colour at the clear depth, alpha included. */
+static u32 fogged_clear(u32 clear) {
+    if (!(clear & REG_G3X_CLEAR_COLOR_F_MASK)) return clear;
+    unsigned density = fog_density((s_clearDepth << 9) | 511), keep = 128 - density;
+    unsigned alpha = (((clear >> 16) & 31) * keep + ((s_fog.color >> 16) & 31) * density) >> 7;
+    u32 result = (clear & ~(0x1fu << 16 | 0x7fffu)) | alpha << 16;
+    for (unsigned shift = 0; shift < 15; shift += 5) {
+        unsigned from = color6((clear >> shift) & 31), to = color6((s_fog.color >> shift) & 31);
+        result |= ((from * keep + to * density) >> 8) << shift;
+    }
+    return result;
+}
+
+/* Reuse key: two frames under different fog never share an image. */
+static u32 fog_key(void) {
+    if (!s_fog.gpu) return 0;
+    u32 key = 2166136261u;
+    const u32 words[3] = {s_fog.offset, s_fog.shift, s_fog.color};
+    for (unsigned i = 0; i < 3; ++i) key = (key ^ words[i]) * 16777619u;
+    for (unsigned i = 0; i < 32; ++i) key = (key ^ s_fog.density[i]) * 16777619u;
+    return key | 1;
+}
+#endif
 
 static void raster_triangle(Vertex a, Vertex b, Vertex c, const Texture *texture, u32 polygon) {
     float area = edge(a, b, c.x, c.y);
@@ -2005,6 +2101,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
                                  float depthScale, float clearDepth, bool trace, int pairRole) {
     if (pairRole == 2 ? !PbW2_PicaBeginPairRight(s_alphaRef) : !PbW2_PicaBegin(s_alphaRef))
         return refuse_pica(pairRole ? PBW2_GPU_REFUSE_PAIR : PBW2_GPU_REFUSE_DISABLED);
+    set_pica_fog();
     int gpuSlots[GPU_TEXTURES_MAX];
     float invWidth[GPU_TEXTURES_MAX], invHeight[GPU_TEXTURES_MAX];
     unsigned formats = 0, textured = 0, blank = 0;
@@ -2107,6 +2204,7 @@ walk:
             }
         }
         int slot = gpuSlots[material];
+        PbW2_PicaSetTriangleFog((polygon & GX_POLYGON_ATTR_MISC_FOG) != 0);
         unsigned textureAlpha = PbW2_PicaTextureAlpha(slot);
         if (alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL)) translucent3d = true;
         bool translucentDepth = (polygon & (1u << 11)) != 0;
@@ -2174,7 +2272,7 @@ walk:
         mid = false;
         goto walk;
     }
-    u32 clear = s_clearColor;
+    u32 clear = s_fog.gpu ? fogged_clear(s_clearColor) : s_clearColor;
     u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
                 | (((clear >> 10) & 31) * 255 / 31) << 8 | ((clear >> 16) & 31) * 255 / 31;
     /* Store a premultiplied clear colour, like the blended PICA fragments. */
@@ -2293,7 +2391,7 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
                     !s_frameStereoActive;
     PicaFrameKey frame = {
         s_gpuCount, s_gpuMaterialCount, s_width, s_alphaRef, s_alphaTest | (s_nativeFrame << 1) | ((swapFlags & 3) << 2),
-        s_clearColor, s_clearDepth,
+        s_clearColor, s_clearDepth, fog_key(),
     };
     bool trace = scene_trace_frame(s_sceneSwaps);
     ++s_materialGen; /* the loop below may rebind materials' banks */
@@ -2343,6 +2441,9 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
                                      s_frameScene == PBW2_G3_SCENE_FIELD, s_width);
 
     bool wBuffer = (swapFlags & (GX_BUFFERMODE_W << 1)) != 0;
+    /* The swap chose W after start_frame saw Z: fog by depth units the
+     * fog LUT does not use, so the frame takes the software fog. */
+    if (wBuffer && s_fog.gpu) return refuse(PBW2_GPU_REFUSE_FOG_WBUFFER);
     float depthScale = 0.0f;
     float clearDepth = s_clearDepth / 32767.0f;
     if (wBuffer) {
@@ -2494,7 +2595,7 @@ static void draw_triangle(const Vertex *a, const Vertex *b, const Vertex *c, Tex
     if (s_gpuFrame && PbW2_G3Fast) {
         unsigned mode = (s_polygon >> 4) & 3;
         if (mode != GX_POLYGONMODE_TOON && mode != GX_POLYGONMODE_SHADOW &&
-            !(s_fog.enabled && (s_polygon & GX_POLYGON_ATTR_MISC_FOG))) {
+            !(s_fog.enabled && !s_fog.gpu && (s_polygon & GX_POLYGON_ATTR_MISC_FOG))) {
             material_inputs(&inputs);
             memoInputs = true;
             if (s_matMemo.valid && !memcmp(&s_matMemo.in, &inputs, sizeof inputs)) {
@@ -2518,11 +2619,13 @@ static void draw_triangle(const Vertex *a, const Vertex *b, const Vertex *c, Tex
     if (s_gpuFrame) {
         unsigned mode = (s_polygon >> 4) & 3;
         if (mode == GX_POLYGONMODE_TOON || mode == GX_POLYGONMODE_SHADOW ||
-            (s_fog.enabled && (s_polygon & GX_POLYGON_ATTR_MISC_FOG))) {
+            (s_fog.enabled && !s_fog.gpu && (s_polygon & GX_POLYGON_ATTR_MISC_FOG))) {
             PbW2_GxSampleEnd(texStart, &PbW2_G3Prof.estTexTicks);
             if (mode == GX_POLYGONMODE_TOON) report_gpu_fallback(GPU_FALLBACK_TOON, "toon or highlight shading");
             else if (mode == GX_POLYGONMODE_SHADOW) report_gpu_fallback(GPU_FALLBACK_SHADOW, "shadow polygons");
-            else report_gpu_fallback(GPU_FALLBACK_FOG, "fog");
+            else report_gpu_fallback(GPU_FALLBACK_FOG, !s_gpuFogSetting ? "fog (setting gpu_fog off)"
+                                                       : s_fog.alphaOnly ? "fog (alpha only)"
+                                                                         : "fog (W-buffer)");
             replay_on_cpu();
             ++PbW2_G3Prof.trisCpu;
             raster_cpu_pair(*a, *b, *c, texture, s_polygon, shL, shR);
@@ -3032,7 +3135,7 @@ static const char *refuse_name(int reason) {
     static const char *const names[PBW2_GPU_REFUSE_COUNT] = {
         "unknown", "upload-size", "upload-slots", "upload-budget", "upload-linear",
         "no-batches", "wide-alloc", "pending-fence", "frame-begin", "pica-disabled",
-        "arena", "decal-fractional", "alphatest-fractional", "vram-changed", "stereo-pair",
+        "arena", "decal-fractional", "alphatest-fractional", "vram-changed", "stereo-pair", "fog-wbuffer",
     };
     if (reason < 0 || reason >= PBW2_GPU_REFUSE_COUNT) reason = 0;
     return names[reason];

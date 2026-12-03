@@ -241,6 +241,7 @@ static const RowDef s_systemRows[] = {
     { "GPU compose 3D (exp.)", "gpu_compose_stereo", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also draw the top screen on the GPU while the 3D slider is up (needs Sharp scaling). Same picture." },
     { "GPU compose effects (exp.)", "gpu_compose_bright", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose brightness effects (the battle's dimming during move animations, field fades) on the GPU, and keep the sharp widescreen picture while they run." },
     { "Readback split", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
+    { "Fog on the GPU", "gpu_fog", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw rain and haze fog with the 3DS GPU's own fog unit. Off draws fog frames in software, as before (very slow in the rain)." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "3D worker thread (exp.)", "g3_thread", kG3ThreadLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "ON moves the 3D transform to a second CPU core, like SoulSilver. Same picture, faster field. CHECK takes the same path on one core, for comparison." },
@@ -417,6 +418,7 @@ static void apply_display(void) {
      * 9 hits per 100,000 triangles, so its row was removed (a toggle
      * that proved no gain goes, as in the SoulSilver port). */
     PbW2_G3RasterSetTexStateCache(false);
+    PbW2_G3RasterSetGpuFog(PbW2_ConfigGetBool("gpu_fog", true));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 0));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 2));

@@ -41,6 +41,7 @@ static const struct {
     { "audio_loudness", 0 },
     { "readback_split", 1 },
     { "upload_split", 1 },
+    { "gpu_fog", 1 },
     { "fps60", 0 },
     { "battery_warn", 0 },
     { "gx_fast", 1 },
