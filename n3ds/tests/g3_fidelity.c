@@ -1390,6 +1390,21 @@ static bool check_mid_capacity(unsigned triangles, bool alternateIds, bool expec
     return true;
 }
 
+static bool check_texture_tag_collision(void) {
+    uint32_t color = 0xff0000ff;
+    PicaTexture a = { .width = 8, .height = 8, .source = &color, .texel = test_texel };
+    PicaTexture b = a;
+    /* Swapping these two fields preserves their XOR in key_tag. */
+    a.key.param = b.key.palette = 1;
+    a.key.palette = b.key.param = 2;
+    PbW2_PicaInvalidate();
+    if (!PbW2_PicaBegin(0)) return false;
+    int first = PbW2_PicaUpload(&a);
+    int second = PbW2_PicaUpload(&b);
+    return first >= 0 && second >= 0 && first != second &&
+           PbW2_PicaUpload(&a) == first && PbW2_PicaUpload(&b) == second;
+}
+
 static int s_evictStep;
 static unsigned s_evictInfo[3];
 static bool check_pica_storage_eviction(void) {
@@ -3382,6 +3397,7 @@ int main(void) {
             if (!ok) fprintf(f, " (step %d; slot %u alpha %u allocs +%u)", s_evictStep, s_evictInfo[0], s_evictInfo[1], s_evictInfo[2]);
             fprintf(f, "\n");
         }
+        fprintf(f, "Colliding texture keys %s\n", check_texture_tag_collision() ? "PASS" : "FAIL");
         fprintf(f, "FPS60 reserves real frame batches %s\n",
                 check_mid_capacity(512, true, true) && check_mid_capacity(513, true, false) ? "PASS" : "FAIL");
         fprintf(f, "FPS60 reserves real frame vertices %s\n",
