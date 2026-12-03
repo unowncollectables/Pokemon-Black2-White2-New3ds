@@ -48,6 +48,16 @@ Base: main 04cbd760c (#76). Census logs (build 47 onward) show the battle (overl
 
 Hardware to check: SYSTEM -> GPU compositor DRAW, GPU compose effects on; a battle with a few moves. The `[GPUC] draw` line should no longer list `subset` for most battle frames, and the census `effect=` count should drop.
 
+## Sound pass 4: DS voice limit (branch claude/project-thread-uapcnt)
+
+Base: main 702d368 (#81). Nathan's log with `audio_mixer=1`, loudness ORIGINAL (2026-12-03): no underruns after the title, slowest block 7-29 ms, but `voices max 22-23` in nearly every 10 s window, field and battle alike, and battles summing to 34-69k at DS level (up to 10,541 clamped samples in 10 s). The DS has 16 channels; the polyphony lift lets up to 22 notes ring, so release tails the DS cuts keep sounding and pile into the clamp.
+
+- **Setting** `audio_ds_voices` (SYSTEM "DS voice limit", default **off**, live). On: seq_player.c `seq_alloc_channel` keeps to the DS channels the player's alloc mask names (the cry channel 15 included while no cry holds it), PSG notes to 8..13 and noise to 14..15 as the chip does, no overflow or spare voices and no tail truncation; when all sound, a note steals the lowest priority (released tails are priority 1), then the quietest, then the oldest, or drops. Off: the lift exactly as before.
+- **Cries:** a game wave-out whose channel is busy already took another free DS channel; it now also takes a host overflow voice when all 16 are busy, since with the setting on the sequencer can fill them (the DS would lock the channel).
+- **Test:** test-seq-voices "check_ds_voices" (PSG and noise channel sets, the mask, no overflow, drop below priority, released tail stolen first). Also passes built for the PC with stub 3ds.h.
+
+Hardware to check: SYSTEM -> DS voice limit on, CPU sound mixer on; a battle and a busy route. The `mixer 10s` line should show `voices max` 16 or less and lower DS-level peaks; the `SeqPlayer ... finished` lines give dropped notes.
+
 ## Sound pass 3: Loudness setting (branch claude/project-thread-qm8xrd)
 
 Base: main 6e68f59 (#68). First hardware log with `audio_mixer=1` (2026-12-02): 0 underruns in every window but one (zone entry), ~1,918 blocks per 10 s (191.9/s, as expected). DS-level peaks: field 7-17k, Floccesy Ranch 23-26k, battles 37-63k with up to 1,069 clamped samples per 10 s (the DS clips there too). Slowest block 10 ms in calm field and 64 ms once at the title.
