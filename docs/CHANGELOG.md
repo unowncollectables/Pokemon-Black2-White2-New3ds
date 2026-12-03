@@ -5,6 +5,11 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-03
+
+- #83 60 fps field: an in-between 3D picture between field frames (setting
+  `fps60`, off by default; needs the GPU compositor on DRAW).
+
 ## 2026-12-02
 
 - Defaults: the owner's proven setup is the built-in default (GPU compositor

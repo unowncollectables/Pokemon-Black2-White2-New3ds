@@ -2,6 +2,7 @@
 #include "g3_raster.h"
 #include "btl_prof.h"
 #include "g3_fast.h"
+#include "fps60.h"
 #include "g3_intercept.h"
 
 #include "g3_replay.h"
@@ -30,6 +31,7 @@ typedef struct {
 typedef struct {
     Vertex vertex;
     unsigned outside;
+    u16 run; /* 60 fps field: the vertex's run (fps60.c) */
 } ClipVertex;
 
 typedef struct {
@@ -352,6 +354,10 @@ typedef struct {
     float shL[3], shR[3];
     u32 polygon;
     unsigned material;
+    /* 60 fps field: each vertex's run (fps60.c), FPS60_NO_RUN when
+     * the setting is off. runPad keeps the struct free of unwritten
+     * padding, which the frame-reuse memcmp would compare. */
+    u16 run[3], runPad;
 } GpuTriangle;
 
 typedef struct {
@@ -366,6 +372,10 @@ static PicaTextureKey s_previousTextures[GPU_TEXTURES_MAX];
 static bool s_previousGpuFrame, s_reusedFrame;
 static Texture s_gpuMaterials[GPU_TEXTURES_MAX];
 static unsigned s_gpuCount, s_gpuMaterialCount, s_lastMaterial;
+/* 60 fps field: the runs of the triangle being submitted, and whether
+ * this frame draws the in-between picture (fps60.c). */
+static u16 s_triRuns[3] = {FPS60_NO_RUN, FPS60_NO_RUN, FPS60_NO_RUN};
+static bool s_fps60Frame;
 /* Material memo (gx_fast, the "tri" stage). On GPU frames a triangle
  * needs only its material index, but texture_state() builds the whole
  * 224-byte Texture (bank tables and seven bank revisions) and
@@ -490,6 +500,8 @@ void PbW2_G3RasterReset(void) {
     s_gpuCount = 0;
     s_sceneSwaps = 0;
     s_sceneSnap.taken = false;
+    PbW2_Fps60Reset();
+    s_fps60Frame = false;
     ++s_materialGen;
     s_deferSwap = s_pendingSwap = s_pendingSwapDirect = false;
 #endif
@@ -2019,6 +2031,13 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         }
     }
     PbW2_PicaUploadBatchEnd();
+    /* 60 fps field (fps60.c): the in-between picture is a first walk of
+     * the same triangles with each vertex moved halfway back to last
+     * tick; the second walk is the real picture, as before. A failure
+     * in the first walk only drops the in-between picture. */
+    bool mid = eye == 0 && !pairRole && s_fps60Frame, midFailed = false;
+    if (mid) PbW2_Fps60MidBegin();
+walk:
     for (unsigned i = 0; i < s_gpuCount; ++i) {
         const GpuTriangle *tri = &s_gpuTriangles[i];
         unsigned material = tri->material;
@@ -2029,6 +2048,13 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         PicaVertex vertex[3];
         for (unsigned j = 0; j < 3; ++j) {
             const Vertex *p = &tri->vertex[j];
+            Vertex moved;
+            if (mid) {
+                float v[9] = {p->x, p->y, p->z, p->w, p->s, p->t, p->r, p->g, p->b};
+                PbW2_Fps60MidVertex(tri->run[j], v);
+                moved = (Vertex){v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]};
+                p = &moved;
+            }
             /* Recreate clip-space coordinates so PICA performs the same
              * perspective division for colors and texture coordinates. */
             float w = 1.0f / p->w;
@@ -2046,7 +2072,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         /* Keep repeating coordinates nonnegative. Moving an entire
          * triangle by a whole repeat period preserves perspective and
          * the DS floor rule for texels at negative coordinates. */
-        if (trace) {
+        if (trace && !mid) {
             for (unsigned j = 0; j < 3; ++j) {
                 float as = fabsf(vertex[j].s), at = fabsf(vertex[j].t);
                 if (as > uvRaw) uvRaw = as;
@@ -2068,7 +2094,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
                                        tex->param & (1u << 19) ? 2.0f : 1.0f);
             for (unsigned j = 0; j < 3; ++j) vertex[j].t += shift;
         }
-        if (trace) {
+        if (trace && !mid) {
             for (unsigned j = 0; j < 3; ++j) {
                 float as = fabsf(vertex[j].s), at = fabsf(vertex[j].t);
                 if (as > uvSent) uvSent = as;
@@ -2082,16 +2108,33 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         if (textured_decal(tex, polygon)) {
             /* PICA interpolation agrees at the endpoints. Fractional GX decals
              * need the software path for their fixed-point color rounding. */
-            if (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL) return refuse(PBW2_GPU_REFUSE_DECAL_FRACTIONAL);
+            if (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL) {
+                if (mid) {
+                    midFailed = true;
+                    break;
+                }
+                return refuse(PBW2_GPU_REFUSE_DECAL_FRACTIONAL);
+            }
             if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, true, alpha < 31 ? translucentId : 0,
-                                   alpha == 31 || translucentDepth)) return refuse_pica(PBW2_GPU_REFUSE_ARENA);
+                                   alpha == 31 || translucentDepth)) {
+                if (mid) {
+                    midFailed = true;
+                    break;
+                }
+                return refuse_pica(PBW2_GPU_REFUSE_ARENA);
+            }
             continue;
         }
         if (!textureAlpha) continue;
         /* GX truncates the product in five bits. An active alpha test
          * needs the software result if both factors can be fractional. */
-        if (s_alphaTest && alpha < 31 && (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL))
+        if (s_alphaTest && alpha < 31 && (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL)) {
+            if (mid) {
+                midFailed = true;
+                break;
+            }
             return refuse(PBW2_GPU_REFUSE_ALPHATEST_FRACTIONAL);
+        }
         bool blend = alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL);
         if (alpha == 31 &&
             textureAlpha == (PICA_TEX_ALPHA_OPAQUE | PICA_TEX_ALPHA_FRACTIONAL)) {
@@ -2099,12 +2142,31 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
              * full-alpha pixels and resets their stencil even if they drew
              * in the first pass. */
             if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, false, translucentId, translucentDepth)
-                || !PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_OPAQUE, false, 0, true))
+                || !PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_OPAQUE, false, 0, true)) {
+                if (mid) {
+                    midFailed = true;
+                    break;
+                }
                 return refuse_pica(PBW2_GPU_REFUSE_ARENA);
+            }
         } else if (!PbW2_PicaTriangle(vertex, slot, PICA_ALPHA_VISIBLE, false, blend ? translucentId : 0,
                                      !blend || translucentDepth)) {
+            if (mid) {
+                midFailed = true;
+                break;
+            }
             return refuse_pica(PBW2_GPU_REFUSE_ARENA);
         }
+    }
+    if (mid) {
+        /* A failed first walk (the arena filled up, or the frame needs
+         * the CPU anyway) only drops the in-between picture: the real
+         * walk then starts over on an empty arena. */
+        if (midFailed) PbW2_PicaMidAbort();
+        else PbW2_PicaMarkMid();
+        PbW2_Fps60MidEnd(!midFailed);
+        mid = false;
+        goto walk;
     }
     u32 clear = s_clearColor;
     u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
@@ -2257,6 +2319,11 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
         if (trace) Log_Line("GPU", "scene frame %u: reuses previous 3D output", s_sceneSwaps + 1);
         return true;
     }
+    /* 60 fps field (fps60.c): a new field frame that the GPU compositor
+     * can carry gets an in-between picture before it. */
+    s_fps60Frame = PbW2_Fps60Prepare(s_nativeFrame && !s_frameStereoActive && !s_frameCapture &&
+                                         __atomic_load_n(&s_publishedGc, __ATOMIC_RELAXED),
+                                     s_frameScene == PBW2_G3_SCENE_FIELD, s_width);
 
     bool wBuffer = (swapFlags & (GX_BUFFERMODE_W << 1)) != 0;
     float depthScale = 0.0f;
@@ -2471,6 +2538,10 @@ static void draw_triangle(const Vertex *a, const Vertex *b, const Vertex *c, Tex
             s_gpuTriangles[i].shR[2] = shR[2];
             s_gpuTriangles[i].material = material;
             s_gpuTriangles[i].polygon = s_polygon;
+            s_gpuTriangles[i].run[0] = s_triRuns[0];
+            s_gpuTriangles[i].run[1] = s_triRuns[1];
+            s_gpuTriangles[i].run[2] = s_triRuns[2];
+            s_gpuTriangles[i].runPad = 0;
             ++PbW2_G3Prof.trisGpu;
             return;
         }
@@ -2672,6 +2743,13 @@ static void submit_triangle_impl(const ClipVertex *a, const ClipVertex *b, const
     }
     Texture texture;
     bool textureReady = false;
+#ifdef PBW2_GPU_GEOMETRY
+    /* 60 fps field: an unclipped triangle keeps its vertices' runs; the
+     * vertices of a clipped one take its first vertex's. */
+    s_triRuns[0] = a->run;
+    s_triRuns[1] = outside ? a->run : b->run;
+    s_triRuns[2] = outside ? a->run : c->run;
+#endif
     for (unsigned i = 2; i < count; ++i) {
         const float triL[3] = {shL[0], shL[i - 1], shL[i]};
         const float triR[3] = {shR[0], shR[i - 1], shR[i]};
@@ -2810,7 +2888,10 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
                      | ((v.y < -v.w) << 2) | ((v.y > v.w) << 3)
                      | ((v.z < -v.w) << 4) | ((v.z > v.w) << 5);
     ClipVertex *current = &s_strip[s_count & 3];
-    *current = (ClipVertex){v, outside};
+    *current = (ClipVertex){v, outside, FPS60_NO_RUN};
+#ifdef PBW2_GPU_GEOMETRY
+    if (PbW2_Fps60Recording() && !PbW2_G3ReplayReplaying()) current->run = PbW2_Fps60Run(clip, s_viewport, s_xyz);
+#endif
     s_stripScreen[s_count & 3].state = 0;
     ++s_count;
     PbW2_GxSampleEnd(vtxStart, &PbW2_G3Prof.estVtxTicks);
@@ -3051,6 +3132,9 @@ static void publish_swap(u32 flags, bool afterVBlank) {
     if (s_sceneSwaps < 1000) ++s_sceneSwaps;
     report_geometry_rate(s_gpuFrame, s_reusedFrame);
     if (!s_gpuFrame) s_previousGpuFrame = false;
+    /* 60 fps field: this frame's runs become the previous frame's. */
+    PbW2_Fps60EndFrame(s_gpuFrame, s_reusedFrame);
+    s_fps60Frame = false;
     if (s_reusedFrame) {
         s_frameStarted = s_inPrimitive = 0;
         return;

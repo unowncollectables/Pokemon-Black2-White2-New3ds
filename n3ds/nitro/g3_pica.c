@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "g3_pica.h"
 
+#include "fps60.h"
 #include "gc_atlas.h"
 
 #include "host.h"
@@ -116,6 +117,8 @@ static void gc_abandon(void);
 struct GcFrame;
 static const struct GcFrame *gc_take_armed(bool native);
 static bool gc_emit(const struct GcFrame *frame);
+static void gc_emit_mid(const struct GcFrame *frame, C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
+                        unsigned height, unsigned batches);
 static C3D_RenderTarget *gc_held_target(void);
 static int gc_queued(void);
 static void gc_note_finish(void);
@@ -204,6 +207,11 @@ typedef struct {
 
 static PicaPairStage s_pairStage;
 static bool s_pairForceNewBatch;
+/* 60 fps field (fps60.c): the walk drew the in-between picture's
+ * triangles first, in batches [0, s_midBatches); the real picture's
+ * follow. Cleared by every PbW2_PicaBegin. */
+static bool s_midMarked;
+static unsigned s_midBatches;
 static unsigned s_pairQueued;
 /* Last pair-path refusal (PBW2_PAIR_FAIL_*), for the raster's
  * degrade line. Written at each refusal below; drained and read
@@ -520,8 +528,21 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
      * table it pointed into are reset by this same call. */
     s_pairStage.staged = false;
     s_pairForceNewBatch = false;
+    s_midMarked = false;
     set_alpha_ref(alphaRef);
     return true;
+}
+
+void PbW2_PicaMarkMid(void) {
+    s_midMarked = true;
+    s_midBatches = s_batchCount;
+    s_pairForceNewBatch = true; /* the real picture opens its own batch */
+}
+
+void PbW2_PicaMidAbort(void) {
+    s_midMarked = false;
+    s_batchCount = s_vertexCount = 0;
+    s_pairForceNewBatch = false;
 }
 
 static GPU_TEXTURE_WRAP_PARAM wrap(unsigned repeat, unsigned mirror) {
@@ -1715,7 +1736,13 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
      * notes at the end of this file). Taken first, so an early return
      * below never leaves it armed; the first use allocates. */
     const struct GcFrame *gcFrame = gc_take_armed(s_renderWidth > WIDTH && s_native != NULL);
-    if (!s_batchCount) {
+    /* 60 fps field: the in-between picture's batches come first; every
+     * path below draws only the real picture's, [first, s_batchCount),
+     * except the GPU-composed one, which also composes the in-between. */
+    unsigned first = s_midMarked ? s_midBatches : 0;
+    bool mid = s_midMarked && gcFrame && first > 0;
+    s_midMarked = false;
+    if (s_batchCount <= first) {
         s_refusal = PBW2_GPU_REFUSE_NO_BATCHES;
         return false;
     }
@@ -1745,7 +1772,8 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     unsigned height = s_native ? LCD_HEIGHT : HEIGHT;
     unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
     GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
-    emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, 0, s_batchCount);
+    if (mid) gc_emit_mid(gcFrame, target, clearColor, clearDepth, height, first);
+    emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, first, s_batchCount);
     if (gcFrame && gc_emit(gcFrame)) {
         /* No readback: the frame's picture is the composed set, DONE
          * at the next fence; the raster publishes it as a GPU-composed
@@ -2062,7 +2090,10 @@ enum {
      * rectangles (grok/mega-perf-10) */
     GC_PASS_QUADS = GC_FRAME_QUADS + 1 + GC_WINDOW_OBJ_QUADS + 8,
     GC_ATLAS_DIM = 256,
-    GCR_SETS = 3,
+    /* Three sets; a fourth is allocated the first time the 60 fps
+     * field draws an in-between picture (gcr_extra_ensure). */
+    GCR_BASE_SETS = 3,
+    GCR_SETS = 4,
     GCR_FB_W = 240,
     GCR_FB_H = 400,
     GC_HELD_W = 512,
@@ -2096,14 +2127,18 @@ static struct {
         u16 *bottomOut;
         bool hasBottom;
         u16 bottomBright;
+        bool mid; /* a 60 fps field in-between picture (fps60.c) */
     } set[GCR_SETS];
     int queued;  /* set riding in the open or last unfenced frame */
+    int queuedMid; /* the in-between set riding with it, -1 none */
     int reading; /* set the present thread is reading */
     uint32_t seq;
+    uint32_t shownSeq; /* the last set the present acquired (present thread) */
+    bool extraFailed;
     const GcFrame *armed;
     bool lastFinishGc;
     unsigned emitted, fenced, recomposed, refused;
-} s_gcr = { .queued = -1, .reading = -1, .claimed = -1 };
+} s_gcr = { .queued = -1, .queuedMid = -1, .reading = -1, .claimed = -1 };
 
 /* The bottom screen's pass (setting gpu_compose_bottom): its own atlas
  * and vertices (the top pass's are still queued when it is built) and
@@ -2131,6 +2166,8 @@ static void gc_note_finish(void) {
 }
 
 static void gc_fenced(void) {
+    if (s_gcr.queuedMid >= 0) __atomic_store_n(&s_gcr.set[s_gcr.queuedMid].state, GCR_DONE, __ATOMIC_RELEASE);
+    s_gcr.queuedMid = -1;
     if (s_gcr.queued < 0) return;
     __atomic_store_n(&s_gcr.set[s_gcr.queued].state, GCR_DONE, __ATOMIC_RELEASE);
     s_gcr.queued = -1;
@@ -2138,6 +2175,8 @@ static void gc_fenced(void) {
 }
 
 static void gc_abandon(void) {
+    if (s_gcr.queuedMid >= 0) __atomic_store_n(&s_gcr.set[s_gcr.queuedMid].state, GCR_FREE, __ATOMIC_RELEASE);
+    s_gcr.queuedMid = -1;
     if (s_gcr.queued < 0) return;
     __atomic_store_n(&s_gcr.set[s_gcr.queued].state, GCR_FREE, __ATOMIC_RELEASE);
     s_gcr.queued = -1;
@@ -2180,7 +2219,8 @@ static void gc_pass_free(bool deleteTarget) {
     s_gcr.heldInit = false;
     if (s_gcr.target && deleteTarget) C3D_RenderTargetDelete(s_gcr.target);
     s_gcr.target = NULL;
-    s_gcr.queued = -1;
+    s_gcr.queued = s_gcr.queuedMid = -1;
+    s_gcr.extraFailed = false;
     if (s_gcr.ready == 1) s_gcr.ready = 0;
     gcb_free(deleteTarget);
     if (s_gcb.ready == 1) s_gcb.ready = 0;
@@ -2351,7 +2391,7 @@ bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned coun
 static bool gcr_ensure(void) {
     if (s_gcr.ready) return s_gcr.ready == 1;
     enum { WIDE_READBACK = LCD_WIDTH * LCD_HEIGHT * 4, WIDE_TARGET_VRAM = LCD_WIDTH * LCD_HEIGHT * 8 };
-    size_t laneLinear = (size_t)GCR_SETS * GCR_FB_W * GCR_FB_H * sizeof(u16) +
+    size_t laneLinear = (size_t)GCR_BASE_SETS * GCR_FB_W * GCR_FB_H * sizeof(u16) +
                         (s_gc.init ? 0 : (size_t)GC_ATLAS_DIM * GC_ATLAS_DIM * 4 + (size_t)GC_PASS_QUADS * 96) +
                         64 * 1024;
     size_t laneVram = (size_t)GC_HELD_W * GC_HELD_H * 8 + (size_t)GCR_FB_W * GCR_FB_H * 4;
@@ -2373,7 +2413,7 @@ static bool gcr_ensure(void) {
     }
     unsigned before = (unsigned)(linFree / 1024);
     bool ok = gc_core_init();
-    for (unsigned i = 0; i < GCR_SETS && ok; ++i) {
+    for (unsigned i = 0; i < GCR_BASE_SETS && ok; ++i) {
         s_gcr.set[i].out = linearAlloc(GCR_FB_W * GCR_FB_H * sizeof(u16));
         s_gcr.set[i].state = GCR_FREE;
         ok = s_gcr.set[i].out != NULL;
@@ -2404,7 +2444,7 @@ static bool gcr_ensure(void) {
     }
     C3D_TexSetFilter(&s_gcr.held, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&s_gcr.held, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-    s_gcr.queued = -1;
+    s_gcr.queued = s_gcr.queuedMid = -1;
     __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
     s_gcr.ready = 1;
     Log_Line("GPUC", "draw: buffers allocated (linear free %u KiB -> %u KiB, vram free %u KiB)", before,
@@ -2420,7 +2460,7 @@ static bool gcb_ensure(void) {
     if (s_gcb.ready) return s_gcb.ready == 1;
     if (s_gcr.ready != 1) return false;
     size_t outBytes = (size_t)GCR_FB_W * GCB_FB_H * sizeof(u16);
-    size_t laneLinear = (size_t)GCR_SETS * outBytes + (size_t)GC_ATLAS_DIM * GC_ATLAS_DIM * 4 +
+    size_t laneLinear = (size_t)GCR_BASE_SETS * outBytes + (size_t)GC_ATLAS_DIM * GC_ATLAS_DIM * 4 +
                         (size_t)GC_FRAME_QUADS * 96 + 64 * 1024;
     size_t laneVram = (size_t)GCR_FB_W * GCB_FB_H * 4;
     size_t texReserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
@@ -2439,6 +2479,7 @@ static bool gcb_ensure(void) {
     bool ok = s_gcb.verts != NULL;
     if (ok) ok = s_gcb.atlasInit = C3D_TexInit(&s_gcb.atlas, GC_ATLAS_DIM, GC_ATLAS_DIM, GPU_RGBA8);
     for (unsigned i = 0; i < GCR_SETS && ok; ++i) {
+        if (!s_gcr.set[i].out) continue; /* the fourth set, not allocated yet */
         s_gcr.set[i].bottomOut = linearAlloc(outBytes);
         s_gcr.set[i].hasBottom = false;
         ok = s_gcr.set[i].bottomOut != NULL;
@@ -2471,7 +2512,7 @@ static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float 
 
 static void gc_emit_bottom(const GcFrame *bottom, int set) {
     s_gcr.set[set].hasBottom = false;
-    if (!bottom || s_gcb.ready != 1 || bottom->count > GC_FRAME_QUADS) return;
+    if (!bottom || s_gcb.ready != 1 || !s_gcr.set[set].bottomOut || bottom->count > GC_FRAME_QUADS) return;
     s_gcr.set[set].bottomBright = bottom->bright;
     gc_fill_atlas(&bottom->atlas, &s_gcb.atlas);
     float *v = s_gcb.verts;
@@ -2505,12 +2546,24 @@ static int gcr_newest_done(void) {
     return best;
 }
 
+/* 60 fps field: a finished in-between set the present has not shown
+ * yet, among the last few emitted (an older one is stale). */
+static bool gcr_unshown_mid(int i) {
+    if (!s_gcr.set[i].mid || __atomic_load_n(&s_gcr.set[i].state, __ATOMIC_ACQUIRE) != GCR_DONE) return false;
+    uint32_t seq = s_gcr.set[i].seq;
+    return (int32_t)(seq - __atomic_load_n(&s_gcr.shownSeq, __ATOMIC_ACQUIRE)) > 0 &&
+           (int32_t)(__atomic_load_n(&s_gcr.seq, __ATOMIC_ACQUIRE) - seq) <= 3;
+}
+
 /* Game thread: a set to write - not queued, not the newest finished
- * one (it stays showable), not the one the present is reading. */
+ * one (it stays showable), not the one the present is reading, not a
+ * 60 fps field in-between picture still waiting for its refresh. */
 static int gcr_claim(void) {
     int newest = gcr_newest_done();
     for (int i = 0; i < GCR_SETS; ++i) {
-        if (i == newest || i == s_gcr.queued) continue;
+        if (i == newest || i == s_gcr.queued || i == s_gcr.queuedMid || i == s_gcr.claimed || !s_gcr.set[i].out ||
+            gcr_unshown_mid(i))
+            continue;
         __atomic_store_n(&s_gcr.set[i].state, GCR_FREE, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&s_gcr.reading, __ATOMIC_SEQ_CST) == i) continue;
         return i;
@@ -2823,6 +2876,7 @@ static bool gc_emit(const GcFrame *frame) {
     if (set < 0) return false;
     s_gcr.set[set].bright = frame->bright;
     s_gcr.set[set].text = frame->text;
+    s_gcr.set[set].mid = false;
     gc_emit_bottom(frame->bottom, set);
     gc_fill_atlas(&frame->atlas, &s_gc.atlas);
     gc_build_vertices(frame);
@@ -2862,6 +2916,58 @@ static bool gc_emit(const GcFrame *frame) {
     s_gcr.queued = set;
     ++s_gcr.emitted;
     return true;
+}
+
+/* 60 fps field: the fourth set, allocated on the first in-between
+ * picture (one more top picture, and a bottom one when the bottom pass
+ * is on: about 340 KiB of linear memory). */
+static void gcr_extra_ensure(void) {
+    int i = GCR_SETS - 1;
+    if (s_gcr.set[i].out || s_gcr.extraFailed) return;
+    size_t bytes = (size_t)GCR_FB_W * GCR_FB_H * sizeof(u16) +
+                   (s_gcb.ready == 1 ? (size_t)GCR_FB_W * GCB_FB_H * sizeof(u16) : 0);
+    if (linearSpaceFree() < bytes + 2 * 1024 * 1024) {
+        s_gcr.extraFailed = true;
+        Log_Line("FPS60", "no memory for a fourth compositor set (linear free %u KiB); in-between pictures use three",
+                 (unsigned)(linearSpaceFree() / 1024));
+        return;
+    }
+    u16 *bottom = s_gcb.ready == 1 ? linearAlloc((size_t)GCR_FB_W * GCB_FB_H * sizeof(u16)) : NULL;
+    u16 *out = linearAlloc((size_t)GCR_FB_W * GCR_FB_H * sizeof(u16));
+    if (!out || (s_gcb.ready == 1 && !bottom)) {
+        if (out) linearFree(out);
+        if (bottom) linearFree(bottom);
+        s_gcr.extraFailed = true;
+        return;
+    }
+    s_gcr.set[i].bottomOut = bottom;
+    s_gcr.set[i].hasBottom = false;
+    s_gcr.set[i].mid = false;
+    __atomic_store_n(&s_gcr.set[i].state, GCR_FREE, __ATOMIC_RELEASE);
+    s_gcr.set[i].out = out;
+}
+
+/* 60 fps field (fps60.c): inside PbW2_PicaFinish's open frame, before
+ * the real picture. Draws the in-between batches [0, batches) into the
+ * held 3D target and composes them with this frame's 2D into a set of
+ * their own; the real picture then draws into the same target, after
+ * this set's transfer in the GPU's queue. No set free: no in-between. */
+static void gc_emit_mid(const GcFrame *frame, C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
+                        unsigned height, unsigned batches) {
+    gcr_extra_ensure();
+    int realSet = s_gcr.claimed;
+    int set = gcr_claim();
+    if (set < 0) {
+        PbW2_Fps60NoteNoSet();
+        return;
+    }
+    emit_eye(target, clearColor, clearDepth, LCD_WIDTH, height, 0, batches);
+    s_gcr.claimed = set;
+    if (gc_emit(frame)) {
+        s_gcr.set[set].mid = true;
+        s_gcr.queuedMid = set;
+    }
+    s_gcr.claimed = realSet;
 }
 
 void PbW2_PicaArmGc(const GcFrame *frame) {
@@ -2907,10 +3013,20 @@ bool PbW2_PicaGcRecompose(const GcFrame *frame) {
     return ok;
 }
 
+/* The set to show: the newest finished one, unless a 60 fps field
+ * in-between picture has not been shown yet - it goes first, and its
+ * real picture (newer) on the next present. */
 int PbW2_GcNewestDone(uint32_t *seq) {
     if (__atomic_load_n(&s_gcr.ready, __ATOMIC_ACQUIRE) != 1) return -1;
     int set = gcr_newest_done();
-    if (set >= 0) *seq = s_gcr.set[set].seq;
+    if (set < 0) return set;
+    int mid = -1;
+    for (int i = 0; i < GCR_SETS; ++i) {
+        if (i != set && gcr_unshown_mid(i) && (mid < 0 || (int32_t)(s_gcr.set[i].seq - s_gcr.set[mid].seq) > 0))
+            mid = i;
+    }
+    if (mid >= 0) set = mid;
+    *seq = s_gcr.set[set].seq;
     return set;
 }
 
@@ -2920,6 +3036,10 @@ const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
     if (__atomic_load_n(&s_gcr.set[set].state, __ATOMIC_SEQ_CST) != GCR_DONE || s_gcr.set[set].seq != seq) {
         __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
         return NULL;
+    }
+    if ((int32_t)(seq - s_gcr.shownSeq) > 0) {
+        __atomic_store_n(&s_gcr.shownSeq, seq, __ATOMIC_RELEASE);
+        if (s_gcr.set[set].mid) PbW2_Fps60NoteShown();
     }
     GSPGPU_InvalidateDataCache(s_gcr.set[set].out, GCR_FB_W * GCR_FB_H * sizeof(u16));
     return s_gcr.set[set].out;
