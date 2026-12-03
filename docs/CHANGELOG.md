@@ -7,6 +7,7 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
 ## 2026-12-03
 
+- #79 Draw rain and haze fog on the GPU fog unit (rain fell to ~5 fps).
 - #83 60 fps field: an in-between 3D picture between field frames (setting
   `fps60`, off by default; needs the GPU compositor on DRAW).
 - #82 Draw the 3D slider's two eyes on the GPU compositor (`gpu_compose_stereo`, SYSTEM "GPU compose 3D",
