@@ -243,6 +243,17 @@ bool PbW2_PicaGcCompose(const struct GcAtlas *atlas, const struct GcQuad *quads,
 void PbW2_PicaArmGc(const struct GcFrame *frame);
 bool PbW2_PicaTakeGcFinish(void);
 bool PbW2_PicaGcRecompose(const struct GcFrame *frame);
+/* Stereo (setting gpu_compose_stereo): game thread. Arms *frame for
+ * one eye of a stereo pair rendered at DS resolution (320x192 wide):
+ * the next PbW2_PicaFinish draws the eye's 3D layer into the held
+ * texture and composes *frame over it, sampled 5/4 nearest like the
+ * 2D layers. Eye 0 claims a set and waits for its pass (the right
+ * eye's walk reuses the vertex arena); eye 1 writes the same set's
+ * right picture and queues the set. LeftDone: eye 0 was composed and
+ * the set waits for eye 1. Cancel drops a half-built pair. */
+void PbW2_PicaArmGcStereo(const struct GcFrame *frame, int eye);
+bool PbW2_PicaGcStereoLeftDone(void);
+void PbW2_PicaGcStereoCancel(void);
 /* Present thread: the newest finished composed picture (-1 if none),
  * then Acquire it for reading (NULL if the game thread reclaimed it
  * meanwhile; retry NewestDone) and Release it after the copy. The
@@ -259,6 +270,10 @@ bool PbW2_GcText(int set);
  * bottom-framebuffer layout, and its MASTER_BRIGHT; NULL when the set
  * has none. Read between Acquire and Release, like the top. */
 const uint16_t *PbW2_GcBottom(int set, uint16_t *bright);
+/* The set's right-eye picture (a stereo set), same layout as the top;
+ * NULL for a flat set. Read between Acquire and Release. */
+const uint16_t *PbW2_GcRight(int set);
+bool PbW2_GcStereo(int set);
 void PbW2_GcRelease(void);
 void PbW2_GcCounters(unsigned *emitted, unsigned *fenced, unsigned *recomposed, unsigned *refused);
 

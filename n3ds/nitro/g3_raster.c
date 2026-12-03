@@ -63,6 +63,10 @@ typedef struct {
  * compositor's output; s_display keeps the last read-back image). */
 static GcFrame s_gcFrame;
 static bool s_publishedGc;
+/* The frame's stereo pair goes to the GPU compositor (setting
+ * gpu_compose_stereo): built in render_with_pica, dropped by the left
+ * eye's walk on translucent 3D (see render_eye_with_pica). */
+static bool s_gcStereo;
 enum { NATIVE_BUFFERS = 3 };
 static u16 s_nativeFrames[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
 static u8 s_nativeAlpha[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
@@ -2006,6 +2010,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
     unsigned formats = 0, textured = 0, blank = 0;
     float uvRaw = 0.0f, uvSent = 0.0f, wMin = 1e30f, wMax = 0.0f;
     unsigned modeTris[4] = {0}, plainTris = 0, translucentTris = 0;
+    bool translucent3d = false;
     /* Misses convert together at the batch's end, on up to three
      * threads (upload_split); the trace's alpha read finishes them
      * early, so traced frames convert inline as before. */
@@ -2103,6 +2108,7 @@ walk:
         }
         int slot = gpuSlots[material];
         unsigned textureAlpha = PbW2_PicaTextureAlpha(slot);
+        if (alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL)) translucent3d = true;
         bool translucentDepth = (polygon & (1u << 11)) != 0;
         unsigned translucentId = translucent_id(polygon);
         if (textured_decal(tex, polygon)) {
@@ -2237,7 +2243,18 @@ walk:
     /* Translucent 3D composes too: the CPU's native blend
      * (PbW2_G3OverFine) is the compositor's 8-bit blend (test-g3's
      * translucent stage). */
-    if (native && PbW2_GpuComposeBuildFrame(&s_gcFrame)) PbW2_PicaArmGc(&s_gcFrame);
+    /* Stereo on the GPU compositor: each eye composes the same 2D frame
+     * over its own 3D layer. Partial 3D alpha stays on the CPU: the GPU
+     * blends it in 8 bits, the CPU stereo path (PbW2_G3Over, DS
+     * resolution) in RGB565, so those pixels could differ by a level.
+     * The left eye's walk decides, before anything is submitted. */
+    if (s_gcStereo && eye == 0 && (translucent3d || (coverage != 0 && coverage != 255))) {
+        s_gcStereo = false;
+        PbW2_GpuComposeNoteStereoTranslucent();
+    }
+    if (s_gcStereo && eye == 1 && !PbW2_PicaGcStereoLeftDone()) s_gcStereo = false;
+    if (s_gcStereo) PbW2_PicaArmGcStereo(&s_gcFrame, eye);
+    else if (native && PbW2_GpuComposeBuildFrame(&s_gcFrame)) PbW2_PicaArmGc(&s_gcFrame);
     return PbW2_PicaFinish(color, clearDepth, target) || refuse_pica(PBW2_GPU_REFUSE_FRAME_BEGIN);
 }
 
@@ -2355,7 +2372,14 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
      * (allocation failure, or arena capacity across two eyes),
      * degrade to exactly the force-sync stereo rendering below —
      * never to a half-submitted pair. */
-    bool pairAsync = s_frameStereoActive && !s_frameCapture &&
+    /* A stereo frame the GPU compositor can show: both eyes render at
+     * DS resolution as below, each into the compositor's held texture
+     * with no readback (g3_pica.c's gc_take_armed). The 2D frame is
+     * built once, from the live state, for both eyes. */
+    s_gcStereo = s_frameStereoActive && s_width == WIDE_WIDTH &&
+                 PbW2_GpuComposeBuildStereoFrame(&s_gcFrame,
+                                                 s_frameStereo2d > 0 && s_frameScene != PBW2_G3_SCENE_FIELD);
+    bool pairAsync = !s_gcStereo && s_frameStereoActive && !s_frameCapture &&
                      (s_width == WIDTH || s_width == WIDE_WIDTH) &&
                      PbW2_PicaAsyncEnabled() &&
                      (s_width != WIDTH || PbW2_PicaPairReady());
@@ -2391,8 +2415,10 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
         if (!render_eye_with_pica(0, s_frameBuffers[0].color, textures, wBuffer, depthScale, clearDepth, trace, 0))
             return false;
         if (s_frameStereoActive &&
-            !render_eye_with_pica(1, s_frameBuffers[1].color, textures, wBuffer, depthScale, clearDepth, trace, 0))
+            !render_eye_with_pica(1, s_frameBuffers[1].color, textures, wBuffer, depthScale, clearDepth, trace, 0)) {
+            PbW2_PicaGcStereoCancel(); /* a composed left eye publishes nothing alone */
             return false;
+        }
     }
     s_previousGpuFrame = true;
     s_previousFrame = frame;
@@ -3154,6 +3180,7 @@ static void publish_swap(u32 flags, bool afterVBlank) {
 #ifdef PBW2_GPU_GEOMETRY
     if (!queuedAsync) {
 #endif
+    bool composedOnGpu = false;
     lock_display();
 #ifdef PBW2_GPU_GEOMETRY
     s_hasAlpha[0] = s_gpuFrame;
@@ -3170,7 +3197,7 @@ static void publish_swap(u32 flags, bool afterVBlank) {
      * read-back image (the CPU compositor's fallback for a present
      * that cannot show the composed picture) and no native frame is
      * published. */
-    bool composedOnGpu = s_gpuFrame && PbW2_PicaTakeGcFinish();
+    composedOnGpu = s_gpuFrame && PbW2_PicaTakeGcFinish();
     __atomic_store_n(&s_publishedGc, composedOnGpu, __ATOMIC_RELAXED);
     if (composedOnGpu) s_haveNative = false;
     else
@@ -3194,7 +3221,9 @@ static void publish_swap(u32 flags, bool afterVBlank) {
      * minted. A frame whose stereo state was inactive leaves any
      * older pairing stale by generation, exactly like the replay
      * frame's. */
-    if (s_frameStereoActive) {
+    /* A stereo pair composed on the GPU read nothing back (as above):
+     * s_displayRight keeps its last image, now stale by generation. */
+    if (s_frameStereoActive && !composedOnGpu) {
         memcpy(s_displayRight, s_frameBuffers[1].color, s_width * HEIGHT * sizeof(*s_displayRight));
         s_xformWidth = s_width;
         s_xformGeneration = s_publishGeneration;

@@ -30,6 +30,7 @@ static const struct {
     { "gpu_compose", 2 },
     { "gpu_compose_windows", 1 },
     { "gpu_compose_bottom", 1 },
+    { "gpu_compose_stereo", 0 },
     { "gpu_compose_bright", 0 },
     { "bottom_fill", 1 },
     { "frame_pacing", 1 },
