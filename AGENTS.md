@@ -36,7 +36,9 @@ SoulSilver. The DS matching rebuild stays.
    as on the DS.
 5. Credit reused GPL code in [n3ds/THIRD_PARTY.md](n3ds/THIRD_PARTY.md).
 6. Do not build or commit a CIA. The user builds installers with their own
-   Builder. Do not bump a version by hand.
+   Builder. Do not bump a version by hand: the build number counts itself
+   from git (47 at the port's first commit, plus one per merge to main;
+   `n3ds/build_number.h`).
 7. New 3DS only (804 MHz, L2, core 2). Do not design around Old 3DS limits.
 
 Full box layout, build commands, architecture, history, CI, and next steps:

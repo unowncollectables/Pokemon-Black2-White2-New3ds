@@ -44,6 +44,12 @@ payload.
 
 `make -C n3ds b2` or `make -C n3ds w2` builds one game after the objects.
 
+The build number on the settings card and in the log header counts itself:
+the port's first commit on main was build 47, and each merge to main adds one
+(`git rev-list --count --first-parent` from that commit). Build from a git
+clone with full history; a source zip or shallow clone shows build 0. Pass
+`PBW2_BUILD_NUMBER=N` to `make` to set it by hand.
+
 ### Geometry regression fixture
 
 After the Black 2 objects are built, use the synthetic texture and capture
