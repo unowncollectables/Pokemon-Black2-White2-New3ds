@@ -95,6 +95,13 @@ void PbW2_PicaSetReadbackSplit(bool enabled);
 unsigned PbW2_PicaSplitFrames(void);
 void PbW2_PicaSetFrameWidth(unsigned width, uint16_t *native, uint8_t *centreAlpha, uint8_t *nativeAlpha);
 bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result);
+/* 60 fps field (fps60.c): the triangles submitted since PbW2_PicaBegin
+ * are the in-between picture, the ones after it the real picture. A
+ * GPU-composed finish composes both into compositor sets; every other
+ * finish draws only the real one. MidAbort drops the in-between
+ * triangles (the walk could not complete them). */
+void PbW2_PicaMarkMid(void);
+void PbW2_PicaMidAbort(void);
 /* Async readback (Build 24, SoulSilver's gpu3d_async pattern): with the
  * gpu_async toggle on, PbW2_PicaFinish only queues the draw + display
  * transfer and returns; the fence, cache invalidate and CPU convert for

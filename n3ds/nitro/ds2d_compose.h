@@ -35,6 +35,9 @@ void PbW2_ComposeSetEyeShift(int shiftPx);
 void PbW2_ComposeSetStereo2dMode(int mode);
 const u16 *PbW2_TopSides(void);
 const u16 *PbW2_NativeTop(void);
+/* Harness: which native top pixels (400x240) the last main compose
+ * brightened under setting gpu_compose_bright; NULL if none. */
+const u8 *PbW2_ComposeNativeBrightMask(void);
 /* GPU compositor stage 2 (gpu_compose = draw): the GPU-composed top
  * picture this compose took instead of composing the main engine
  * (NULL if none): 240x400 RGB5A1 in top-framebuffer layout, with the
