@@ -1150,7 +1150,7 @@ const u16 *PbW2_NativeTop(void) {
     return s_haveNativeTop ? s_nativeTop : NULL;
 }
 
-static const u16 *s_gcTop;
+static const u16 *s_gcTop, *s_gcTopRight;
 static u32 s_gcTopSeq;
 static u16 s_gcTopBright;
 static bool s_gcTopText;
@@ -1169,29 +1169,44 @@ const u16 *PbW2_ComposeGcTop(u32 *seq) {
     return s_gcTop;
 }
 
+const u16 *PbW2_ComposeGcTopRight(void) {
+    return s_gcTop ? s_gcTopRight : NULL;
+}
+
 void PbW2_ComposeReleaseGcTop(void) {
 #ifdef PBW2_GPU_GEOMETRY
     if (s_gcTop) PbW2_GcRelease();
 #endif
-    s_gcTop = NULL;
+    s_gcTop = s_gcTopRight = NULL;
     s_gcTopSet = -1;
 }
 
 /* GPU compositor stage 2: a flat present of a GPU-composed published
  * frame shows the compositor's newest finished picture instead of
  * composing the main engine. Two tries: the game thread may reclaim
- * the newest set between the pick and the acquire. */
+ * the newest set between the pick and the acquire. A stereo present
+ * (an eye shift set; gpu_compose_stereo) takes only a stereo set, with
+ * both eyes, and a flat present only a flat one: a frame composed for
+ * the other kind (the slider just moved) stays on the CPU. */
 static bool take_gc_top(void) {
 #ifdef PBW2_GPU_GEOMETRY
-    if (PbW2_GpuComposeLevel() != GPUC_DRAW || !PbW2_GpuComposePresentAllowed() || !PbW2_G3PublishedGc())
+    bool stereo = s_eyeShiftSetting != 0;
+    if (PbW2_GpuComposeLevel() != GPUC_DRAW ||
+        !(stereo ? PbW2_GpuComposeStereoAllowed() : PbW2_GpuComposePresentAllowed()) || !PbW2_G3PublishedGc())
         return false;
     for (int attempt = 0; attempt < 2; ++attempt) {
         uint32_t seq = 0;
         int set = PbW2_GcNewestDone(&seq);
         if (set < 0) break;
         const u16 *pic = PbW2_GcAcquire(set, seq);
+        const u16 *right = pic && stereo ? PbW2_GcRight(set) : NULL;
+        if (pic && (PbW2_GcStereo(set) != stereo || (stereo && !right))) {
+            PbW2_GcRelease();
+            break;
+        }
         if (pic) {
             s_gcTop = pic;
+            s_gcTopRight = right;
             s_gcTopSeq = seq;
             s_gcTopBright = PbW2_GcBright(set);
             s_gcTopText = PbW2_GcText(set);
@@ -1979,7 +1994,7 @@ void PbW2_ComposeBegin(u32 *topInk, u32 *bottomInk) {
 }
 
 void PbW2_ComposeTakeGcTop(void) {
-    if (s_frameMainUpper && !s_eyeShiftSetting && !s_gcTop) take_gc_top();
+    if (s_frameMainUpper && !s_gcTop) take_gc_top();
 }
 
 const u16 *PbW2_ComposeGcBottom(u16 *bright) {
@@ -2003,9 +2018,9 @@ void PbW2_ComposeMainScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u3
         /* The eye shift applies only when the main engine lands on
          * the top screen; a swapped or capture-only compose is flat. */
         s_mainEyeShift = (s_eyeShiftSetting && main_upper && top_rgb565) ? s_eyeShiftSetting : 0;
-        /* Flat top only: stereo eyes and the bottom LCD compose on the
-         * CPU (the composed picture is the flat native top). */
-        if (main_upper && top_rgb565 && !s_eyeShiftSetting && (s_gcTop || take_gc_top())) {
+        /* The top LCD only (the bottom LCD composes on the CPU): a flat
+         * native top, or both eyes of a stereo pair (take_gc_top). */
+        if (main_upper && top_rgb565 && (s_gcTop || take_gc_top())) {
             s_mainEyeShift = 0;
             /* Sharp text over a GPU-composed top: the ink pass fills
              * topInk and the DS picture (top_rgb565, glyph colours) for
