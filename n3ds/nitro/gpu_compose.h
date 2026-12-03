@@ -35,6 +35,20 @@ bool PbW2_GpuComposePresentAllowed(void);
  * builds *frame from the live main-engine state if the draw level is
  * on and the frame is in the stage-2 subset. False = CPU path. */
 bool PbW2_GpuComposeBuildFrame(struct GcFrame *frame);
+/* The 3D slider (setting gpu_compose_stereo). Present thread, every
+ * present: whether it would show a GPU-composed stereo pair (draw
+ * level, slider up, wide field, sharp scaling, the setting on). Game
+ * thread, for a stereo frame rendered at DS resolution (320x192 per
+ * eye) about to finish: builds *frame - the 2D layers both eyes share -
+ * from the live main-engine state, as BuildFrame does, without an
+ * acting alpha blend; layerDepth = stereo_2d would offset 2D layers per
+ * eye (both stay on the CPU, as the pair must equal the CPU stereo
+ * picture pixel for pixel). The raster then
+ * notes a built pair it kept on the CPU for translucent 3D. */
+void PbW2_GpuComposeSetStereoState(bool allowed);
+bool PbW2_GpuComposeStereoAllowed(void);
+bool PbW2_GpuComposeBuildStereoFrame(struct GcFrame *frame, bool layerDepth);
+void PbW2_GpuComposeNoteStereoTranslucent(void);
 /* Present thread: a GPU-composed picture was shown (fresh = a picture
  * not shown before) or the present had to fall back. Counters only. */
 void PbW2_GpuComposeNoteShown(bool fresh);
