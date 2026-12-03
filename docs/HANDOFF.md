@@ -4,6 +4,15 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## 3D slider with blends on the GPU (branch claude/project-thread-pg2wc4)
+
+Base: main 702d368 (#81). Nathan's build-47 log (2026-12-03, PRs 77-83, `gpu_compose_stereo` on): with the 3D slider up in Floccesy (overlay 80) the field fell from 59-61 to 15-18 LCD fps for as long as the slider stayed up. `[GPUC] draw ... stereo pairs 0/155; cpu because: stereo-blend=155`: the field's haze is an acting alpha blend in every frame, so no stereo pair was GPU-composed; each eye went through readback (4.3 ms convert) and the CPU compose (12 ms, `PRES2 compose=12071`), the game thread waited 16 ms a frame on the 3D worker (`submit=16374`), worst frames 95 ms, and fps60 skipped every frame (`not GPU-composed`).
+
+- **Setting** `gpu_compose_stereo_blend` (SYSTEM "GPU compose 3D blends (exp.)", default **off**, live; needs `gpu_compose_stereo`). On: a stereo pair with an acting alpha blend, a brightness effect or translucent 3D composes on the GPU like a flat frame (gpu_compose.c `build_frame`, g3_raster.c's translucent check). The GPU blends in 8 bits, the CPU stereo path in 5: pixels can be one level apart, as the flat path already accepts. Off: exactly as before.
+- **Test:** test-g3 "GPU compose stereo pair vs CPU" also checks that a translucent pair composes on the GPU with the setting on.
+
+Hardware to check: SYSTEM -> GPU compose 3D on, GPU compose 3D blends on; walk the field with the slider up. `[GPUC] draw` should show `stereo pairs N/N` with no `stereo-blend`, and LCD near the flat field's rate.
+
 ## Rain fog on the GPU (branch claude/project-thread-gitwkn)
 
 Base: main 04cbd76 (#76). Nathan's rain log (build 47, 2026-12-02): when the field fog came on, every 3D frame fell to the software rasterizer (`software geometry fallback: fog`, `GX swaps ... 0 GPU, 17 CPU ... fallback 0x02`), 200-280 ms a frame and LCD 5-9 fps for the whole shower; field fades ran at that rate too. Battles (no fog) stayed at 30 fps.
