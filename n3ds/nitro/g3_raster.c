@@ -349,14 +349,22 @@ typedef struct {
 static FogState s_fog;
 /* Setting gpu_fog (SYSTEM tab, default on): fog frames (rain, haze)
  * stay on the GPU. Off sends them to the software rasterizer, as
- * before (4 fps in the field in the rain on hardware). */
+ * before (4 fps in the field in the rain on hardware).
+ *
+ * The settings menu applies this on the host (present) thread, not the
+ * game thread. It used to drain the g3_thread queue from there, which
+ * races the game thread's recording: the drain's target went stale and
+ * it waited forever, freezing the screen while the game and sound ran
+ * on (Nathan's 2026-12-03 log, closing the menu after a sound change).
+ * The setter now only stores the wish; start_frame, which runs in queue
+ * order on whichever thread rasterizes, takes it for the next frame. */
 static bool s_gpuFogSetting = true;
+static bool s_gpuFogWant = true;
 
 void PbW2_G3RasterSetGpuFog(bool enabled) {
-    PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
-    if (enabled != s_gpuFogSetting)
+    bool was = __atomic_exchange_n(&s_gpuFogWant, enabled, __ATOMIC_RELAXED);
+    if (was != enabled)
         Log_Line("GPU", "fog on the GPU: %s (setting gpu_fog, SYSTEM tab)", enabled ? "on" : "off");
-    s_gpuFogSetting = enabled;
 }
 
 #ifdef PBW2_GPU_GEOMETRY
@@ -831,6 +839,7 @@ void PbW2_G3RasterCaptureFrameRegs(PbW2_G3FrameRegs *r) {
 
 static void start_frame(void) {
     if (s_frameStarted) return;
+    s_gpuFogSetting = __atomic_load_n(&s_gpuFogWant, __ATOMIC_RELAXED);
     PbW2_G3FrameRegs live;
     const PbW2_G3FrameRegs *r = &s_deferRegs;
     if (!s_deferRegsOn) {
