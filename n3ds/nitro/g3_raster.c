@@ -930,8 +930,8 @@ static Texture texture_state_uncached(void) {
     return t;
 }
 
-/* Texture-state cache (grok/battle-texstate-cache, setting
- * g3_tex_cache, SYSTEM tab, default off). texture_state() runs once
+/* Texture-state cache (grok/battle-texstate-cache, row removed;
+ * settings.c keeps it off). texture_state() runs once
  * per submitted triangle; its result is a pure function of the
  * TEXIMAGE_PARAM and PLTT_BASE words, whether the frame is a GPU frame
  * (which adds the PICA key), the VRAMCNT A-G bank mappings (which
@@ -957,13 +957,13 @@ static unsigned s_texStateHits, s_texStateMisses;
 void PbW2_G3RasterSetTexStateCache(bool enabled) {
     bool was = __atomic_exchange_n(&s_texStateCacheOn, enabled, __ATOMIC_RELAXED);
     if (was != enabled)
-        Log_Line("GPU", "texture-state cache: %s (setting g3_tex_cache, SYSTEM tab)", enabled ? "on" : "off");
+        Log_Line("GPU", "texture-state cache: %s (no setting; kept off)", enabled ? "on" : "off");
 }
 
 /* One line per 100000 cached lookups: how often the cache served. */
 static void texture_state_report(void) {
     if (s_texStateHits + s_texStateMisses < 100000) return;
-    Log_Line("GPU", "texture-state cache: %u hits, %u misses (last %u triangles; setting g3_tex_cache, SYSTEM tab)",
+    Log_Line("GPU", "texture-state cache: %u hits, %u misses (last %u triangles)",
              s_texStateHits, s_texStateMisses, s_texStateHits + s_texStateMisses);
     s_texStateHits = s_texStateMisses = 0;
 }
