@@ -25,8 +25,17 @@ ifneq ($(ARCH_OK),yes)
 ARCH := -march=armv6k+fp -mtune=mpcore -mfloat-abi=hard -mtp=soft
 endif
 
+# Build number: the port's first commit on main (8a14530b3) was build 47,
+# and each merge to main adds one, so it counts itself. Either value can be
+# overridden on the command line; without git history the number is 0.
+PBW2_BUILD_BASE_COMMIT := 8a14530b3890e6f7e5c747c8ffdf61a645b5d629
+PBW2_BUILD_BASE_NUMBER := 47
 PBW2_BUILD_COMMIT ?= $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
-CFLAGS := -DPBW2_BUILD_COMMIT=\"$(PBW2_BUILD_COMMIT)\" -g -O2 -Wall -Wno-unused-function -mword-relocations -ffunction-sections -fdata-sections \
+PBW2_BUILD_MERGES := $(shell git rev-list --count --first-parent $(PBW2_BUILD_BASE_COMMIT)..HEAD 2>/dev/null)
+PBW2_BUILD_NUMBER ?= $(if $(PBW2_BUILD_MERGES),$(shell expr $(PBW2_BUILD_BASE_NUMBER) + $(PBW2_BUILD_MERGES)),0)
+PBW2_BUILD_COMMIT := $(PBW2_BUILD_COMMIT)
+PBW2_BUILD_NUMBER := $(PBW2_BUILD_NUMBER)
+CFLAGS := -DPBW2_BUILD_COMMIT=\"$(PBW2_BUILD_COMMIT)\" -DPBW2_BUILD_NUMBER=$(PBW2_BUILD_NUMBER) -g -O2 -Wall -Wno-unused-function -mword-relocations -ffunction-sections -fdata-sections \
 	$(ARCH) -D__3DS__ -DPBW2_N3DS \
 	-I$(CURDIR)/../build/n3ds -I$(CURDIR)/include -I$(CURDIR)/source -I$(CURDIR)/nitro \
 	-iquote$(CURDIR)/../include -I$(CURDIR)/../lib/nitro/include -I$(CURDIR)/../lib/twl/include \
