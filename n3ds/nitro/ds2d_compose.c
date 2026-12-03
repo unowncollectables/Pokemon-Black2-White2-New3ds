@@ -1062,6 +1062,13 @@ static unsigned layer_brightness(unsigned color, unsigned factor, bool brighten)
     return color - ((color * factor + 7) >> 4);
 }
 
+static u16 brighten_pixel(u16 color, unsigned factor, bool brighten) {
+    unsigned r = layer_brightness((color >> 11) * 2, factor, brighten);
+    unsigned g = layer_brightness((color >> 5) & 63, factor, brighten);
+    unsigned b = layer_brightness((color & 31) * 2, factor, brighten);
+    return (u16)(((r >> 1) << 11) | (g << 5) | (b >> 1));
+}
+
 static void apply_layer_brightness(u16 *out, const BgBlend *blend, u16 bldcnt, unsigned factor) {
     unsigned targets = bldcnt & 0x3f;
     if (!targets || !factor) return;
@@ -1069,11 +1076,7 @@ static void apply_layer_brightness(u16 *out, const BgBlend *blend, u16 bldcnt, u
     if (factor > 16) factor = 16;
     for (unsigned i = 0; i < 256 * 192; ++i) {
         if (!(blend->planes[i] & targets) || (blend->window && !(blend->window[i] & G2_WND_EFFECT))) continue;
-        u16 color = out[i];
-        unsigned r = layer_brightness((color >> 11) * 2, factor, brighten);
-        unsigned g = layer_brightness((color >> 5) & 63, factor, brighten);
-        unsigned b = layer_brightness((color & 31) * 2, factor, brighten);
-        out[i] = ((r >> 1) << 11) | (g << 5) | (b >> 1);
+        out[i] = brighten_pixel(out[i], factor, brighten);
     }
 }
 
@@ -1299,6 +1302,48 @@ const u8 *PbW2_ComposeBlendedMask(void) {
  * native glyphs exactly as with the native top. */
 static bool s_inkOnly;
 
+/* The harness's record of which native top pixels the last main
+ * compose brightened (NULL when it did not use native_brightness). */
+static u8 s_nativeBrightMask[PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
+static const u8 *s_mainBrightMask;
+const u8 *PbW2_ComposeNativeBrightMask(void) {
+    return s_mainBrightMask;
+}
+
+/* Setting gpu_compose_bright: the brightness effect on the native top
+ * (s_nativeTop, already composed). A native pixel's top layer is the
+ * 2D layer in front of the 3D layer at its DS pixel (planes, front
+ * layers only), else BG0 where the native 3D shows (as the native loop
+ * decides it), else the layer behind the 3D layer (underPlanes); the
+ * margins are the 3D layer or the backdrop, through their DS edge
+ * pixel's window, as the native loop draws them. Then the DS planes
+ * get BG0 back where the 3D layer shows (bg0Planes) for
+ * apply_layer_brightness. */
+static void native_brightness(const u16 *geometry, const u8 *window, u8 *planes, const u8 *underPlanes,
+                              const u8 *bg0Planes, u16 bldcnt, unsigned factor) {
+    unsigned targets = bldcnt & 0x3f;
+    bool brighten = (bldcnt & REG_G2_BLDCNT_EFFECT_MASK) == REG_G2_BLDCNT_EFFECT_INCREASE;
+    if (factor > 16) factor = 16;
+    for (unsigned y = 0; y < PBW2_NATIVE_TOP_HEIGHT; ++y) {
+        unsigned dsRow = ((8 * y + 4) / 10) * 256;
+        u16 *row = s_nativeTop + y * PBW2_NATIVE_TOP_WIDTH;
+        const u16 *native = geometry + y * PBW2_NATIVE_TOP_WIDTH;
+        for (unsigned x = 0; x < PBW2_NATIVE_TOP_WIDTH; ++x) {
+            unsigned i = x < 40 ? dsRow : x >= 360 ? dsRow + 255 : dsRow + (8 * (x - 40) + 4) / 10;
+            bool shows3d = (native[x] & 0x8000) && (!window || (window[i] & GX_WND_PLANEMASK_BG0));
+            unsigned plane;
+            if (x < 40 || x >= 360) plane = shows3d ? GX_WND_PLANEMASK_BG0 : 1u << 5;
+            else plane = planes[i] ? planes[i] : shows3d ? GX_WND_PLANEMASK_BG0 : underPlanes[i];
+            bool acts = (plane & targets) && (!window || (window[i] & G2_WND_EFFECT));
+            s_nativeBrightMask[y * PBW2_NATIVE_TOP_WIDTH + x] = acts;
+            if (acts) row[x] = brighten_pixel(row[x], factor, brighten);
+        }
+    }
+    for (unsigned i = 0; i < 256 * 192; ++i)
+        if (!planes[i]) planes[i] = bg0Planes[i];
+    s_mainBrightMask = s_nativeBrightMask;
+}
+
 /* 2D draw split (setting compose_split, SYSTEM tab, default on). The
  * main engine's BG and OBJ layers are drawn in two bands of rows, the
  * top half by the present thread and the bottom half by a helper on
@@ -1431,6 +1476,11 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
      * sharp text until the player opened the Bag - the long-standing
      * "settings don't stick through transitions" report. */
     bool bg0Alpha = effect == REG_G2_BLDCNT_EFFECT_ALPHA && (bldcnt & 0x0001);
+    /* Setting gpu_compose_bright (off: unchanged): a brightness effect
+     * keeps the native top, brightened per native pixel by its own top
+     * layer (front 2D layer, else the native 3D, else the layer behind
+     * it), as the GPU compositor draws it. */
+    bool nativeBright = layerBrightness && !is_sub && PbW2_GpuComposeBrightAllowed();
     if (!is_sub) {
         /* Observation only, for present's variant-change logging:
          * the inputs this compose's extension gate is decided by,
@@ -1465,6 +1515,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     bg_blend->cover = NULL;
     bg_blend->overGeo = NULL;
     static u8 s_underPlanes[256 * 192];
+    static u8 s_bg0Planes[256 * 192];
     /* Kept for every alpha frame (mega-perf-9): besides the glyph
      * downgrade it is the harness's record of which pixels blended. */
     if (layerAlpha) {
@@ -1472,6 +1523,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
         bg_blend->blended = s_blendedMask[is_sub];
     }
     if (!is_sub) s_mainBlended = layerAlpha ? s_blendedMask[0] : NULL;
+    if (!is_sub && !inkOnly) s_mainBrightMask = NULL;
     bg_blend->nativeText = bg_blend->ink && !layerBrightness &&
                           (is_sub || !(reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK));
     bg_blend->track |= bg_blend->nativeText;
@@ -1527,7 +1579,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
             } else if (bg == 0 && !is_sub && (dc & REG_GX_DISPCNT_BG02D3D_MASK)) {
                 flush_layers(&run);
                 bool extend = PbW2_G3PublishedWide() && ((dc >> 16) & 3) == 1 &&
-                              !bg0Brightness && !bg0Alpha &&
+                              (!bg0Brightness || nativeBright) && !bg0Alpha &&
                               PbW2_G3PublishedNative();
                 /* Margin sampling is decoupled from the BG0 blend
                  * terms (battle-stereo-seams Problem 3, fix 2):
@@ -1545,7 +1597,8 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 bool sidesExtend = PbW2_G3PublishedWide() && ((dc >> 16) & 3) == 1 &&
                                    PbW2_G3PublishedNative();
                 if (extend) memcpy(underGeometry, out, sizeof underGeometry);
-                if (extend && layerAlpha) memcpy(s_underPlanes, bg_blend->planes, sizeof s_underPlanes);
+                if (extend && (layerAlpha || nativeBright))
+                    memcpy(s_underPlanes, bg_blend->planes, sizeof s_underPlanes);
                 /* Eye passes (s_mainEyeShift != 0) go through the
                  * stereo entry point, which substitutes the
                  * record/replay layer's right-eye geometry frame
@@ -1573,6 +1626,10 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                         memset(s_overGeo, 0, sizeof s_overGeo);
                         bg_blend->overGeo = s_overGeo;
                     } else {
+                        /* nativeBright: the DS-resolution planes (BG0
+                         * where the 3D layer shows) come back after
+                         * the front layers, for apply_layer_brightness. */
+                        if (nativeBright) memcpy(s_bg0Planes, bg_blend->planes, sizeof s_bg0Planes);
                         memset(bg_blend->planes, 0, sizeof bg_blend->planes);
                     }
                     blend = bg_blend;
@@ -1631,6 +1688,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
                 else row[x] = underGeometry[i];
             }
         }
+        if (nativeBright) native_brightness(nativeFrame, window, bg_blend->planes, s_underPlanes, s_bg0Planes, bldcnt, factor);
         PbW2_G3ReleaseNative();
         s_haveNativeTop = true;
         apply_master_bright(s_nativeTop, PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT, reg_u16(regs, 0x6cu));
