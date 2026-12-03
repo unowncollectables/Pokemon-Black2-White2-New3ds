@@ -2865,6 +2865,124 @@ static const char *check_gc_windows(char *detail, size_t size) {
     return frames >= 20 ? NULL : detail;
 }
 
+/* GPU compositor brightness effects (setting gpu_compose_bright): the
+ * battle's literal BLDCNT 0x00c1 / BLDY 6 (the 3D layer darkened during
+ * move animations), the field's 0x00c8 (BG3 darkened), and random
+ * brighten/darken targets and factors (BLDY up to 20, clamped to 16),
+ * BG1 and OBJs in front of or behind the 3D layer, translucent 3D, and
+ * windows whose effect bits differ. The CPU keeps the native top for
+ * these with the setting on and records which native pixels it
+ * brightened; those may differ from the GPU picture by one level per
+ * 5-bit channel (8-bit GPU blending), every other pixel must be equal.
+ * With the setting off a brightness frame must stay on the CPU, and the
+ * battle's 0x00c1 must leave the CPU without a native top as before. */
+static const char *check_gc_brightness(char *detail, size_t size) {
+    static u8 mask[400 * 240];
+    unsigned frames = 0, refused = 0, windowFrames = 0, brightened = 0, roundDiffer = 0, maxDelta = 0;
+    s_fuzz = 0x9b05688c2b3e6c1full;
+    PbW2_GpuComposeSetPresentState(true, false);
+    PbW2_GpuComposeSetBright(true);
+    for (unsigned state = 0; state < 24; ++state) {
+        gc_frame_setup();
+        u16 seed = (u16)fuzz32();
+        u16 bldcnt, bldy;
+        if (state == 0) bldcnt = 0x00c1, bldy = 6;
+        else if (state == 1) bldcnt = 0x00c8, bldy = 1;
+        else {
+            u16 targets = (u16)(fuzz32() & 0x3f);
+            if (!targets) targets = 0x01;
+            bldcnt = (u16)((fuzz32() & 1 ? 0x0080 : 0x00c0) | targets);
+            bldy = (u16)(1 + fuzz32() % 20);
+        }
+        bool windows = state >= 16;
+        PbW2_GpuComposeSetWindows(windows);
+        if (windows) {
+            reg_GX_DISPCNT |= (1u + fuzz32() % 3) << 13;
+            for (unsigned w = 0; w < 2; ++w) {
+                unsigned l = 8 + fuzz32() % 120, r = l + 1 + fuzz32() % 100, t = fuzz32() % 192, b = fuzz32() % 192;
+                PBW2_VU16(0x04000040 + 2 * w) = (u16)((l << 8) | r);
+                PBW2_VU16(0x04000044 + 2 * w) = (u16)((t << 8) | b);
+            }
+            PBW2_VU16(0x04000048) = (u16)((fuzz32() & 0x3f3f) | 0x0101);
+            PBW2_VU16(0x0400004a) = (u16)((fuzz32() & 0x3f3f) | 0x0101);
+        }
+        PBW2_VU16(0x04000050) = bldcnt;
+        PBW2_VU16(0x04000052) = 0;
+        PBW2_VU16(0x04000054) = bldy;
+        PBW2_VU16(0x0400006c) = 0;
+        u32 alpha3d = state & 1 ? 15 : 31;
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, (u16)(seed ^ 0x5555));
+        PbW2_ComposeScreens(pixels, NULL);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(alpha3d, seed);
+        if (!PbW2_G3PublishedGc() || !gc_take_picture()) {
+            if (!windows) {
+                snprintf(detail, size, "state %u (bldcnt %04x bldy %u): not composed on the GPU", state, bldcnt, bldy);
+                PbW2_GpuComposeSetBright(false);
+                PbW2_GpuComposeSetWindows(false);
+                return detail;
+            }
+            ++refused;
+            continue;
+        }
+        if (!gc_reference(alpha3d, seed)) {
+            PbW2_GpuComposeSetBright(false);
+            return "no CPU native reference";
+        }
+        const u8 *cpuMask = PbW2_ComposeNativeBrightMask();
+        if (!cpuMask) {
+            PbW2_GpuComposeSetBright(false);
+            return "CPU compose did not brighten its native top";
+        }
+        memcpy(mask, cpuMask, sizeof mask);
+        windowFrames += windows;
+        for (unsigned n = 0; n < 400 * 240; ++n) {
+            brightened += mask[n];
+            u16 a = s_gcRef[n], b = s_gcPic[n];
+            if (a == b) continue;
+            int d[3] = { (a >> 11) - (b >> 11), ((a >> 6) & 31) - ((b >> 6) & 31), (a & 31) - (b & 31) };
+            unsigned m = 0;
+            for (int c = 0; c < 3; ++c) {
+                unsigned v = (unsigned)(d[c] < 0 ? -d[c] : d[c]);
+                if (v > m) m = v;
+            }
+            if (m > maxDelta) maxDelta = m;
+            if (!mask[n] || m > 1) {
+                gc_dump();
+                snprintf(detail, size, "state %u (bldcnt %04x bldy %u%s): (%u,%u) cpu %04x gpu %04x (%s)", state,
+                         bldcnt, bldy, windows ? " windows" : "", n % 400, n / 400, a, b,
+                         mask[n] ? "brightened, over 1 level" : "not brightened");
+                PbW2_GpuComposeSetBright(false);
+                PbW2_GpuComposeSetWindows(false);
+                return detail;
+            }
+            ++roundDiffer;
+        }
+        ++frames;
+    }
+    PbW2_GpuComposeSetWindows(false);
+    /* Setting off: the battle's dimming stays on the CPU, which composes
+     * it at DS resolution as before (no native top). */
+    gc_frame_setup();
+    PbW2_GpuComposeSetBright(false);
+    PBW2_VU16(0x04000050) = 0x00c1;
+    PBW2_VU16(0x04000054) = 6;
+    PbW2_GpuComposeSetLevel(GPUC_DRAW);
+    gc_scene_triangles(31, 0x1234);
+    if (PbW2_G3PublishedGc()) return "a brightness effect was GPU-composed with the setting off";
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    gc_scene_triangles(31, 0x1234);
+    PbW2_ComposeScreens(pixels, NULL);
+    if (PbW2_NativeTop() || PbW2_ComposeNativeBrightMask()) return "the CPU kept a native top for 0x00c1 with the setting off";
+    PbW2_GpuComposeSetPresentState(false, false);
+    PbW2_G3SetWide(false);
+    snprintf(detail, size,
+             "%u frames on the GPU (%u with windows), %u refused (window edge); %u brightened px, %u differ by rounding (max %u); off stays on CPU",
+             frames, windowFrames, refused, brightened, roundDiffer, maxDelta);
+    return frames >= 20 && brightened ? NULL : detail;
+}
+
 /* Wide edge layouts (mega-perf-7): the surveyed uniform screens get the
  * edge-extension table (centre untouched, strips repeat the edge
  * columns); unsurveyed or non-uniform screens get none. */
@@ -3142,6 +3260,8 @@ int main(void) {
         fprintf(f, "GPU compose alpha blend vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         failure = PbW2_PicaEnabled() ? check_gc_windows(detail, sizeof detail) : "GPU initialization";
         fprintf(f, "GPU compose windows vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
+        failure = PbW2_PicaEnabled() ? check_gc_brightness(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose brightness vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         failure = PbW2_PicaEnabled() ? check_gc_bitmap(detail, sizeof detail) : "GPU initialization";
         fprintf(f, "GPU compose bitmap BGs vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         failure = PbW2_PicaEnabled() ? check_gc_sharp_text(detail, sizeof detail) : "GPU initialization";

@@ -114,6 +114,7 @@ typedef struct GcAtlas {
  * [0, backCount) lie behind the 3D layer (BG0), [backCount, count) in
  * front of it. Positions are DS pixels; the GPU pass scales them by
  * 5/4 into the centre of the 400x240 native frame. */
+enum { GC_BRIGHT_UP = 1, GC_BRIGHT_DOWN = 2 };
 typedef struct GcFrame {
     GcAtlas atlas;
     GcQuad quads[GC_FRAME_QUADS];
@@ -161,6 +162,13 @@ typedef struct GcFrame {
         short x0, y0, x1, y1; /* DS pixels, end exclusive */
         u8 region;
     } rects[8];
+    /* Brightness effect (setting gpu_compose_bright): GC_BRIGHT_UP or
+     * GC_BRIGHT_DOWN by brightFactor/16 (BLDY, at most 16) on the pixels
+     * whose top layer is a BLDCNT target (compose_engine's
+     * layerBrightness). The runs' second flags, bg0Second and
+     * backdropSecond then mark the targets; the pass keeps them in
+     * stencil bit 0 and applies the effect last. 0 = no effect. */
+    u8 layerBright, brightFactor;
     /* The bottom screen (setting gpu_compose_bottom): the sub engine's
      * frame, built with this one when it is in the bottom subset (no
      * 3D, windows or acting effects), drawn by the same pass at 5/4
