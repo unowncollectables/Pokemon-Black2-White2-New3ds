@@ -9,6 +9,8 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
 - #85 Keep the encounter transition's screen capture under the GPU compositor (the swirl into
   battle drew nothing, in software at ~9 fps).
+- 3D slider in the field on the GPU: stereo pairs with blends, brightness or translucent 3D compose on the GPU
+  (`gpu_compose_stereo_blend`, SYSTEM "GPU compose 3D blends", off by default; needs `gpu_compose_stereo`).
 - #79 Draw rain and haze fog on the GPU fog unit (rain fell to ~5 fps).
 - #83 60 fps field: an in-between 3D picture between field frames (setting
   `fps60`, off by default; needs the GPU compositor on DRAW).

@@ -2345,8 +2345,10 @@ walk:
      * over its own 3D layer. Partial 3D alpha stays on the CPU: the GPU
      * blends it in 8 bits, the CPU stereo path (PbW2_G3Over, DS
      * resolution) in RGB565, so those pixels could differ by a level.
-     * The left eye's walk decides, before anything is submitted. */
-    if (s_gcStereo && eye == 0 && (translucent3d || (coverage != 0 && coverage != 255))) {
+     * The left eye's walk decides, before anything is submitted.
+     * gpu_compose_stereo_blend accepts that level, as the flat path
+     * does. */
+    if (s_gcStereo && eye == 0 && !PbW2_GpuComposeStereoBlend() && (translucent3d || (coverage != 0 && coverage != 255))) {
         s_gcStereo = false;
         PbW2_GpuComposeNoteStereoTranslucent();
     }

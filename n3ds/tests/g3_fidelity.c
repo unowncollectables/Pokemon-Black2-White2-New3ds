@@ -2506,6 +2506,20 @@ static const char *check_gc_stereo(char *detail, size_t size) {
         gc_scene_triangles(15, 0x1234);
         kept = !PbW2_G3PublishedGc();
     }
+    /* gpu_compose_stereo_blend: the same translucent pair composes on
+     * the GPU (one level from the CPU's, so not compared here). */
+    bool blended = false;
+    if (!failure) {
+        PbW2_GpuComposeSetStereoBlend(true);
+        gc_frame_setup();
+        PBW2_VU16(0x0400006c) = 0;
+        PbW2_ComposeSetEyeShift(-SHIFT);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, 0x0f0e);
+        gc_scene_triangles(15, 0x1235);
+        blended = PbW2_G3PublishedGc() && gc_take_stereo();
+        PbW2_GpuComposeSetStereoBlend(false);
+    }
     PbW2_GpuComposeSetLevel(GPUC_OFF);
     PbW2_ComposeSetEyeShift(0);
     PbW2_GpuComposeSetStereoState(false);
@@ -2514,7 +2528,11 @@ static const char *check_gc_stereo(char *detail, size_t size) {
     PbW2_G3SetWide(false);
     if (failure) return failure;
     if (!kept) return "a translucent stereo frame was composed on the GPU";
-    snprintf(detail, size, "%u pairs equal per eye (%u with eyes that differ), translucent 3D kept on the CPU", frames,
+    if (!blended) return "with gpu_compose_stereo_blend, a translucent stereo pair stayed on the CPU";
+    snprintf(detail, size,
+             "%u pairs equal per eye (%u with eyes that differ), translucent 3D kept on the CPU (on the GPU with "
+             "stereo blends)",
+             frames,
              eyesDiffer);
     return frames == 8 && eyesDiffer ? NULL : detail;
 }
