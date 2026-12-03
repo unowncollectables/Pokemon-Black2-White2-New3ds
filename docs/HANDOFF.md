@@ -4,6 +4,30 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## 60 fps field: in-between pictures (branch claude/project-thread-adqa29)
+
+Base: main 04cbd76 (#76). Setting `fps60` (SYSTEM "60 fps field (exp.)", default **off**, live). SoulSilver's fps60 rebuilt on this renderer: the field still ticks 30 times a second, and the first of each tick's two refreshes shows the 3D world halfway between the previous tick and this one. Design and limits are at the top of `n3ds/nitro/fps60.c`.
+
+- **Where:** field frames composed on the GPU only (`gpu_compose` = DRAW, wide field, 3D slider down), whose 3D picture changes every 24-45 ms. Battles, menus, 60-tick scenes, CPU-composed frames and stereo draw exactly as before.
+- **How:** each vertex is recorded with its run (the vertices drawn under one clip matrix; g3_raster.c `emit_vertex`). At the next frame each run pairs with last tick's run of the same object-space hash, and gets K = (I + Cnow^-1 Cprev) / 2. The triangle batch is walked twice (in-between, then real) into one PICA arena; `PbW2_PicaFinish` draws and composes both in one GPU frame into two compositor sets, and the present shows the in-between set first (`PbW2_GcNewestDone`). The real picture reaches the LCD one refresh later than with fps60 off.
+- **Step-down:** off when the last 60 new 3D frames average over 34.5 ms or 15 of them take over 36 ms; back after a rest of 90 frames (doubling to 1800) once they average 34 ms or less.
+- **Memory:** a fourth compositor set (~340 KiB linear) on the first in-between picture.
+- **Log:** `[FPS60]` every 8 s: new frames and their average interval, in-between pictures drawn / shown / dropped, cost, paired share, skip reasons, on/resting.
+- **Tests:** `n3ds/tests/fps60_host.c` runs on the PC (no 3DS) and checks the pairing, the halfway vertex and the step-down. test-g3 compiles with the change and does not exercise it (the setting is off there).
+
+## GPU compositor: brightness effects (branch claude/project-thread-6zhb5p)
+
+Base: main 04cbd760c (#76). Census logs (build 47 onward) show the battle (overlays 87, 165, 33) vetoed on `effect` in nearly every frame with BLDCNT `00c1` BLDY 6: the 3D layer darkened during move animations. The field fades use `00c8` (BG3 darkened, BLDY 1-14).
+
+- **Setting** `gpu_compose_bright` (SYSTEM "GPU compose effects (exp.)", default **off**). Off: both paths exactly as before.
+- **GPU pass** (g3_pica.c `gc_draw_brightness`): a brightness frame goes through the stencil pass (`gc_emit_blend`). Stencil bit 0 holds "the pixel's top layer is a BLDCNT target" (the runs' `second`, `bg0Second`, `backdropSecond`, as alpha keeps "is a second target"); after every layer, the 3D layer's whole-screen quad in white (up) or black (down) is mixed in by BLDY/16 where the bit is set, and with windows only in regions whose WININ/WINOUT effect bit is set. Margins: the 3D layer or the backdrop, as the CPU's native loop.
+- **CPU** (ds2d_compose.c `native_brightness`): with the setting on, a brightness effect no longer drops the native top (BG0 as a target used to veto it, so battle dimming fell back to the DS-resolution picture), and the native top is brightened per native pixel by its own top layer. This is the GPU pass's reference and the CPU fallback.
+- **Stays on the CPU:** the bottom screen with an effect, a window touching the DS edge whose effect bit differs from the outside's, and frames with sharp-text glyphs on a brightened BG.
+- **Rounding:** the GPU blends in 8 bits; brightened pixels can be one level apart per 5-bit channel (offline check of every colour and factor: max 1).
+- **Test:** test-g3 "GPU compose brightness vs CPU" (24 states: the battle's literal 00c1/6, the field's 00c8, random up/down targets and factors, windows; setting off stays on the CPU with no native top).
+
+Hardware to check: SYSTEM -> GPU compositor DRAW, GPU compose effects on; a battle with a few moves. The `[GPUC] draw` line should no longer list `subset` for most battle frames, and the census `effect=` count should drop.
+
 ## Sound pass 3: Loudness setting (branch claude/project-thread-qm8xrd)
 
 Base: main 6e68f59 (#68). First hardware log with `audio_mixer=1` (2026-12-02): 0 underruns in every window but one (zone entry), ~1,918 blocks per 10 s (191.9/s, as expected). DS-level peaks: field 7-17k, Floccesy Ranch 23-26k, battles 37-63k with up to 1,069 clamped samples per 10 s (the DS clips there too). Slowest block 10 ms in calm field and 64 ms once at the title.

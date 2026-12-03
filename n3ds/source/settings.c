@@ -17,6 +17,7 @@
 #endif
 #include "save_backup.h"
 #ifdef PBW2_GPU_GEOMETRY
+#include "fps60.h"
 #include "g3_pica.h"
 #include "g3_raster.h"
 #endif
@@ -238,6 +239,7 @@ static const RowDef s_systemRows[] = {
     { "GPU compose windows", "gpu_compose_windows", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose frames that use windows (spotlights, menus, OBJ windows) on the GPU." },
     { "GPU compose bottom (exp.)", "gpu_compose_bottom", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also draw the bottom screen (C-Gear) on the GPU when Bottom fill and Sharp scaling are on. Same picture." },
     { "GPU compose 3D (exp.)", "gpu_compose_stereo", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also draw the top screen on the GPU while the 3D slider is up (needs Sharp scaling). Same picture." },
+    { "GPU compose effects (exp.)", "gpu_compose_bright", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose brightness effects (the battle's dimming during move animations, field fades) on the GPU, and keep the sharp widescreen picture while they run." },
     { "Readback split", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
@@ -245,6 +247,7 @@ static const RowDef s_systemRows[] = {
     { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
 #ifdef PBW2_GPU_GEOMETRY
+    { "60 fps field (exp.)", "fps60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show a 3D picture halfway between each pair of field frames: smoother walking and camera. Needs the GPU compositor on DRAW. Rests by itself when the field runs slow." },
     { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
 #endif
 };
@@ -418,12 +421,14 @@ static void apply_display(void) {
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 0));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 2));
     PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", true));
+    PbW2_GpuComposeSetBright(PbW2_ConfigGetBool("gpu_compose_bright", false));
     PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", true));
     Audio_SetDspLimiter(PbW2_ConfigGetBool("audio_dsp_limiter", false));
     WaveOut_SetLoudness(PbW2_ConfigGetInt("audio_loudness", 0));
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", true));
     PbW2_PicaSetUploadSplit(PbW2_ConfigGetBool("upload_split", true));
+    PbW2_Fps60SetMode(PbW2_ConfigGetBool("fps60", false));
 #endif
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);
