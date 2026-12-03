@@ -4,6 +4,17 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Rain fog on the GPU (branch claude/project-thread-gitwkn)
+
+Base: main 04cbd76 (#76). Nathan's rain log (build 47, 2026-12-02): when the field fog came on, every 3D frame fell to the software rasterizer (`software geometry fallback: fog`, `GX swaps ... 0 GPU, 17 CPU ... fallback 0x02`), 200-280 ms a frame and LCD 5-9 fps for the whole shower; field fades ran at that rate too. Battles (no fog) stayed at 30 fps.
+
+- **Fix** (`gpu_fog`, SYSTEM "Fog on the GPU", default **on**): fog frames stay on the GPU, as in SoulSilver (`fog3d=1`). g3_raster.c samples the DS density table into the PICA's 128-entry fog LUT, indexed by the stored depth (the DS Z: entry i is 24-bit depth i << 17); each triangle carries its polygon's fog bit and each batch turns the fog unit on or off (g3_pica.c `emit_eye`, which leaves it off for the compositor passes); a fogged clear plane is fogged on the CPU as one colour, alpha included. The frame-reuse key includes the fog.
+- **Kept in software:** alpha-only fog (DISP3DCNT bit 6; the unit fogs colour only) and W-buffer frames (other depth units; a swap that turns W on after the frame started refuses with `fog-wbuffer`). Off is the old software fog.
+- **Differences from the DS:** a fragment takes the fog by its own polygon's bit, where the DS ANDs the bits of a pixel's opaque and translucent polygons and fogs the blended pixel once; and the fog's alpha is not applied to polygons.
+- **Log:** `[GPU] fog on the GPU: colour C alpha A, offset O, shift S, density D0..D31, clear fog F` per new fog setup (eight a boot), and a count every 600 fog frames.
+
+Hardware to check: walk in the rain; `GX swaps` should show GPU frames and LCD near the dry field's rate, the rain haze should look as before, and fades should run at full speed.
+
 ## 60 fps field: in-between pictures (branch claude/project-thread-adqa29)
 
 Base: main 04cbd76 (#76). Setting `fps60` (SYSTEM "60 fps field (exp.)", default **off**, live). SoulSilver's fps60 rebuilt on this renderer: the field still ticks 30 times a second, and the first of each tick's two refreshes shows the 3D world halfway between the previous tick and this one. Design and limits are at the top of `n3ds/nitro/fps60.c`.

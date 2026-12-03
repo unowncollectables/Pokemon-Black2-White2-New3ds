@@ -17,6 +17,8 @@ White 2 builds from the same source but has not been tested on hardware yet.
 - Sound: notes and envelopes follow the DS sound chip, with an optional CPU
   mixer and a Loudness setting (SYSTEM tab).
 - The bottom screen is drawn on the GPU.
+- Rain no longer drops the overworld to a crawl: fog is drawn on the GPU
+  (SYSTEM "Fog on the GPU", on by default).
 - Optional 60 fps field (SYSTEM tab, off by default): the overworld shows an
   extra 3D picture halfway between each pair of game frames. It turns itself
   off while the field runs slow.
