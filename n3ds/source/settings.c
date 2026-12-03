@@ -129,7 +129,7 @@ static const struct {
 #ifdef PBW2_GPU_GEOMETRY
     {"GPU geometry (exp.)", "gpu_geometry", DISPLAY_PICA_GEOMETRY, "Use the New 3DS GPU for supported Nintendo DS scenes."},
     {"GPU 3D without outlines", "gpu_no_edges", DISPLAY_PICA_NO_EDGES, "Skip polygon outlines to keep more scenes on the GPU."},
-    {"GPU async readback (exp.)", "gpu_async", DISPLAY_PICA_ASYNC, "Let the GPU draw ahead: frame rate up, the 3D layer shows one frame late."},
+    {"GPU async readback", "gpu_async", DISPLAY_PICA_ASYNC, "Let the GPU draw ahead: frame rate up, the 3D layer shows one frame late."},
     {"Widescreen 3D", "wide_field", DISPLAY_WIDE_FIELD, "Extend supported 3D scenes to the sides of the top LCD."},
     {"Stereo parallax 3D (exp.)", "stereo_parallax", DISPLAY_STEREO_PARALLAX, "True per-vertex depth when the 3D slider is up (SoulSilver's model). Off keeps the current stereo."},
 #endif
@@ -234,11 +234,10 @@ static const RowDef s_systemRows[] = {
     { "Loudness", "audio_loudness", kLoudnessLabels, 4, ROW_VALUE, ROW_SPECIAL_NONE, "Needs CPU sound mixer on. ORIGINAL is the DS exactly. CLEAN keeps the DS level but turns loud peaks down instead of clipping. LOUD (+6 dB) and MAX (+9.5 dB) are louder and never clip." },
     { "3DS sound limiter", "audio_dsp_limiter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Off clamps loud peaks like the DS. On uses the 3DS's own limiter, which turns the music down while a loud sound plays (old behaviour, for comparison)." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
-    { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
-    { "GPU compositor (exp.)", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
-    { "GPU compose windows (exp.)", "gpu_compose_windows", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose frames that use windows (spotlights, menus, OBJ windows) on the GPU." },
+    { "GPU compositor", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
+    { "GPU compose windows", "gpu_compose_windows", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose frames that use windows (spotlights, menus, OBJ windows) on the GPU." },
     { "GPU compose bottom (exp.)", "gpu_compose_bottom", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also draw the bottom screen (C-Gear) on the GPU when Bottom fill and Sharp scaling are on. Same picture." },
-    { "Readback split (exp.)", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
+    { "Readback split", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "3D worker thread (exp.)", "g3_thread", kG3ThreadLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "ON moves the 3D transform to a second CPU core, like SoulSilver. Same picture, faster field. CHECK takes the same path on one core, for comparison." },
@@ -410,16 +409,19 @@ static void apply_display(void) {
      * the input-capture test build compiles this file without the
      * rasterizer/compositor. */
     PbW2_G3RasterSetParallaxEnabled((s_display & DISPLAY_STEREO_PARALLAX) != 0);
-    PbW2_G3RasterSetTexStateCache(PbW2_ConfigGetBool("g3_tex_cache", false));
+    /* The texture-state cache stays off: build 47's hardware log showed
+     * 9 hits per 100,000 triangles, so its row was removed (a toggle
+     * that proved no gain goes, as in the SoulSilver port). */
+    PbW2_G3RasterSetTexStateCache(false);
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 0));
-    PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 0));
-    PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", false));
+    PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 2));
+    PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", true));
     PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", true));
     Audio_SetDspLimiter(PbW2_ConfigGetBool("audio_dsp_limiter", false));
     WaveOut_SetLoudness(PbW2_ConfigGetInt("audio_loudness", 0));
 #ifdef PBW2_GPU_GEOMETRY
-    PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", false));
+    PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", true));
     PbW2_PicaSetUploadSplit(PbW2_ConfigGetBool("upload_split", true));
 #endif
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
