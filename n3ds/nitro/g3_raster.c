@@ -2272,12 +2272,8 @@ walk:
         }
     }
     if (mid) {
-        /* A failed first walk (the arena filled up, or the frame needs
-         * the CPU anyway) only drops the in-between picture: the real
-         * walk then starts over on an empty arena. */
-        if (midFailed) PbW2_PicaMidAbort();
-        else PbW2_PicaMarkMid();
-        PbW2_Fps60MidEnd(!midFailed);
+        bool kept = PbW2_PicaFinishMid(!midFailed);
+        PbW2_Fps60MidEnd(kept);
         mid = false;
         goto walk;
     }
