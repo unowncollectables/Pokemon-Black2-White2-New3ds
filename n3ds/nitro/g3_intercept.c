@@ -378,6 +378,11 @@ static u32 s_deferSleep;
  * mode 1 run. Raster calls made from a record must not drain or
  * record again. */
 static __thread bool t_deferRunning;
+/* The thread that records (the game thread). Only it may drain: the
+ * queue head, the dirty flag and the resend flags are its own, and a
+ * drain from another thread waits on a head that the recorder keeps
+ * moving past (the settings-menu freeze of 2026-12-03). */
+static __thread bool t_deferRecorder;
 
 void PbW2_G3SetDeferMode(int mode) {
     if (mode < 0 || mode > 2) mode = 0;
@@ -457,7 +462,9 @@ static u64 defer_wait_empty(void) {
     u64 start = svcGetSystemTick();
     bool warned = false;
     unsigned spins = 0;
-    while (__atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE) != head) {
+    /* Signed distance: stop once the runner has reached or passed head,
+     * so a waiter can never spin past its mark. */
+    while ((s32)(head - __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE)) > 0) {
         if (++spins < 2000) {
             __asm__ volatile("yield");
             continue;
@@ -476,6 +483,14 @@ static u64 defer_wait_empty(void) {
 
 static void defer_drain(unsigned reason) {
     if (t_deferRunning || s_deferDraining || !s_deferDirty) return;
+    if (!t_deferRecorder) {
+        static bool warned;
+        if (!warned) {
+            warned = true;
+            Log_Error("G3THR", "drain asked from a thread that does not record (reason %u); skipped", reason);
+        }
+        return;
+    }
     s_deferDraining = true;
     ++s_deferStats.drains[reason];
     {
@@ -507,6 +522,7 @@ void PbW2_G3DeferDrain(void) {
  * for the runner (mode 1 runs it here); the raster keeps the recorded
  * inputs, since the records after it still need them. */
 static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words) {
+    t_deferRecorder = true;
     u32 need = 1 + words;
     u32 pos = s_qHead & DEFER_MASK;
     u32 pad = pos + need > DEFER_WORDS ? DEFER_WORDS - pos : 0;
