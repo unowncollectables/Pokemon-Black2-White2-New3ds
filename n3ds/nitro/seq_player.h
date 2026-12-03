@@ -24,5 +24,8 @@ void SeqPlayer_TickDriver(void);
  * False (the default) keeps the game-thread tick, so sequences still
  * advance when NDSP / the audio worker never came up. */
 void SeqPlayer_SetAudioThreadTick(bool on);
+/* Setting audio_ds_voices: the DS's 16-channel voice rules instead of
+ * the polyphony lift (see seq_player.c). */
+void SeqPlayer_SetDsVoices(bool on);
 
 #endif

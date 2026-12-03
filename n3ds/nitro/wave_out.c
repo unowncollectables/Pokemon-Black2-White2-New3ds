@@ -485,6 +485,13 @@ NNSSndWaveOutHandle NNS_SndWaveOutAllocChannel(int channel) {
                 break;
             }
         }
+        /* Then a host overflow voice: with audio_ds_voices on, the
+         * sequence player keeps to the 16 DS channels, so a cry can
+         * find all of them sounding where the DS would lock one. */
+        for (int alt = WAVE_DS_CHANNELS; !handle && alt < WAVE_HOST_CHANNELS; ++alt) {
+            handle = alloc_channel(alt, false);
+            if (handle) took = alt;
+        }
     }
     LightLock_Unlock(&s_waveLock);
     if (took >= 0) {
