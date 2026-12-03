@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "g3_pica.h"
 
+#include "fps60.h"
 #include "gc_atlas.h"
 
 #include "host.h"
@@ -13,6 +14,13 @@
 #include <string.h>
 
 enum { WIDTH = 256, HEIGHT = 192, LCD_WIDTH = 400, LCD_HEIGHT = 240, VERTICES = 24576, BATCHES = 1024 };
+/* A stereo GPU-composed eye: the wide field's DS-resolution render. */
+enum { GC_STEREO_SRC_W = 320 };
+/* A stereo eye's 3D layer is drawn as 40x40-pixel tiles (32x32 DS
+ * pixels each), so the texture coordinate is interpolated over short
+ * spans and keeps its 0.1-texel lead; the flat native layer is one
+ * quad sampled 1:1. */
+enum { GC_3D_TILE = 40, GC_3D_QUADS_MAX = (LCD_WIDTH / GC_3D_TILE) * (LCD_HEIGHT / GC_3D_TILE) };
 /* 16 MiB (raised from 8, readback-perf lane): heavy field zones
  * sustain ~280 uploads per 120-frame window, part streaming and
  * part LRU thrash against the old budget. Textures allocate from
@@ -126,8 +134,11 @@ static void gc_pass_free(bool deleteTarget);
 static void gc_fenced(void);
 static void gc_abandon(void);
 struct GcFrame;
-static const struct GcFrame *gc_take_armed(bool native);
+static const struct GcFrame *gc_take_armed(bool native, bool wideDs);
+static bool gc_stereo_left_wait(void);
 static bool gc_emit(const struct GcFrame *frame);
+static void gc_emit_mid(const struct GcFrame *frame, C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
+                        unsigned height, unsigned batches);
 static C3D_RenderTarget *gc_held_target(void);
 static int gc_queued(void);
 static void gc_note_finish(void);
@@ -216,6 +227,11 @@ typedef struct {
 
 static PicaPairStage s_pairStage;
 static bool s_pairForceNewBatch;
+/* 60 fps field (fps60.c): the walk drew the in-between picture's
+ * triangles first, in batches [0, s_midBatches); the real picture's
+ * follow. Cleared by every PbW2_PicaBegin. */
+static bool s_midMarked;
+static unsigned s_midBatches;
 static unsigned s_pairQueued;
 /* Last pair-path refusal (PBW2_PAIR_FAIL_*), for the raster's
  * degrade line. Written at each refusal below; drained and read
@@ -533,8 +549,21 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
      * table it pointed into are reset by this same call. */
     s_pairStage.staged = false;
     s_pairForceNewBatch = false;
+    s_midMarked = false;
     set_alpha_ref(alphaRef);
     return true;
+}
+
+void PbW2_PicaMarkMid(void) {
+    s_midMarked = true;
+    s_midBatches = s_batchCount;
+    s_pairForceNewBatch = true; /* the real picture opens its own batch */
+}
+
+void PbW2_PicaMidAbort(void) {
+    s_midMarked = false;
+    s_batchCount = s_vertexCount = 0;
+    s_pairForceNewBatch = false;
 }
 
 static GPU_TEXTURE_WRAP_PARAM wrap(unsigned repeat, unsigned mirror) {
@@ -1758,8 +1787,18 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
      * presented on the GPU instead of being read back (see the stage-2
      * notes at the end of this file). Taken first, so an early return
      * below never leaves it armed; the first use allocates. */
-    const struct GcFrame *gcFrame = gc_take_armed(s_renderWidth > WIDTH && s_native != NULL);
-    if (!s_batchCount) {
+    /* Stereo (gpu_compose_stereo): an eye of a 320-wide DS-resolution
+     * pair composes the same way, its 3D layer sampled 5/4. */
+    const struct GcFrame *gcFrame = gc_take_armed(s_renderWidth > WIDTH && s_native != NULL,
+                                                  s_renderWidth == GC_STEREO_SRC_W && s_native == NULL);
+    /* 60 fps field: the in-between picture's batches come first; every
+     * path below draws only the real picture's, [first, s_batchCount),
+     * except the GPU-composed one, which also composes the in-between
+     * (native frames only: never a stereo eye). */
+    unsigned first = s_midMarked ? s_midBatches : 0;
+    bool mid = s_midMarked && gcFrame && s_native != NULL && first > 0;
+    s_midMarked = false;
+    if (s_batchCount <= first) {
         s_refusal = PBW2_GPU_REFUSE_NO_BATCHES;
         return false;
     }
@@ -1789,13 +1828,21 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     unsigned height = s_native ? LCD_HEIGHT : HEIGHT;
     unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
     GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
-    emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, 0, s_batchCount);
+    if (mid) gc_emit_mid(gcFrame, target, clearColor, clearDepth, height, first);
+    emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, first, s_batchCount);
     if (gcFrame && gc_emit(gcFrame)) {
         /* No readback: the frame's picture is the composed set, DONE
          * at the next fence; the raster publishes it as a GPU-composed
          * frame (PbW2_PicaTakeGcFinish). */
         gp_emit();
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        /* A stereo left eye: the right eye's walk refills the vertex
+         * arena and the pass target, so wait for this pass first (the
+         * CPU stereo path force-syncs each eye the same way). */
+        if (!gc_stereo_left_wait()) {
+            s_refusal = PBW2_GPU_REFUSE_FRAME_BEGIN;
+            return false;
+        }
         gc_note_finish();
         finish_stats(svcGetSystemTick() - start, 0, 0);
         return true;
@@ -2104,9 +2151,12 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
 enum {
     /* + the 3D layer's quad, the OBJ-window quads and up to 8 window
      * rectangles (grok/mega-perf-10) */
-    GC_PASS_QUADS = GC_FRAME_QUADS + 1 + GC_WINDOW_OBJ_QUADS + 8,
+    GC_PASS_QUADS = GC_FRAME_QUADS + GC_3D_QUADS_MAX + GC_WINDOW_OBJ_QUADS + 8,
     GC_ATLAS_DIM = 256,
-    GCR_SETS = 3,
+    /* Three sets; a fourth is allocated the first time the 60 fps
+     * field draws an in-between picture (gcr_extra_ensure). */
+    GCR_BASE_SETS = 3,
+    GCR_SETS = 4,
     GCR_FB_W = 240,
     GCR_FB_H = 400,
     GC_HELD_W = 512,
@@ -2140,14 +2190,27 @@ static struct {
         u16 *bottomOut;
         bool hasBottom;
         u16 bottomBright;
+        /* Stereo (gpu_compose_stereo): the right eye's picture, same
+         * layout as out (out holds the left eye). */
+        u16 *outRight;
+        bool stereo;
+        bool mid; /* a 60 fps field in-between picture (fps60.c) */
     } set[GCR_SETS];
     int queued;  /* set riding in the open or last unfenced frame */
+    int queuedMid; /* the in-between set riding with it, -1 none */
     int reading; /* set the present thread is reading */
     uint32_t seq;
+    uint32_t shownSeq; /* the last set the present acquired (present thread) */
+    bool extraFailed;
     const GcFrame *armed;
+    /* Stereo: the eye the armed frame is for (-1 flat), the eye the
+     * running finish took, and the set a composed left eye left for
+     * the right eye (-1 none). stereoReady as ready, for outRight. */
+    int armedEye, takenEye, stereoSet, stereoReady;
     bool lastFinishGc;
     unsigned emitted, fenced, recomposed, refused;
-} s_gcr = { .queued = -1, .reading = -1, .claimed = -1 };
+} s_gcr = { .queued = -1, .queuedMid = -1, .reading = -1, .claimed = -1, .armedEye = -1, .takenEye = -1,
+            .stereoSet = -1 };
 
 /* The bottom screen's pass (setting gpu_compose_bottom): its own atlas
  * and vertices (the top pass's are still queued when it is built) and
@@ -2171,10 +2234,27 @@ static int gc_queued(void) {
 }
 
 static void gc_note_finish(void) {
-    s_gcr.lastFinishGc = true;
+    /* A stereo left eye is not a finished frame until its right eye. */
+    if (s_gcr.stereoSet < 0) s_gcr.lastFinishGc = true;
+}
+
+/* After a composed stereo left eye's FrameEnd: wait for that frame
+ * (FrameBegin waits for its predecessor, as the sync readback path
+ * relies on). No-op for any other finish. */
+static bool gc_stereo_left_wait(void) {
+    if (s_gcr.stereoSet < 0) return true;
+    if (!C3D_FrameBegin(0)) {
+        PbW2_PicaGcStereoCancel();
+        return false;
+    }
+    gp_fenced();
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    return true;
 }
 
 static void gc_fenced(void) {
+    if (s_gcr.queuedMid >= 0) __atomic_store_n(&s_gcr.set[s_gcr.queuedMid].state, GCR_DONE, __ATOMIC_RELEASE);
+    s_gcr.queuedMid = -1;
     if (s_gcr.queued < 0) return;
     __atomic_store_n(&s_gcr.set[s_gcr.queued].state, GCR_DONE, __ATOMIC_RELEASE);
     s_gcr.queued = -1;
@@ -2182,6 +2262,8 @@ static void gc_fenced(void) {
 }
 
 static void gc_abandon(void) {
+    if (s_gcr.queuedMid >= 0) __atomic_store_n(&s_gcr.set[s_gcr.queuedMid].state, GCR_FREE, __ATOMIC_RELEASE);
+    s_gcr.queuedMid = -1;
     if (s_gcr.queued < 0) return;
     __atomic_store_n(&s_gcr.set[s_gcr.queued].state, GCR_FREE, __ATOMIC_RELEASE);
     s_gcr.queued = -1;
@@ -2217,14 +2299,20 @@ static void gc_pass_free(bool deleteTarget) {
     for (unsigned i = 0; i < GCR_SETS; ++i) {
         if (s_gcr.set[i].out) linearFree(s_gcr.set[i].out);
         s_gcr.set[i].out = NULL;
+        if (s_gcr.set[i].outRight) linearFree(s_gcr.set[i].outRight);
+        s_gcr.set[i].outRight = NULL;
+        s_gcr.set[i].stereo = false;
     }
+    s_gcr.stereoSet = -1;
+    if (s_gcr.stereoReady == 1) s_gcr.stereoReady = 0;
     if (s_gcr.heldTarget && deleteTarget) C3D_RenderTargetDelete(s_gcr.heldTarget);
     s_gcr.heldTarget = NULL;
     if (s_gcr.heldInit) C3D_TexDelete(&s_gcr.held);
     s_gcr.heldInit = false;
     if (s_gcr.target && deleteTarget) C3D_RenderTargetDelete(s_gcr.target);
     s_gcr.target = NULL;
-    s_gcr.queued = -1;
+    s_gcr.queued = s_gcr.queuedMid = -1;
+    s_gcr.extraFailed = false;
     if (s_gcr.ready == 1) s_gcr.ready = 0;
     gcb_free(deleteTarget);
     if (s_gcb.ready == 1) s_gcb.ready = 0;
@@ -2395,7 +2483,7 @@ bool PbW2_PicaGcCompose(const GcAtlas *atlas, const GcQuad *quads, unsigned coun
 static bool gcr_ensure(void) {
     if (s_gcr.ready) return s_gcr.ready == 1;
     enum { WIDE_READBACK = LCD_WIDTH * LCD_HEIGHT * 4, WIDE_TARGET_VRAM = LCD_WIDTH * LCD_HEIGHT * 8 };
-    size_t laneLinear = (size_t)GCR_SETS * GCR_FB_W * GCR_FB_H * sizeof(u16) +
+    size_t laneLinear = (size_t)GCR_BASE_SETS * GCR_FB_W * GCR_FB_H * sizeof(u16) +
                         (s_gc.init ? 0 : (size_t)GC_ATLAS_DIM * GC_ATLAS_DIM * 4 + (size_t)GC_PASS_QUADS * 96) +
                         64 * 1024;
     size_t laneVram = (size_t)GC_HELD_W * GC_HELD_H * 8 + (size_t)GCR_FB_W * GCR_FB_H * 4;
@@ -2417,7 +2505,7 @@ static bool gcr_ensure(void) {
     }
     unsigned before = (unsigned)(linFree / 1024);
     bool ok = gc_core_init();
-    for (unsigned i = 0; i < GCR_SETS && ok; ++i) {
+    for (unsigned i = 0; i < GCR_BASE_SETS && ok; ++i) {
         s_gcr.set[i].out = linearAlloc(GCR_FB_W * GCR_FB_H * sizeof(u16));
         s_gcr.set[i].state = GCR_FREE;
         ok = s_gcr.set[i].out != NULL;
@@ -2448,7 +2536,7 @@ static bool gcr_ensure(void) {
     }
     C3D_TexSetFilter(&s_gcr.held, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&s_gcr.held, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-    s_gcr.queued = -1;
+    s_gcr.queued = s_gcr.queuedMid = -1;
     __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
     s_gcr.ready = 1;
     Log_Line("GPUC", "draw: buffers allocated (linear free %u KiB -> %u KiB, vram free %u KiB)", before,
@@ -2464,7 +2552,7 @@ static bool gcb_ensure(void) {
     if (s_gcb.ready) return s_gcb.ready == 1;
     if (s_gcr.ready != 1) return false;
     size_t outBytes = (size_t)GCR_FB_W * GCB_FB_H * sizeof(u16);
-    size_t laneLinear = (size_t)GCR_SETS * outBytes + (size_t)GC_ATLAS_DIM * GC_ATLAS_DIM * 4 +
+    size_t laneLinear = (size_t)GCR_BASE_SETS * outBytes + (size_t)GC_ATLAS_DIM * GC_ATLAS_DIM * 4 +
                         (size_t)GC_FRAME_QUADS * 96 + 64 * 1024;
     size_t laneVram = (size_t)GCR_FB_W * GCB_FB_H * 4;
     size_t texReserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
@@ -2483,6 +2571,7 @@ static bool gcb_ensure(void) {
     bool ok = s_gcb.verts != NULL;
     if (ok) ok = s_gcb.atlasInit = C3D_TexInit(&s_gcb.atlas, GC_ATLAS_DIM, GC_ATLAS_DIM, GPU_RGBA8);
     for (unsigned i = 0; i < GCR_SETS && ok; ++i) {
+        if (!s_gcr.set[i].out) continue; /* the fourth set, not allocated yet */
         s_gcr.set[i].bottomOut = linearAlloc(outBytes);
         s_gcr.set[i].hasBottom = false;
         ok = s_gcr.set[i].bottomOut != NULL;
@@ -2506,6 +2595,45 @@ static bool gcb_ensure(void) {
     return true;
 }
 
+/* Game thread, outside any frame, after gcr_ensure: the right-eye
+ * pictures of a stereo set (setting gpu_compose_stereo), four times
+ * 187.5 KiB linear, on first use. The same budget terms as
+ * gcb_ensure's; a decline keeps stereo on the CPU for the session. */
+static bool gcs_ensure(void) {
+    if (s_gcr.stereoReady) return s_gcr.stereoReady == 1;
+    if (s_gcr.ready != 1) return false;
+    size_t outBytes = (size_t)GCR_FB_W * GCR_FB_H * sizeof(u16);
+    size_t texReserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
+    size_t linFree = linearSpaceFree();
+    size_t linNeed = (size_t)GCR_SETS * outBytes + texReserve + 1024 * 1024;
+    if (linFree < linNeed) {
+        s_gcr.stereoReady = -1;
+        Log_Line("GPUC", "stereo: declined, not enough memory (linear free %u KiB, needs %u); the 3D slider stays "
+                         "on the CPU compositor",
+                 (unsigned)(linFree / 1024), (unsigned)(linNeed / 1024));
+        return false;
+    }
+    bool ok = true;
+    for (unsigned i = 0; i < GCR_SETS && ok; ++i) {
+        s_gcr.set[i].outRight = linearAlloc(outBytes);
+        ok = s_gcr.set[i].outRight != NULL;
+    }
+    if (!ok) {
+        for (unsigned i = 0; i < GCR_SETS; ++i) {
+            if (s_gcr.set[i].outRight) linearFree(s_gcr.set[i].outRight);
+            s_gcr.set[i].outRight = NULL;
+        }
+        s_gcr.stereoReady = -1;
+        Log_Line("GPUC", "stereo: allocation failed (linear free %u KiB); the 3D slider stays on the CPU compositor",
+                 (unsigned)(linFree / 1024));
+        return false;
+    }
+    s_gcr.stereoReady = 1;
+    Log_Line("GPUC", "stereo: right-eye buffers allocated (linear free %u KiB -> %u KiB)", (unsigned)(linFree / 1024),
+             (unsigned)(linearSpaceFree() / 1024));
+    return true;
+}
+
 /* Inside the open frame, before the top pass: the bottom frame's
  * quads at 5/4 over the whole 240x320 target (landscape column 5/4 x,
  * the top pass's exact edge and sampling offsets), over the backdrop,
@@ -2515,7 +2643,7 @@ static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float 
 
 static void gc_emit_bottom(const GcFrame *bottom, int set) {
     s_gcr.set[set].hasBottom = false;
-    if (!bottom || s_gcb.ready != 1 || bottom->count > GC_FRAME_QUADS) return;
+    if (!bottom || s_gcb.ready != 1 || !s_gcr.set[set].bottomOut || bottom->count > GC_FRAME_QUADS) return;
     s_gcr.set[set].bottomBright = bottom->bright;
     gc_fill_atlas(&bottom->atlas, &s_gcb.atlas);
     float *v = s_gcb.verts;
@@ -2549,12 +2677,24 @@ static int gcr_newest_done(void) {
     return best;
 }
 
+/* 60 fps field: a finished in-between set the present has not shown
+ * yet, among the last few emitted (an older one is stale). */
+static bool gcr_unshown_mid(int i) {
+    if (!s_gcr.set[i].mid || __atomic_load_n(&s_gcr.set[i].state, __ATOMIC_ACQUIRE) != GCR_DONE) return false;
+    uint32_t seq = s_gcr.set[i].seq;
+    return (int32_t)(seq - __atomic_load_n(&s_gcr.shownSeq, __ATOMIC_ACQUIRE)) > 0 &&
+           (int32_t)(__atomic_load_n(&s_gcr.seq, __ATOMIC_ACQUIRE) - seq) <= 3;
+}
+
 /* Game thread: a set to write - not queued, not the newest finished
- * one (it stays showable), not the one the present is reading. */
+ * one (it stays showable), not the one the present is reading, not a
+ * 60 fps field in-between picture still waiting for its refresh. */
 static int gcr_claim(void) {
     int newest = gcr_newest_done();
     for (int i = 0; i < GCR_SETS; ++i) {
-        if (i == newest || i == s_gcr.queued) continue;
+        if (i == newest || i == s_gcr.queued || i == s_gcr.queuedMid || i == s_gcr.claimed || i == s_gcr.stereoSet ||
+            !s_gcr.set[i].out || gcr_unshown_mid(i))
+            continue;
         __atomic_store_n(&s_gcr.set[i].state, GCR_FREE, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&s_gcr.reading, __ATOMIC_SEQ_CST) == i) continue;
         return i;
@@ -2611,7 +2751,25 @@ static void gc_quad_vertices(const GcQuad *quad, float *v) {
 
 /* The frame's vertices: its quads scaled into the native centre, then
  * the 3D layer's quad. */
-static void gc_build_vertices(const GcFrame *frame) {
+/* One quad of the held 3D texture: landscape rectangle (X0, Y0) -
+ * (X1, Y1) sampling texture rectangle (s0, t0) - (s1, t1). */
+static void gc_held_quad(float *v, float X0, float Y0, float X1, float Y1, float s0, float t0, float s1, float t1) {
+    float c[4][2];
+    gc_clip(X0, Y0, &c[0][0], &c[0][1]);
+    gc_clip(X1, Y0, &c[1][0], &c[1][1]);
+    gc_clip(X0, Y1, &c[2][0], &c[2][1]);
+    gc_clip(X1, Y1, &c[3][0], &c[3][1]);
+    const float corner[6][4] = {
+        {c[0][0], c[0][1], s0, t0}, {c[1][0], c[1][1], s1, t0}, {c[2][0], c[2][1], s0, t1},
+        {c[2][0], c[2][1], s0, t1}, {c[1][0], c[1][1], s1, t0}, {c[3][0], c[3][1], s1, t1},
+    };
+    memcpy(v, corner, sizeof corner);
+}
+
+/* Quads of the 3D layer in the vertex buffer, after the frame's. */
+static unsigned s_gc3dQuads = 1;
+
+static void gc_build_vertices(const GcFrame *frame, bool stereo) {
     float *v = s_gc.verts;
     const float scale = 1.25f, edge = 1.0f / 16.0f;
     for (unsigned q = 0; q < frame->count; ++q) {
@@ -2622,21 +2780,27 @@ static void gc_build_vertices(const GcFrame *frame) {
      * viewport at the window origin, so it fills t in [0, 240/256]
      * (memory starts at high t; window row y is texture row y);
      * native row Y is window row Y (test-g3 checks it). */
-    {
-        float c[4][2];
-        gc_clip(0.0f, 0.0f, &c[0][0], &c[0][1]);
-        gc_clip(400.0f, 0.0f, &c[1][0], &c[1][1]);
-        gc_clip(0.0f, 240.0f, &c[2][0], &c[2][1]);
-        gc_clip(400.0f, 240.0f, &c[3][0], &c[3][1]);
-        const float s1 = 400.0f / GC_HELD_W;
-        const float tTop = 0.0f, tBot = (float)LCD_HEIGHT / GC_HELD_H;
-        const float corner[6][4] = {
-            {c[0][0], c[0][1], 0.0f, tTop}, {c[1][0], c[1][1], s1, tTop}, {c[2][0], c[2][1], 0.0f, tBot},
-            {c[2][0], c[2][1], 0.0f, tBot}, {c[1][0], c[1][1], s1, tTop}, {c[3][0], c[3][1], s1, tBot},
-        };
-        memcpy(v, corner, sizeof corner);
+    if (!stereo) {
+        gc_held_quad(v, 0.0f, 0.0f, 400.0f, 240.0f, 0.0f, 0.0f, 400.0f / GC_HELD_W, (float)LCD_HEIGHT / GC_HELD_H);
+        v += 24;
+        s_gc3dQuads = 1;
+    } else {
+        /* A stereo eye: the 320x192 DS-resolution render (viewport at
+         * the same origin) stretched 5/4 over the LCD. Pixel centre
+         * X + 0.5 samples DS column 0.8 X + 0.4 + 0.1: the 2D quads'
+         * nearest map with their 0.1-pixel lead, so a centre whose
+         * 0.8 X + 0.4 is whole takes the CPU scaler's column
+         * (2X + 1) * 320 / 800; rows alike. */
+        for (unsigned ty = 0; ty < LCD_HEIGHT; ty += GC_3D_TILE) {
+            for (unsigned tx = 0; tx < LCD_WIDTH; tx += GC_3D_TILE) {
+                float X0 = (float)tx, Y0 = (float)ty, X1 = X0 + GC_3D_TILE, Y1 = Y0 + GC_3D_TILE;
+                gc_held_quad(v, X0, Y0, X1, Y1, (0.8f * X0 + 0.1f) / GC_HELD_W, (0.8f * Y0 + 0.1f) / GC_HELD_H,
+                             (0.8f * X1 + 0.1f) / GC_HELD_W, (0.8f * Y1 + 0.1f) / GC_HELD_H);
+                v += 24;
+            }
+        }
+        s_gc3dQuads = GC_3D_QUADS_MAX;
     }
-    v += 24;
     /* Windows: the OBJ-window quads (texture as the layers'), then the
      * rectangles (constant colour, so any texture coordinate). */
     unsigned extra = 0;
@@ -2662,19 +2826,29 @@ static void gc_build_vertices(const GcFrame *frame) {
         }
         extra = frame->owCount + frame->rectCount;
     }
-    GSPGPU_FlushDataCache(s_gc.verts, (frame->count + 1 + extra) * 6 * 4 * sizeof(float));
+    GSPGPU_FlushDataCache(s_gc.verts, (frame->count + s_gc3dQuads + extra) * 6 * 4 * sizeof(float));
 }
 
 bool PbW2_PicaGcCanBlend(void) {
     return s_gcr.ready != 1 || (s_gcr.heldTarget && s_gcr.heldTarget->frameBuf.depthBuf);
 }
 
+/* The pass target into the set: the left (or flat) picture, or a
+ * stereo right eye's. A stereo left eye is not queued: its set waits
+ * for the right eye (s_gcr.stereoSet). */
 static void gc_queue_output(int set) {
+    int eye = s_gcr.takenEye;
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
     GX_DisplayTransfer((u32 *)s_gcr.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
-                       (u32 *)s_gcr.set[set].out, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
+                       (u32 *)(eye == 1 ? s_gcr.set[set].outRight : s_gcr.set[set].out),
+                       GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
                        GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
                            GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
+    if (eye == 0) {
+        s_gcr.stereoSet = set;
+        return;
+    }
+    s_gcr.stereoSet = -1;
     s_gcr.set[set].seq = ++s_gcr.seq;
     __atomic_store_n(&s_gcr.set[set].state, GCR_QUEUED, __ATOMIC_RELEASE);
     s_gcr.queued = set;
@@ -2744,7 +2918,7 @@ static void gc_draw_window_regions(const GcFrame *frame) {
     /* Colour unchanged (src * 0 + dst * 1); only the stencil is written. */
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ZERO, GPU_ONE, GPU_ZERO, GPU_ONE);
     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
-    unsigned first = frame->count + 1;
+    unsigned first = frame->count + s_gc3dQuads;
     if (frame->owCount) {
         C3D_StencilTest(true, GPU_ALWAYS, 1 << 2, 0, 0x0c);
         C3D_DrawArrays(GPU_TRIANGLES, (int)first * 6, (int)frame->owCount * 6);
@@ -2760,6 +2934,41 @@ static void gc_draw_window_regions(const GcFrame *frame) {
      * draws above already uploaded (and cleaned) the constant one. */
     env = C3D_GetTexEnv(0);
     C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+}
+
+/* The brightness effect (setting gpu_compose_bright), after every
+ * layer: the 3D layer's whole-screen quad in a constant colour (white
+ * to brighten, black to darken) mixed in by brightFactor/16 over the
+ * pixels whose stencil bit 0 says their top layer is a target, and,
+ * with windows, whose region enables the effect. compose_engine's
+ * apply_layer_brightness: c + (63 - c) * f / 16 up, c - c * f / 16
+ * down; the GPU does it in 8 bits, at most one level apart per 5-bit
+ * channel (test-g3 "GPU compose brightness"). */
+static void gc_draw_brightness(const GcFrame *frame) {
+    u32 k = (u32)(frame->brightFactor * 255.0f / 16.0f + 0.5f);
+    C3D_BlendingColor((k << 24) | (k << 16) | (k << 8) | k);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_COLOR, GPU_ONE_MINUS_CONSTANT_COLOR, GPU_ZERO, GPU_ONE);
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+    C3D_TexEnvColor(env, frame->layerBright == GC_BRIGHT_UP ? 0xffffffffu : 0xff000000u);
+    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+    if (!frame->windows) {
+        C3D_StencilTest(true, GPU_EQUAL, 1, 0x01, 0);
+        C3D_DrawArrays(GPU_TRIANGLES, (int)frame->count * 6, (int)s_gc3dQuads * 6);
+    } else {
+        for (unsigned r = 0; r < 4; ++r) {
+            if (!(frame->regionsUsed & (1u << r)) || !(frame->regionLayers[r] & 0x20)) continue;
+            C3D_StencilTest(true, GPU_EQUAL, (int)((r << 2) | 1), 0x0d, 0);
+            C3D_DrawArrays(GPU_TRIANGLES, (int)frame->count * 6, (int)s_gc3dQuads * 6);
+        }
+    }
+    /* C3D_GetTexEnv again marks the stage dirty (see
+     * gc_draw_window_regions). */
+    env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 }
 
@@ -2799,13 +3008,13 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
     if (!frame->windows) {
         C3D_StencilTest(true, GPU_ALWAYS, frame->bg0Second, 0xff, 0xff);
         C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
-        C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, 6);
+        C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, (int)s_gc3dQuads * 6);
     } else {
         C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
         for (unsigned r = 0; r < 4; ++r) {
             if (!(frame->regionsUsed & (1u << r)) || !(frame->regionLayers[r] & 1)) continue;
             C3D_StencilTest(true, GPU_EQUAL, (int)((r << 2) | frame->bg0Second), 0x0c, 0x01);
-            C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, 6);
+            C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, (int)s_gc3dQuads * 6);
         }
     }
     C3D_AlphaTest(true, GPU_GREATER, 0);
@@ -2816,6 +3025,7 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
         gc_draw_runs(frame, frame->backCount, frame->count);
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     }
+    if (frame->layerBright) gc_draw_brightness(frame);
     C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
     gc_queue_output(set);
     return true;
@@ -2829,12 +3039,20 @@ static bool gc_emit(const GcFrame *frame) {
     int set = s_gcr.claimed >= 0 ? s_gcr.claimed : gcr_claim();
     s_gcr.claimed = -1;
     if (set < 0) return false;
-    s_gcr.set[set].bright = frame->bright;
-    s_gcr.set[set].text = frame->text;
-    gc_emit_bottom(frame->bottom, set);
-    gc_fill_atlas(&frame->atlas, &s_gc.atlas);
-    gc_build_vertices(frame);
-    if (frame->blend || frame->windows) return gc_emit_blend(frame, set);
+    /* A stereo right eye reuses its left eye's set, atlas, vertices
+     * and bottom picture: the 2D layers are the same in both eyes
+     * (gpu_compose.c keeps stereo_2d's per-eye offsets on the CPU),
+     * only the 3D layer in the held texture differs. */
+    if (s_gcr.takenEye != 1) {
+        s_gcr.set[set].bright = frame->bright;
+        s_gcr.set[set].text = frame->text;
+        s_gcr.set[set].mid = false;
+        s_gcr.set[set].stereo = s_gcr.takenEye == 0;
+        gc_emit_bottom(frame->bottom, set);
+        gc_fill_atlas(&frame->atlas, &s_gc.atlas);
+        gc_build_vertices(frame, s_gcr.takenEye == 0);
+    }
+    if (frame->blend || frame->windows || frame->layerBright) return gc_emit_blend(frame, set);
     C3D_RenderTargetClear(s_gcr.target, C3D_CLEAR_COLOR, gc_rgba(frame->backdrop, true), 0);
     C3D_FrameDrawOn(s_gcr.target);
     C3D_SetViewport(0, 0, GCR_FB_W, GCR_FB_H);
@@ -2851,7 +3069,7 @@ static bool gc_emit(const GcFrame *frame) {
      * premultiplied colour. */
     C3D_AlphaTest(true, GPU_GREATER, 3);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
-    C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, 6);
+    C3D_DrawArrays(GPU_TRIANGLES, frame->count * 6, (int)s_gc3dQuads * 6);
     C3D_AlphaTest(true, GPU_GREATER, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     if (frame->count > frame->backCount) {
@@ -2860,20 +3078,81 @@ static bool gc_emit(const GcFrame *frame) {
         C3D_DrawArrays(GPU_TRIANGLES, frame->backCount * 6, (frame->count - frame->backCount) * 6);
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     }
-    C3D_FrameSplit(GX_CMDLIST_FLUSH);
-    GX_DisplayTransfer((u32 *)s_gcr.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
-                       (u32 *)s_gcr.set[set].out, GX_BUFFER_DIM(GCR_FB_W, GCR_FB_H),
-                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
-    s_gcr.set[set].seq = ++s_gcr.seq;
-    __atomic_store_n(&s_gcr.set[set].state, GCR_QUEUED, __ATOMIC_RELEASE);
-    s_gcr.queued = set;
-    ++s_gcr.emitted;
+    gc_queue_output(set);
     return true;
+}
+
+/* 60 fps field: the fourth set, allocated on the first in-between
+ * picture (one more top picture, and a bottom one when the bottom pass
+ * is on: about 340 KiB of linear memory). */
+static void gcr_extra_ensure(void) {
+    int i = GCR_SETS - 1;
+    if (s_gcr.set[i].out || s_gcr.extraFailed) return;
+    size_t bytes = (size_t)GCR_FB_W * GCR_FB_H * sizeof(u16) +
+                   (s_gcb.ready == 1 ? (size_t)GCR_FB_W * GCB_FB_H * sizeof(u16) : 0);
+    if (linearSpaceFree() < bytes + 2 * 1024 * 1024) {
+        s_gcr.extraFailed = true;
+        Log_Line("FPS60", "no memory for a fourth compositor set (linear free %u KiB); in-between pictures use three",
+                 (unsigned)(linearSpaceFree() / 1024));
+        return;
+    }
+    u16 *bottom = s_gcb.ready == 1 ? linearAlloc((size_t)GCR_FB_W * GCB_FB_H * sizeof(u16)) : NULL;
+    u16 *out = linearAlloc((size_t)GCR_FB_W * GCR_FB_H * sizeof(u16));
+    if (!out || (s_gcb.ready == 1 && !bottom)) {
+        if (out) linearFree(out);
+        if (bottom) linearFree(bottom);
+        s_gcr.extraFailed = true;
+        return;
+    }
+    s_gcr.set[i].bottomOut = bottom;
+    s_gcr.set[i].hasBottom = false;
+    s_gcr.set[i].mid = false;
+    __atomic_store_n(&s_gcr.set[i].state, GCR_FREE, __ATOMIC_RELEASE);
+    s_gcr.set[i].out = out;
+}
+
+/* 60 fps field (fps60.c): inside PbW2_PicaFinish's open frame, before
+ * the real picture. Draws the in-between batches [0, batches) into the
+ * held 3D target and composes them with this frame's 2D into a set of
+ * their own; the real picture then draws into the same target, after
+ * this set's transfer in the GPU's queue. No set free: no in-between. */
+static void gc_emit_mid(const GcFrame *frame, C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
+                        unsigned height, unsigned batches) {
+    gcr_extra_ensure();
+    int realSet = s_gcr.claimed;
+    int set = gcr_claim();
+    if (set < 0) {
+        PbW2_Fps60NoteNoSet();
+        return;
+    }
+    emit_eye(target, clearColor, clearDepth, LCD_WIDTH, height, 0, batches);
+    s_gcr.claimed = set;
+    if (gc_emit(frame)) {
+        s_gcr.set[set].mid = true;
+        s_gcr.queuedMid = set;
+    }
+    s_gcr.claimed = realSet;
 }
 
 void PbW2_PicaArmGc(const GcFrame *frame) {
     s_gcr.armed = frame;
+    s_gcr.armedEye = -1;
+}
+
+void PbW2_PicaArmGcStereo(const GcFrame *frame, int eye) {
+    s_gcr.armed = frame;
+    s_gcr.armedEye = eye ? 1 : 0;
+}
+
+bool PbW2_PicaGcStereoLeftDone(void) {
+    return s_gcr.stereoSet >= 0;
+}
+
+/* The left eye's set was never queued (its state is FREE), so only the
+ * bookkeeping goes; nothing was published from it. */
+void PbW2_PicaGcStereoCancel(void) {
+    s_gcr.stereoSet = -1;
+    s_gcr.lastFinishGc = false;
 }
 
 bool PbW2_PicaTakeGcFinish(void) {
@@ -2884,12 +3163,29 @@ bool PbW2_PicaTakeGcFinish(void) {
 
 /* PbW2_PicaFinish's stage-2 decision, before its FrameBegin: the armed
  * frame is taken only for a native frame with the lane allocated and
- * no set already riding an unfenced frame. */
-static const GcFrame *gc_take_armed(bool native) {
+ * no set already riding an unfenced frame. A stereo eye is taken for
+ * a 320-wide DS-resolution frame (wideDs) instead: the left eye claims
+ * a set as a flat frame does, the right eye takes the set its left eye
+ * was composed into. */
+static const GcFrame *gc_take_armed(bool native, bool wideDs) {
     const GcFrame *frame = s_gcr.armed;
+    int eye = s_gcr.armedEye;
     s_gcr.armed = NULL;
-    if (!frame || !native) return NULL;
-    if (!gcr_ensure()) {
+    s_gcr.armedEye = -1;
+    s_gcr.takenEye = -1;
+    if (eye == 1) {
+        int set = s_gcr.stereoSet;
+        if (!frame || !wideDs || set < 0) {
+            PbW2_PicaGcStereoCancel();
+            return NULL;
+        }
+        s_gcr.claimed = set;
+        s_gcr.takenEye = 1;
+        return frame;
+    }
+    s_gcr.stereoSet = -1; /* a left eye or a flat frame starts afresh */
+    if (!frame || (eye == 0 ? !wideDs : !native)) return NULL;
+    if (!gcr_ensure() || (eye == 0 && !gcs_ensure())) {
         ++s_gcr.refused;
         return NULL;
     }
@@ -2901,12 +3197,15 @@ static const GcFrame *gc_take_armed(bool native) {
         ++s_gcr.refused;
         return NULL;
     }
+    s_gcr.takenEye = eye;
     return frame;
 }
 
 bool PbW2_PicaGcRecompose(const GcFrame *frame) {
     if (s_gcr.ready != 1 || s_pending.active || s_pairStage.staged) return false;
     if (frame->bottom) gcb_ensure();
+    s_gcr.takenEye = -1;
+    s_gcr.stereoSet = -1;
     if (!C3D_FrameBegin(0)) return false;
     gp_fenced();
     bool ok = gc_emit(frame);
@@ -2915,10 +3214,20 @@ bool PbW2_PicaGcRecompose(const GcFrame *frame) {
     return ok;
 }
 
+/* The set to show: the newest finished one, unless a 60 fps field
+ * in-between picture has not been shown yet - it goes first, and its
+ * real picture (newer) on the next present. */
 int PbW2_GcNewestDone(uint32_t *seq) {
     if (__atomic_load_n(&s_gcr.ready, __ATOMIC_ACQUIRE) != 1) return -1;
     int set = gcr_newest_done();
-    if (set >= 0) *seq = s_gcr.set[set].seq;
+    if (set < 0) return set;
+    int mid = -1;
+    for (int i = 0; i < GCR_SETS; ++i) {
+        if (i != set && gcr_unshown_mid(i) && (mid < 0 || (int32_t)(s_gcr.set[i].seq - s_gcr.set[mid].seq) > 0))
+            mid = i;
+    }
+    if (mid >= 0) set = mid;
+    *seq = s_gcr.set[set].seq;
     return set;
 }
 
@@ -2929,6 +3238,10 @@ const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
         __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
         return NULL;
     }
+    if ((int32_t)(seq - s_gcr.shownSeq) > 0) {
+        __atomic_store_n(&s_gcr.shownSeq, seq, __ATOMIC_RELEASE);
+        if (s_gcr.set[set].mid) PbW2_Fps60NoteShown();
+    }
     GSPGPU_InvalidateDataCache(s_gcr.set[set].out, GCR_FB_W * GCR_FB_H * sizeof(u16));
     return s_gcr.set[set].out;
 }
@@ -2938,6 +3251,16 @@ const uint16_t *PbW2_GcBottom(int set, uint16_t *bright) {
     GSPGPU_InvalidateDataCache(s_gcr.set[set].bottomOut, GCR_FB_W * GCB_FB_H * sizeof(u16));
     *bright = s_gcr.set[set].bottomBright;
     return s_gcr.set[set].bottomOut;
+}
+
+const uint16_t *PbW2_GcRight(int set) {
+    if (set < 0 || set >= GCR_SETS || !s_gcr.set[set].stereo || !s_gcr.set[set].outRight) return NULL;
+    GSPGPU_InvalidateDataCache(s_gcr.set[set].outRight, GCR_FB_W * GCR_FB_H * sizeof(u16));
+    return s_gcr.set[set].outRight;
+}
+
+bool PbW2_GcStereo(int set) {
+    return set >= 0 && set < GCR_SETS && s_gcr.set[set].stereo;
 }
 
 bool PbW2_GcText(int set) {
