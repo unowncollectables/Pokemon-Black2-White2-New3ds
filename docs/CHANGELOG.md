@@ -7,6 +7,8 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
 ## 2026-12-03
 
+- #85 Keep the encounter transition's screen capture under the GPU compositor (the swirl into
+  battle drew nothing, in software at ~9 fps).
 - #79 Draw rain and haze fog on the GPU fog unit (rain fell to ~5 fps).
 - #83 60 fps field: an in-between 3D picture between field frames (setting
   `fps60`, off by default; needs the GPU compositor on DRAW).
