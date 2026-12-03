@@ -1,0 +1,141 @@
+# Wireless and Wi-Fi: staged plan (Black 2 / White 2)
+
+Written 2026-12-02. Goal: Union Room, trades, GTS and Mystery Gift, at the
+SoulSilver port's level (`unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds`,
+`docs/WIRELESS.md`: local trade between two 3DS consoles, online GTS and
+Mystery Gift via WFC, all on hardware). 3DS only. Every stage is its own
+pull request behind its own setting, OFF by default, so offline play does
+not change while a stage is off.
+
+## Where Black 2 stands
+
+- The game's whole network stack is linked and real (Wi-Fi Stage 1,
+  `docs/wifi-stage1.md`): DWC (login, matchmaking, Nintendo Download),
+  NitroWiFi (WCM access-point manager, CPS TCP/IP, SOC sockets, SSL), DPW
+  (GTS) and the game's `src/wifi/` device layer, Union Room and trade code.
+- The bottom is missing. NitroWiFi's CPS is a full TCP/IP stack that sends
+  raw 802.11/Ethernet frames through WCM and the DS radio (`NWM_*`, `WM_*`).
+  The 3DS cannot send raw frames, and `net_bottom.c` answers those calls
+  with honest failures. Local wireless (`WM_*`, used by `src/wifi/device/wih.c`)
+  is void stubs in `link_stubs.c`.
+- The GameSpy SDK in the link defines the BSD socket names (`socket`,
+  `connect`, `send`, `recv`, `sendto`, `recvfrom`, ... in
+  `lib/dwc/src/gscommon/gsPlatformSocket.c`) as wrappers over the DS stack.
+  So libctru's socket functions cannot be linked: they would collide with
+  those names or be replaced by them. The port talks to soc:U through its own
+  layer, `n3ds/source/net_soc.c`, with names of its own.
+- Both CIA service lists already have `ac:u`, `soc:U`, `ssl:C`, `nwm::UDS`
+  and `ir:USER`.
+
+## What is possible
+
+| Feature | With | Possible? | Stage |
+|---|---|---|---|
+| Mystery Gift, "via the Internet" | community WFC server | Yes | W3 |
+| GTS (Global Trade Station) | community server, any DS or port | Yes | W4 |
+| Union Room, C-Gear trade and battle | another 3DS running the port, nearby | Yes (two New 3DS needed to test) | W5 |
+| Wi-Fi Club, Random Matchup (online battle and trade with a person) | community server | Maybe; GameSpy peer-to-peer and NAT negotiation are the hardest part | W6 |
+| Anything local with a real DS or cart (local Mystery Gift, Entralink with a DS, trade with a cart in the same room) | | No: the 3DS cannot speak the DS's local wireless protocol | — |
+| C-Gear infrared | | No: the DS cart's IR is not the 3DS's IR | — |
+| Game Sync / Dream World, voice chat, Download Play | | No (servers gone, no mic path, no DS radio) | — |
+
+Online play with real carts works the other way round: the cart and the
+port meet on the same community server.
+
+## Stages
+
+### W1. Online check (this pull request)
+
+Setting `net_check` (SYSTEM > "Online check (test)", default OFF, takes
+effect at next launch). When on, one low-priority worker runs once at
+launch and writes a `[NET] online check:` block to log.txt:
+
+1. Is the console on Wi-Fi (ac:u)? Does soc:U open for this build?
+2. Does the console have an address?
+3. What the console's own DNS answers for `conntest`, `nas`, `dls1`,
+   `gamestats2.gs` and `gpcm.gs` `.nintendowifi.net`.
+4. What the community WFC DNS answers for the same names. Default is the
+   address the SoulSilver port uses; `wifi_dns=a.b.c.d` in config.txt picks
+   another, `wifi_dns=off` skips it. This is the redirect W2 will use, so the
+   player never has to change the console's DNS.
+5. Whether conntest answers over HTTP (the DS's own first step), and
+   whether the login server accepts a TCP connection on port 443.
+
+It then closes everything and frees its memory. It never touches the save
+or any game code. Off starts no thread, opens no service, takes no memory.
+
+New code: `n3ds/source/net_soc.c` (the raw soc:U layer W2 builds on) and
+`n3ds/source/net_check.c`.
+
+### W2. Online transport
+
+Setting `wifi_online` (default OFF). Goal: the game's own "connect to
+Nintendo WFC" reaches the server and logs in.
+
+- **Sockets:** replace CPS's packet engine (its TCP/IP, ARP, DHCP and DNS
+  over raw frames) with soc:U sockets, keeping CPS's socket API, so SOCL,
+  the game's SSL code and everything above it run unchanged. A host CPS
+  file in `n3ds/nitro/`, the real `cps.c` left out of the link when the
+  setting is on (link-time choice, or a runtime switch inside the host
+  file). The SoulSilver port proved the same shape with its socket backend.
+- **SSL:** the game's own SSL (`lib/nitrowifi/src/ssl`) keeps running on top
+  of the host sockets, as in SoulSilver. The 3DS's `ssl:C` is the fallback
+  if the community servers' certificates need it.
+- **Link state:** WCM reports "connected" from the 3DS's own Wi-Fi (ac:u),
+  so WPA2 networks work, unlike a real DS.
+- **WFC settings:** DWC checks the DS's stored connection settings
+  (NVRAM, `NCFG`). The host answers with one fabricated "connection 1"
+  that says "use the 3DS's network". Nothing is written to the 3DS.
+- **DNS redirect:** WFC host names resolve through `wifi_dns` (W1's
+  query), everything else through the console's DNS.
+- **Threads:** `OS_SendMessage` / `OS_ReceiveMessage` need a thread-safe
+  pass now that the network workers are real threads
+  (`docs/wifi-stage1.md`).
+- **Save:** the first successful login makes the game create its WFC user
+  ID and write it into the save. That is the game's own code and the
+  cart's format. **Back up black2.sav before the first online test.**
+
+### W3. Mystery Gift via the Internet
+
+Setting stays `wifi_online`. Mystery Gift > Receive > via the Internet:
+DWC login, then the Nintendo Download library fetches the gift list from
+the community server. The game saves the gift through its own code.
+Work: whatever the server and the download path need on top of W2,
+tested first with a gift the server offers to everyone.
+
+### W4. GTS
+
+Deposit, search, trade and receive. GTS writes the save on every step
+(the deposited Pokemon leaves the party or box). Test on a copy of the
+save, one Pokemon you can lose, with a backup made first. Before the
+first deposit, check which community server runs Gen 5 GTS and read its
+rules.
+
+### W5. Local wireless between two 3DS (Union Room, C-Gear trade and battle)
+
+Setting `local_wireless` (default OFF). Port the SoulSilver port's
+`wm_uds.c` and `uds_ctru.c`: the DS `WM_*` API that `wih.c` calls, on top of
+the 3DS's local wireless (UDS), with SoulSilver's measured design rules
+(unicast to each peer, numbered messages, resend until acknowledged).
+Off keeps today's stubs. Risks: the C-Gear scans for players in the field
+when wireless is on, so the scan must cost the field nothing (worker
+thread); B2W2's Union Room protocol differs from HGSS's, so only port to
+port, Black 2 with Black 2 or White 2. Needs two New 3DS consoles and two
+save copies to test.
+
+### W6. Wi-Fi Club and Random Matchup (maybe)
+
+GameSpy matchmaking, NAT negotiation and UDP between players, over W2.
+Only after W3 and W4 work, and only if a community server supports it for
+Gen 5.
+
+## Rules for every stage
+
+- Default OFF. Off behaves exactly as before the stage.
+- The save is only ever written by the game's own code, in the cart's
+  format. Back up black2.sav before each online or trade test, and test
+  trades on copies.
+- No DS build work and nothing that rebuilds or matches Nintendo's ROM.
+- Community servers are run by volunteers: no repeated hammering while
+  debugging, and read their rules before GTS or battles.
+- Each pull request says what it changes when its setting is off.
