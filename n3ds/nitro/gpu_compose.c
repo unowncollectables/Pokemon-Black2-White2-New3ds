@@ -254,20 +254,23 @@ void PbW2_GpuComposeCensus(const u8 *regs, int is_sub, const u16 *oam) {
  * within a priority BG3..BG0 (BG0, the 3D layer, wins a tie among BGs)
  * and then that priority's OBJs. Everything drawn before BG0 is
  * behind the 3D layer. */
-static bool s_presentAllowed, s_presentSharpText;
+static bool s_presentAllowed, s_presentSharpText, s_presentStereoAllowed;
 
 enum {
     WHY_LEVEL, WHY_PRESENT, WHY_BLANK, WHY_ROUTE, WHY_NO3D, WHY_SUBSET, WHY_NOT_TEXT, WHY_FULL, WHY_TEXT,
-    WHY_BLEND, WHY_WINDOW_EDGE, WHY_AFFINE, WHY_WINDOW, WHY_EFFECT, WHY_COUNT,
+    WHY_BLEND, WHY_WINDOW_EDGE, WHY_AFFINE, WHY_WINDOW, WHY_EFFECT, WHY_STEREO_2D, WHY_STEREO_BLEND, WHY_COUNT,
 };
 static const char *const kWhyNames[WHY_COUNT] = {
     "level", "present", "blank", "bottom-lcd", "no-3d", "subset", "non-text-bg", "atlas-full", "sharp-text",
-    "blend-unavailable", "window-edge", "bitmap-transform", "window", "effect",
+    "blend-unavailable", "window-edge", "bitmap-transform", "window", "effect", "stereo-2d-depth", "stereo-blend",
 };
 static struct {
     unsigned asked, built, why[WHY_COUNT];
     uint64_t buildTicks;
     unsigned shown, fresh, fallback; /* present thread, atomics */
+    /* Stereo (gpu_compose_stereo): pairs asked and built, and built
+     * pairs the raster then kept on the CPU for translucent 3D. */
+    unsigned stereoAsked, stereoBuilt, stereoTranslucent;
 } s_draw;
 
 void PbW2_GpuComposeSetPresentState(bool allowed, bool sharpText) {
@@ -277,6 +280,18 @@ void PbW2_GpuComposeSetPresentState(bool allowed, bool sharpText) {
 
 bool PbW2_GpuComposePresentAllowed(void) {
     return __atomic_load_n(&s_presentAllowed, __ATOMIC_RELAXED);
+}
+
+void PbW2_GpuComposeSetStereoState(bool allowed) {
+    __atomic_store_n(&s_presentStereoAllowed, allowed, __ATOMIC_RELAXED);
+}
+
+bool PbW2_GpuComposeStereoAllowed(void) {
+    return __atomic_load_n(&s_presentStereoAllowed, __ATOMIC_RELAXED);
+}
+
+void PbW2_GpuComposeNoteStereoTranslucent(void) {
+    ++s_draw.stereoTranslucent;
 }
 
 void PbW2_GpuComposeNoteShown(bool fresh) {
@@ -299,12 +314,14 @@ static void draw_window(void) {
                                                  ((uint64_t)s_draw.built * GPUC_TICKS_PER_SEC))
                                     : 0;
     Log_Line("GPUC", "draw (overlay %u): %u/%u native frames GPU-composed (build avg %u us); presents shown=%u fresh=%u "
-                     "cpu-fallback=%u; cpu because:%s",
+                     "cpu-fallback=%u; stereo pairs %u/%u (translucent 3D on cpu %u); cpu because:%s",
              (unsigned)PbW2_SceneCurrentOverlay(), s_draw.built, s_draw.asked, buildUs,
              __atomic_exchange_n(&s_draw.shown, 0, __ATOMIC_RELAXED),
              __atomic_exchange_n(&s_draw.fresh, 0, __ATOMIC_RELAXED),
-             __atomic_exchange_n(&s_draw.fallback, 0, __ATOMIC_RELAXED), line);
+             __atomic_exchange_n(&s_draw.fallback, 0, __ATOMIC_RELAXED), s_draw.stereoBuilt, s_draw.stereoAsked,
+             s_draw.stereoTranslucent, line);
     s_draw.asked = s_draw.built = 0;
+    s_draw.stereoAsked = s_draw.stereoBuilt = s_draw.stereoTranslucent = 0;
     s_draw.buildTicks = 0;
     memset(s_draw.why, 0, sizeof s_draw.why);
 }
@@ -541,10 +558,17 @@ static const GcFrame *build_bottom(void) {
     return frame;
 }
 
-bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
+/* stereo: a pair of DS-resolution eyes (gpu_compose_stereo) rather than
+ * a flat native frame; the present must be showing the matching kind.
+ * layerDepth: the frame's stereo_2d offsets would move 2D layers per
+ * eye on the CPU path (not drawn here: both eyes share one 2D frame). */
+static bool build_frame(GcFrame *frame, bool stereo, bool layerDepth) {
     if (PbW2_GpuComposeLevel() != GPUC_DRAW) return false;
     ++s_draw.asked;
-    if (!__atomic_load_n(&s_presentAllowed, __ATOMIC_RELAXED)) return build_fail(WHY_PRESENT);
+    if (stereo) ++s_draw.stereoAsked;
+    if (!__atomic_load_n(stereo ? &s_presentStereoAllowed : &s_presentAllowed, __ATOMIC_RELAXED))
+        return build_fail(WHY_PRESENT);
+    if (layerDepth) return build_fail(WHY_STEREO_2D);
     uint64_t start = svcGetSystemTick();
     const u8 *regs = pbw2_io;
     u32 dc = reg32(regs, 0);
@@ -564,6 +588,10 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     u16 bldcnt = reg16(regs, 0x50);
     int blendBg = alpha_plan(dc, bldcnt);
     if (blendBg > 0 && !PbW2_PicaGcCanBlend()) return build_fail(WHY_BLEND);
+    /* An acting alpha blend agrees with the CPU only within a level
+     * (the native top re-blends to approach it; the DS-resolution
+     * stereo compose blends in five bits): stereo stays exact. */
+    if (stereo && blendBg > 0) return build_fail(WHY_STEREO_BLEND);
     unsigned second = (bldcnt >> 8) & 0x3f;
     frame->blend = blendBg > 0;
     frame->runCount = 0;
@@ -593,10 +621,19 @@ bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
     frame->bright = reg16(regs, 0x6c);
     s_draw.buildTicks += svcGetSystemTick() - start;
     ++s_draw.built;
+    if (stereo) ++s_draw.stereoBuilt;
     draw_window();
     /* Timed and logged apart ([GPUC] bottom). */
     frame->bottom = build_bottom();
     return true;
+}
+
+bool PbW2_GpuComposeBuildFrame(GcFrame *frame) {
+    return build_frame(frame, false, false);
+}
+
+bool PbW2_GpuComposeBuildStereoFrame(GcFrame *frame, bool layerDepth) {
+    return build_frame(frame, true, layerDepth);
 }
 
 #endif

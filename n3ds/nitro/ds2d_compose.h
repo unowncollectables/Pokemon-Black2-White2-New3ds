@@ -41,6 +41,10 @@ const u16 *PbW2_NativeTop(void);
  * compositor output's sequence number in *seq. Held until
  * PbW2_ComposeReleaseGcTop (or the next Begin). */
 const u16 *PbW2_ComposeGcTop(u32 *seq);
+/* With a stereo GPU-composed top (gpu_compose_stereo): the right eye's
+ * picture, same layout and lifetime as PbW2_ComposeGcTop's. NULL when
+ * the taken top is flat. */
+const u16 *PbW2_ComposeGcTopRight(void);
 /* The taken GPU picture's MASTER_BRIGHT (0 when none is taken), and
  * compose's master-brightness function over RGB565 pixels: the present
  * applies it to the converted picture exactly as compose applies it to

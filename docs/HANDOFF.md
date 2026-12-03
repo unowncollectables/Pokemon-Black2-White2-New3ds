@@ -321,6 +321,23 @@ the picture into the bottom framebuffer (`draw_gc_bottom`). Only with
 `bottom_fill` and `sharp_pixels` on, where the CPU bottom is the same
 nearest 5/4 map. `[GPUC] bottom` every 240 asks says how many and why
 not. test-g3 "GPU compose bottom screen vs CPU".
+GPU stereo (3D slider): setting `gpu_compose_stereo` (SYSTEM, "GPU compose
+3D", default off, only acts with `gpu_compose` = DRAW and sharp scaling on).
+With the slider up every top frame used to fall back to the CPU compositor.
+Now a stereo field frame's two DS-resolution eyes (320x192, the parallax
+transform's per-vertex shifts) each render into the compositor's held
+texture and get the same 2D frame composed over them; the 3D layer is drawn
+as 40x40 tiles sampled 5/4 nearest (the 2D quads' map and 0.1-pixel lead),
+so each eye equals the CPU stereo picture (wide sides + centre through the
+sharp scaler) pixel for pixel. The set keeps the right eye beside the left
+(`outRight`, 3 x 187.5 KiB linear on first use); the left eye's pass is
+waited for before the right eye's walk reuses the vertex arena (the CPU
+stereo path force-syncs each eye too). Stays on the CPU: translucent 3D
+(GPU 8-bit vs the stereo path's RGB565 blend), acting alpha blends,
+stereo_2d layer offsets (battles), and anything the flat path refuses.
+`[GPUC] draw` adds `stereo pairs N/M (translucent 3D on cpu K)` and the
+reasons `stereo-2d-depth` / `stereo-blend`. test-g3 "GPU compose stereo pair
+vs CPU".
 GX fast paths (grok/mega-perf-3, setting `gx_fast`, SYSTEM tab, default on): exact
 int64->float, lighting memo, clip cache on RESTORE, material memo,
 whole-packet dispatch; `[PERF2] gx fast per frame` counts their use, and
