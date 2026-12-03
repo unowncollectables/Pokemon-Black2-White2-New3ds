@@ -123,7 +123,8 @@ void PbW2_G3RasterSetDepthPublish(bool enabled);
  * SetParallaxEnabled / SetStereo2dMode are written by settings,
  * SetStereoShift by present on every present (0 = slider down). */
 void PbW2_G3RasterSetParallaxEnabled(bool enabled);
-/* Texture-state cache (setting g3_tex_cache, SYSTEM tab, default off):
+/* Texture-state cache (off: its g3_tex_cache row was removed after
+ * build 47 measured 9 hits per 100,000 triangles):
  * reuse the previous triangle's decoded texture binding while its
  * inputs are unchanged. Same result, less work per triangle. */
 void PbW2_G3RasterSetTexStateCache(bool enabled);

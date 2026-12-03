@@ -129,7 +129,7 @@ static const struct {
 #ifdef PBW2_GPU_GEOMETRY
     {"GPU geometry (exp.)", "gpu_geometry", DISPLAY_PICA_GEOMETRY, "Use the New 3DS GPU for supported Nintendo DS scenes."},
     {"GPU 3D without outlines", "gpu_no_edges", DISPLAY_PICA_NO_EDGES, "Skip polygon outlines to keep more scenes on the GPU."},
-    {"GPU async readback (exp.)", "gpu_async", DISPLAY_PICA_ASYNC, "Let the GPU draw ahead: frame rate up, the 3D layer shows one frame late."},
+    {"GPU async readback", "gpu_async", DISPLAY_PICA_ASYNC, "Let the GPU draw ahead: frame rate up, the 3D layer shows one frame late."},
     {"Widescreen 3D", "wide_field", DISPLAY_WIDE_FIELD, "Extend supported 3D scenes to the sides of the top LCD."},
     {"Stereo parallax 3D (exp.)", "stereo_parallax", DISPLAY_STEREO_PARALLAX, "True per-vertex depth when the 3D slider is up (SoulSilver's model). Off keeps the current stereo."},
 #endif
@@ -186,7 +186,7 @@ enum {
      * with the CPU mixer and loudness) and LOOK (ROWS display rows + Scale +
      * stereo_2d + 3D strength + sharp menu text); the old 8 silently aliased LOOK's rows past index 7 into the
      * next tab's stage cells. */
-    MAX_ROWS = 20,
+    MAX_ROWS = 24,
 };
 __attribute__((unused)) static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
 
@@ -234,15 +234,15 @@ static const RowDef s_systemRows[] = {
     { "Loudness", "audio_loudness", kLoudnessLabels, 4, ROW_VALUE, ROW_SPECIAL_NONE, "Needs CPU sound mixer on. ORIGINAL is the DS exactly. CLEAN keeps the DS level but turns loud peaks down instead of clipping. LOUD (+6 dB) and MAX (+9.5 dB) are louder and never clip." },
     { "3DS sound limiter", "audio_dsp_limiter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Off clamps loud peaks like the DS. On uses the 3DS's own limiter, which turns the music down while a loud sound plays (old behaviour, for comparison)." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
-    { "Texture-state cache (exp.)", "g3_tex_cache", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Reuse each 3D triangle's texture setup while it is unchanged. Same picture, less CPU work per triangle." },
-    { "GPU compositor (exp.)", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
-    { "GPU compose windows (exp.)", "gpu_compose_windows", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose frames that use windows (spotlights, menus, OBJ windows) on the GPU." },
+    { "GPU compositor", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
+    { "GPU compose windows", "gpu_compose_windows", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose frames that use windows (spotlights, menus, OBJ windows) on the GPU." },
     { "GPU compose bottom (exp.)", "gpu_compose_bottom", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also draw the bottom screen (C-Gear) on the GPU when Bottom fill and Sharp scaling are on. Same picture." },
-    { "Readback split (exp.)", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
+    { "Readback split", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
     { "Fog on the GPU", "gpu_fog", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw rain and haze fog with the 3DS GPU's own fog unit. Off draws fog frames in software, as before (very slow in the rain)." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "3D worker thread (exp.)", "g3_thread", kG3ThreadLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "ON moves the 3D transform to a second CPU core, like SoulSilver. Same picture, faster field. CHECK takes the same path on one core, for comparison." },
+    { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
 #ifdef PBW2_GPU_GEOMETRY
     { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
@@ -269,6 +269,10 @@ static const RowDef s_debugRows[] = {
      * row indices (4, 5) are untouched. */
     { "Tiled sharp scaler", "present_tiled", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster sharp-pixel upscale, same picture. Off uses the old per-column loop." },
 };
+
+_Static_assert(sizeof s_systemRows / sizeof s_systemRows[0] <= MAX_ROWS, "SYSTEM rows exceed MAX_ROWS");
+_Static_assert(sizeof s_playRows / sizeof s_playRows[0] <= MAX_ROWS, "PLAY rows exceed MAX_ROWS");
+_Static_assert(sizeof s_debugRows / sizeof s_debugRows[0] <= MAX_ROWS, "DEBUG rows exceed MAX_ROWS");
 
 static const RowDef *tab_def(unsigned tab, unsigned *count) {
     switch (tab) {
@@ -406,17 +410,20 @@ static void apply_display(void) {
      * the input-capture test build compiles this file without the
      * rasterizer/compositor. */
     PbW2_G3RasterSetParallaxEnabled((s_display & DISPLAY_STEREO_PARALLAX) != 0);
-    PbW2_G3RasterSetTexStateCache(PbW2_ConfigGetBool("g3_tex_cache", false));
+    /* The texture-state cache stays off: build 47's hardware log showed
+     * 9 hits per 100,000 triangles, so its row was removed (a toggle
+     * that proved no gain goes, as in the SoulSilver port). */
+    PbW2_G3RasterSetTexStateCache(false);
     PbW2_G3RasterSetGpuFog(PbW2_ConfigGetBool("gpu_fog", true));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 0));
-    PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 0));
-    PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", false));
+    PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 2));
+    PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", true));
     PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", true));
     Audio_SetDspLimiter(PbW2_ConfigGetBool("audio_dsp_limiter", false));
     WaveOut_SetLoudness(PbW2_ConfigGetInt("audio_loudness", 0));
 #ifdef PBW2_GPU_GEOMETRY
-    PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", false));
+    PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", true));
     PbW2_PicaSetUploadSplit(PbW2_ConfigGetBool("upload_split", true));
 #endif
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
