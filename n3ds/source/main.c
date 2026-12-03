@@ -7,6 +7,7 @@
 #include "input.h"
 #include "fs_prefetch.h"
 #include "io_thread.h"
+#include "net_check.h"
 #include "log.h"
 #include "pbw2_port.h"
 #include "present.h"
@@ -447,6 +448,8 @@ int main(int argc, char **argv) {
     Input_Init();
     Audio_Start();
     Io_Start();
+    /* Online check (setting net_check, default off): off starts nothing. */
+    NetCheck_Start();
     /* Zone prefetch: starts its worker only when the zone_prefetch
      * config key is on (read inside); off means no thread, no
      * allocations, nothing. Before the game thread starts, so the
