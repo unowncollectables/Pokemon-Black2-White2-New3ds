@@ -12,22 +12,23 @@
  * widescreen 3D and sharp game text default on: they are the owner's
  * everyday hardware setup (Run 38), as SoulSilver ships its proven
  * display path on. The DS pitch clock and low notes in tune default
- * on too: the owner runs both on hardware (build 47 logs). A key already
- * in config.txt keeps its value; a key never written takes the new
- * default. */
+ * on too: the owner runs both on hardware (build 47 logs). So do the
+ * GPU compositor on DRAW with windows, the split readback and async
+ * readback: the owner's build-47 config.txt, played on hardware every
+ * day since. A key already in config.txt keeps its value; a key never
+ * written takes the new default. */
 static const struct {
     const char *key;
     int value;
 } kCfgDefaults[] = {
     { "lcd_fit", 0 },      { "top_fit", 0 },   { "sharp_pixels", 0 },
     { "gpu_geometry", 1 }, { "gpu_no_edges", 0 }, { "wide_field", 1 },
-    { "gpu_async", 0 },
+    { "gpu_async", 1 },
     { "sharp_text", 1 },
     { "present_tiled", 1 },
     { "gpu_present", 0 },
-    { "g3_tex_cache", 0 },
-    { "gpu_compose", 0 },
-    { "gpu_compose_windows", 0 },
+    { "gpu_compose", 2 },
+    { "gpu_compose_windows", 1 },
     { "gpu_compose_bottom", 1 },
     { "bottom_fill", 1 },
     { "frame_pacing", 1 },
@@ -36,7 +37,7 @@ static const struct {
     { "audio_dsp_limiter", 0 },
     { "audio_mixer", 0 },
     { "audio_loudness", 0 },
-    { "readback_split", 0 },
+    { "readback_split", 1 },
     { "upload_split", 1 },
     { "battery_warn", 0 },
     { "gx_fast", 1 },
