@@ -1,0 +1,148 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Host test for the 60 fps field's math (nitro/fps60.c): pairing two
+ * ticks' runs, the halfway vertex against a halfway camera, the camera
+ * matrix for unpaired runs, the step-down and its return, and that
+ * 60-tick content gets no in-between picture. Runs on the PC, no 3DS:
+ *
+ *   cc -O2 -DPBW2_FPS60_HOST_TEST -In3ds/nitro n3ds/tests/fps60_host.c n3ds/nitro/fps60.c -lm -o fps60_host
+ *   ./fps60_host
+ */
+#include "fps60.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+static uint64_t s_tick;
+uint64_t Fps60Test_Tick(void) { return s_tick; }
+
+/* DS emit_vertex + viewport_vertex, float version. */
+static void project(const int32_t m[16], const int16_t xyz[3], unsigned width, uint32_t vp, float v[9]) {
+    float c[4];
+    for (int i = 0; i < 4; ++i) {
+        long long sum = (long long)xyz[0] * m[0 * 4 + i] + (long long)xyz[1] * m[1 * 4 + i] +
+                        (long long)xyz[2] * m[2 * 4 + i] + 4096LL * m[3 * 4 + i];
+        c[i] = (float)sum / (4096.0f * 4096.0f);
+    }
+    unsigned x0 = vp & 255, y0 = (vp >> 8) & 255, x1 = (vp >> 16) & 255, y1 = vp >> 24;
+    float sx = (x1 - x0 + 1) * 0.5f, sy = (y1 - y0 + 1) * 0.5f;
+    float iw = 1.0f / c[3];
+    v[0] = (width - 256) / 2 + x0 + sx * (c[0] * iw + 1);
+    v[1] = 192 - y0 - sy * (c[1] * iw + 1);
+    v[2] = (c[2] * iw + 1) * 0.5f;
+    v[3] = iw;
+    v[4] = 3.0f * iw; v[5] = 5.0f * iw; v[6] = v[7] = v[8] = 31.0f * iw;
+}
+
+/* A camera: perspective-ish matrix with a translation (fx32). */
+static void camera(int32_t m[16], double tx, double tz, double ty) {
+    double p[16] = {1.2, 0, 0, 0, 0, 1.6, 0, 0, 0, 0, -1.01, -1, tx * 1.2, ty * 1.6, tz * -1.01 - 0.2, tz};
+    for (int i = 0; i < 16; ++i) m[i] = (int32_t)lround(p[i] * 4096.0);
+}
+
+static int fails;
+static void check(const char *what, double got, double want, double tol) {
+    if (fabs(got - want) > tol) { printf("FAIL %s: got %f want %f\n", what, got, want); ++fails; }
+}
+
+int main(void) {
+    const uint32_t vp = 0 | (0 << 8) | (255u << 16) | (191u << 24);
+    const int16_t verts[4][3] = {{-4096, 0, 0}, {4096, 0, 0}, {0, 4096, -8192}, {2048, -2048, 4096}};
+    int32_t a[16], b[16], mid[16];
+    camera(a, 0.0, 10.0, 0.0);
+    camera(b, 1.0, 9.0, 0.5);
+    camera(mid, 0.5, 9.5, 0.25);
+    PbW2_Fps60SetMode(1);
+    PbW2_Fps60EndFrame(true, false); /* start recording */
+    /* tick 1: camera a; also an extra mesh that will vanish */
+    for (int i = 0; i < 4; ++i) PbW2_Fps60Run(a, vp, verts[i]);
+    s_tick = 1000;
+    if (PbW2_Fps60Prepare(true, true, 320)) { printf("FAIL first frame prepared\n"); ++fails; }
+    PbW2_Fps60EndFrame(true, false);
+    /* tick 2: camera b */
+    uint16_t runs[4];
+    for (int i = 0; i < 4; ++i) runs[i] = PbW2_Fps60Run(b, vp, verts[i]);
+    s_tick += (uint64_t)(33.3 * 268111.856);
+    if (!PbW2_Fps60Prepare(true, true, 320)) { printf("FAIL second frame not prepared\n"); ++fails; }
+    for (int i = 0; i < 4; ++i) {
+        float v[9], want[9];
+        project(b, verts[i], 320, vp, v);
+        project(mid, verts[i], 320, vp, want);
+        /* the halfway clip position: average of the two clip positions,
+         * which for this test equals the halfway camera (linear in tx, tz) */
+        PbW2_Fps60MidVertex(runs[i], v);
+        for (int k = 0; k < 4; ++k) check("pos", v[k], want[k], k == 3 ? 1e-4 : 0.05);
+        check("s", v[4] / v[3], 3.0, 1e-3);
+        check("r", v[6] / v[3], 31.0, 1e-3);
+    }
+    /* unpaired run (NO_RUN) uses camera K */
+    {
+        float v[9], want[9];
+        project(b, verts[0], 320, vp, v);
+        project(mid, verts[0], 320, vp, want);
+        PbW2_Fps60MidVertex(FPS60_NO_RUN, v);
+        check("cam", v[0], want[0], 0.05);
+    }
+    PbW2_Fps60EndFrame(true, false);
+    /* step-down: slow frames */
+    for (int f = 0; f < 70; ++f) {
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        s_tick += (uint64_t)(40.0 * 268111.856);
+        PbW2_Fps60Prepare(true, true, 320);
+        PbW2_Fps60EndFrame(true, false);
+    }
+    for (int i = 0; i < 4; ++i) PbW2_Fps60Run(a, vp, verts[i]);
+    s_tick += (uint64_t)(33.3 * 268111.856);
+    if (PbW2_Fps60Prepare(true, true, 320)) { printf("FAIL not resting after slow frames\n"); ++fails; }
+    PbW2_Fps60EndFrame(true, false);
+    /* steady again: back on after the rest */
+    int on = 0;
+    for (int f = 0; f < 200; ++f) {
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        s_tick += (uint64_t)(33.3 * 268111.856);
+        if (PbW2_Fps60Prepare(true, true, 320) && !on) { on = f; }
+        PbW2_Fps60EndFrame(true, false);
+    }
+    if (!on) { printf("FAIL never came back on\n"); ++fails; } else printf("back on after %d frames\n", on);
+    /* two copies of one mesh drawn in the other order next tick: each
+     * pairs with its own copy (the one that moved least) */
+    {
+        int32_t p1[16], p2[16], n1[16], n2[16];
+        camera(p1, -3.0, 10.0, 0.0);
+        camera(p2, 3.0, 10.0, 0.0);
+        camera(n1, -2.8, 10.0, 0.0);
+        camera(n2, 2.6, 10.0, 0.0);
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run(p1, vp, verts[i]);
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run(p2, vp, verts[i]);
+        s_tick += (uint64_t)(33.3 * 268111.856);
+        PbW2_Fps60Prepare(true, true, 320);
+        PbW2_Fps60EndFrame(true, false);
+        uint16_t r2 = 0, r1 = 0;
+        for (int i = 0; i < 4; ++i) r2 = PbW2_Fps60Run(n2, vp, verts[i]);
+        for (int i = 0; i < 4; ++i) r1 = PbW2_Fps60Run(n1, vp, verts[i]);
+        s_tick += (uint64_t)(33.3 * 268111.856);
+        if (!PbW2_Fps60Prepare(true, true, 320)) { printf("FAIL swapped copies not prepared\n"); ++fails; }
+        int32_t m1[16], m2[16];
+        camera(m1, -2.9, 10.0, 0.0);
+        camera(m2, 2.8, 10.0, 0.0);
+        float v[9], want[9];
+        project(n2, verts[1], 320, vp, v);
+        project(m2, verts[1], 320, vp, want);
+        PbW2_Fps60MidVertex(r2, v);
+        check("copy 2", v[0], want[0], 0.05);
+        project(n1, verts[1], 320, vp, v);
+        project(m1, verts[1], 320, vp, want);
+        PbW2_Fps60MidVertex(r1, v);
+        check("copy 1", v[0], want[0], 0.05);
+        PbW2_Fps60EndFrame(true, false);
+    }
+    /* 60-tick content never prepared */
+    int any = 0;
+    for (int f = 0; f < 10; ++f) {
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        s_tick += (uint64_t)(16.7 * 268111.856);
+        any |= PbW2_Fps60Prepare(true, true, 320);
+        PbW2_Fps60EndFrame(true, false);
+    }
+    if (any) { printf("FAIL 60-tick frames prepared\n"); ++fails; }
+    printf(fails ? "%d failures\n" : "all passed\n", fails);
+    return fails != 0;
+}

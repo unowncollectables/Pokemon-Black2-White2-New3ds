@@ -35,12 +35,19 @@ void PbW2_ComposeSetEyeShift(int shiftPx);
 void PbW2_ComposeSetStereo2dMode(int mode);
 const u16 *PbW2_TopSides(void);
 const u16 *PbW2_NativeTop(void);
+/* Harness: which native top pixels (400x240) the last main compose
+ * brightened under setting gpu_compose_bright; NULL if none. */
+const u8 *PbW2_ComposeNativeBrightMask(void);
 /* GPU compositor stage 2 (gpu_compose = draw): the GPU-composed top
  * picture this compose took instead of composing the main engine
  * (NULL if none): 240x400 RGB5A1 in top-framebuffer layout, with the
  * compositor output's sequence number in *seq. Held until
  * PbW2_ComposeReleaseGcTop (or the next Begin). */
 const u16 *PbW2_ComposeGcTop(u32 *seq);
+/* With a stereo GPU-composed top (gpu_compose_stereo): the right eye's
+ * picture, same layout and lifetime as PbW2_ComposeGcTop's. NULL when
+ * the taken top is flat. */
+const u16 *PbW2_ComposeGcTopRight(void);
 /* The taken GPU picture's MASTER_BRIGHT (0 when none is taken), and
  * compose's master-brightness function over RGB565 pixels: the present
  * applies it to the converted picture exactly as compose applies it to

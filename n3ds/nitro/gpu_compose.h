@@ -16,6 +16,13 @@ struct GcFrame;
 enum { GPUC_OFF = 0, GPUC_CENSUS = 1, GPUC_DRAW = 2 };
 void PbW2_GpuComposeSetLevel(int level);
 void PbW2_GpuComposeSetWindows(bool allowed);
+/* Setting gpu_compose_bright (SYSTEM, default off): brightness effects
+ * (BLDCNT increase/decrease with BLDY > 0: the battle's 3D dimming,
+ * 0x00c1, and field fades, 0x00c8) compose on the GPU, and the CPU
+ * compose keeps the native top for them (ds2d_compose.c). Off: both
+ * paths exactly as before. */
+void PbW2_GpuComposeSetBright(bool allowed);
+bool PbW2_GpuComposeBrightAllowed(void);
 int PbW2_GpuComposeLevel(void);
 /* The census runs at level 1 and 2. */
 bool PbW2_GpuComposeEnabled(void);
@@ -35,6 +42,20 @@ bool PbW2_GpuComposePresentAllowed(void);
  * builds *frame from the live main-engine state if the draw level is
  * on and the frame is in the stage-2 subset. False = CPU path. */
 bool PbW2_GpuComposeBuildFrame(struct GcFrame *frame);
+/* The 3D slider (setting gpu_compose_stereo). Present thread, every
+ * present: whether it would show a GPU-composed stereo pair (draw
+ * level, slider up, wide field, sharp scaling, the setting on). Game
+ * thread, for a stereo frame rendered at DS resolution (320x192 per
+ * eye) about to finish: builds *frame - the 2D layers both eyes share -
+ * from the live main-engine state, as BuildFrame does, without an
+ * acting alpha blend; layerDepth = stereo_2d would offset 2D layers per
+ * eye (both stay on the CPU, as the pair must equal the CPU stereo
+ * picture pixel for pixel). The raster then
+ * notes a built pair it kept on the CPU for translucent 3D. */
+void PbW2_GpuComposeSetStereoState(bool allowed);
+bool PbW2_GpuComposeStereoAllowed(void);
+bool PbW2_GpuComposeBuildStereoFrame(struct GcFrame *frame, bool layerDepth);
+void PbW2_GpuComposeNoteStereoTranslucent(void);
 /* Present thread: a GPU-composed picture was shown (fresh = a picture
  * not shown before) or the present had to fall back. Counters only. */
 void PbW2_GpuComposeNoteShown(bool fresh);
