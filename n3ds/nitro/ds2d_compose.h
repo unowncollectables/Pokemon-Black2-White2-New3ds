@@ -100,5 +100,8 @@ const u16 *PbW2_WideTop(void);
 const u16 *PbW2_WideBottom(void);
 int PbW2_GameDisplayReady(void);
 void PbW2_GxDisplayTrace(void);
+/* Game thread, after its V-blank handler: latches a display capture
+ * armed into an LCDC bank (see capture_main). */
+void PbW2_ComposeLatchCapture(void);
 
 #endif
