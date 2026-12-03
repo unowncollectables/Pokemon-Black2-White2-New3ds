@@ -21,6 +21,18 @@ int PbW2_ComposeMainUpper(void);
 void PbW2_ComposeMainScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u32 *bottomInk);
 void PbW2_ComposeSubScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u32 *bottomInk);
 void PbW2_ComposeFinishWide(u16 *top_rgb565, u16 *bottom_rgb565);
+/* 2D draw split (setting compose_split). A row runner calls
+ * fn(ctx, 0) on the calling thread and fn(ctx, 1) on a helper core at
+ * the same time, and returns once both have finished; it returns false,
+ * having run nothing, when it cannot. Present installs one; with none
+ * (test-g3) every compose draws its rows on one thread.
+ * PbW2_ComposeSetRowSplit turns the split on for the main-engine
+ * composes the present thread runs next (present clears it after its
+ * main-screen compose, so the compose worker never splits). */
+typedef void (*PbW2_ComposeRowsFn)(void *ctx, unsigned lane);
+typedef bool (*PbW2_ComposeRowRunner)(PbW2_ComposeRowsFn fn, void *ctx);
+void PbW2_ComposeSetRowRunner(PbW2_ComposeRowRunner runner);
+void PbW2_ComposeSetRowSplit(bool on);
 /* Stereo: per-eye disparity (DS pixels, signed; >0 right eye, <0 left
  * eye, 0 flat) applied to the 3D layer when the main engine is
  * composed for the top screen. Set before each compose; the flat

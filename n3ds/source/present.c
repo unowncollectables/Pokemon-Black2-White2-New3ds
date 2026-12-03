@@ -281,6 +281,93 @@ static void ComposeJob_Join(void) {
     svcWaitSynchronization(s_jobDone, U64_MAX);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
+
+/* 2D draw split (setting compose_split, SYSTEM tab, default on): the
+ * row runner ds2d_compose calls for the main engine's layers. The
+ * present thread (core 0) draws the top band while a helper on core 2
+ * draws the bottom band. Runs 47 and 48 showed 2D screens at 24 fps
+ * with the game at 60: the main engine's compose alone filled the
+ * present. SoulSilver splits its row loops the same way (par.c).
+ *
+ * The helper's priority is the texture and readback helpers' (0x2C):
+ * above the compose worker (0x30) on the same core, so the band is
+ * not stuck behind the sub engine's compose, which the present waits
+ * for anyway. A post the helper has not taken when the present
+ * finishes its own band is withdrawn and drawn inline (the
+ * upload split's construction), so a busy core 2 never costs more
+ * than the serial compose. If the helper cannot start, every run
+ * draws inline. */
+static Worker *s_rowWorker;
+static bool s_rowTried;
+static Handle s_rowKick, s_rowDone;
+static int s_rowPosted;
+static PbW2_ComposeRowsFn s_rowFn;
+static void *s_rowCtx;
+static struct {
+    unsigned runs, helper, inline_;
+    uint64_t mainTicks, subWaitTicks;
+    unsigned samples;
+} s_rowStats;
+
+static void RowSplit_WorkerMain(void *arg) {
+    Worker *worker = arg;
+    while (Worker_Run(worker)) {
+        /* Timed wait, as the compose worker's: shutdown joins without signaling. */
+        if (R_FAILED(svcWaitSynchronization(s_rowKick, 50000000LL))) continue;
+        if (!__atomic_exchange_n(&s_rowPosted, 0, __ATOMIC_ACQUIRE)) continue;
+        s_rowFn(s_rowCtx, 1);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        svcSignalEvent(s_rowDone);
+    }
+}
+
+static bool RowSplit_Ensure(void) {
+    if (s_rowWorker) return true;
+    if (s_rowTried) return false;
+    s_rowTried = true;
+    if (R_FAILED(svcCreateEvent(&s_rowKick, RESET_ONESHOT)) ||
+        R_FAILED(svcCreateEvent(&s_rowDone, RESET_ONESHOT))) {
+        Log_Line("PRES", "2D draw split: event create failed, one core");
+        return false;
+    }
+    if (!Workers_Start("rowsplit", RowSplit_WorkerMain, 0x2C, 2, &s_rowWorker)) {
+        Log_Line("PRES", "2D draw split: helper start failed, one core");
+        return false;
+    }
+    return true;
+}
+
+static bool RowSplit_Run(PbW2_ComposeRowsFn fn, void *ctx) {
+    if (!RowSplit_Ensure()) return false;
+    s_rowFn = fn;
+    s_rowCtx = ctx;
+    svcClearEvent(s_rowDone);
+    __atomic_store_n(&s_rowPosted, 1, __ATOMIC_RELEASE);
+    svcSignalEvent(s_rowKick);
+    fn(ctx, 0);
+    ++s_rowStats.runs;
+    if (__atomic_exchange_n(&s_rowPosted, 0, __ATOMIC_ACQUIRE)) {
+        /* Not taken yet: draw the bottom band here. */
+        fn(ctx, 1);
+        ++s_rowStats.inline_;
+        return true;
+    }
+    svcWaitSynchronization(s_rowDone, U64_MAX);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    ++s_rowStats.helper;
+    return true;
+}
+
+static bool RowSplit_On(void) {
+    static int s_logged = -1;
+    bool on = PbW2_ConfigGetBool("compose_split", true);
+    if ((int)on != s_logged) {
+        s_logged = on;
+        Log_Line("PRES", "2D draw split: %s (setting compose_split, SYSTEM tab)", on ? "on" : "off");
+        PbW2_ComposeSetRowRunner(RowSplit_Run);
+    }
+    return on;
+}
 #endif
 
 #if defined(PBW2_LINK_GAME) && defined(PBW2_GPU_GEOMETRY)
@@ -706,9 +793,16 @@ void GxShim_Present(uint32_t flags) {
             bool subKicked = false;
             if (PbW2_ComposeMainUpper() ? subBottom : top)
                 subKicked = ComposeJob_Kick(CJ_SUB, top, subBottom, topInk, bottomInk);
+            uint64_t phMain = svcGetSystemTick();
+            PbW2_ComposeSetRowSplit(RowSplit_On());
             PbW2_ComposeMainScreen(top, subBottom, topInk, bottomInk);
+            PbW2_ComposeSetRowSplit(false);
+            uint64_t phMainEnd = svcGetSystemTick();
             if (subKicked) ComposeJob_Join();
             else PbW2_ComposeSubScreen(top, subBottom, topInk, bottomInk);
+            s_rowStats.mainTicks += phMainEnd - phMain;
+            s_rowStats.subWaitTicks += svcGetSystemTick() - phMainEnd;
+            ++s_rowStats.samples;
             PbW2_ComposeFinishWide(top, subBottom);
             uint64_t phCompose = svcGetSystemTick();
 #ifdef PBW2_GPU_GEOMETRY
@@ -1253,6 +1347,17 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
                      s_phSamples, s_phStereo);
             s_phCompose = s_phLeftDraw = s_phBottomDraw = s_phRightJoin = s_phRightDraw = 0;
             s_phSamples = s_phStereo = 0;
+        }
+        /* compose= above, split: the main engine on this thread, then
+         * the wait for (or inline run of) the sub engine; and the 2D
+         * draw split's runs, by who drew the bottom band. */
+        if (s_rowStats.samples) {
+            Log_Line("PRES2", "compose split avg us: main=%u subwait=%u; 2D draw split runs=%u helper=%u inline=%u "
+                              "(n=%u, setting compose_split, SYSTEM tab)",
+                     (unsigned)(s_rowStats.mainTicks * 1000000ull / ((uint64_t)s_rowStats.samples * SYSCLOCK_ARM11)),
+                     (unsigned)(s_rowStats.subWaitTicks * 1000000ull / ((uint64_t)s_rowStats.samples * SYSCLOCK_ARM11)),
+                     s_rowStats.runs, s_rowStats.helper, s_rowStats.inline_, s_rowStats.samples);
+            memset(&s_rowStats, 0, sizeof s_rowStats);
         }
 #ifdef PBW2_GPU_GEOMETRY
         /* GPU present lane (setting gpu_present): how many presents

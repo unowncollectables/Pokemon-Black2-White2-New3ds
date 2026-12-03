@@ -183,11 +183,11 @@ static const char *const kCstickLabels[] = { "OFF", "D-PAD" };
 enum {
     TAB_LOOK = 0, TAB_BATTLE = 1, TAB_PLAY = 2, TAB_SYSTEM = 3, TAB_DEBUG = 4,
     TAB_COUNT = 5,
-    /* Capacity for the widest tab's staged values: SYSTEM (18 rows
-     * with the CPU mixer and loudness) and LOOK (ROWS display rows + Scale +
+    /* Capacity for the widest tab's staged values: SYSTEM (25 rows
+     * with the 2D draw split and GPU present, checked below) and LOOK (ROWS display rows + Scale +
      * stereo_2d + 3D strength + sharp menu text); the old 8 silently aliased LOOK's rows past index 7 into the
      * next tab's stage cells. */
-    MAX_ROWS = 24,
+    MAX_ROWS = 28,
 };
 __attribute__((unused)) static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
 
@@ -243,6 +243,7 @@ static const RowDef s_systemRows[] = {
     { "Readback split", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
     { "Fog on the GPU", "gpu_fog", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw rain and haze fog with the 3DS GPU's own fog unit. Off draws fog frames in software, as before (very slow in the rain)." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
+    { "2D draw split", "compose_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw the screen's 2D layers on two CPU cores at once, top half and bottom half. Same picture, faster menus and 2D screens." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "3D worker thread (exp.)", "g3_thread", kG3ThreadLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "ON moves the 3D transform to a second CPU core, like SoulSilver. Same picture, faster field. CHECK takes the same path on one core, for comparison." },
     { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },

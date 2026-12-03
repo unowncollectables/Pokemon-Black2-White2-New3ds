@@ -3289,6 +3289,33 @@ static const char *check_gc_frame(char *detail, size_t size, char *blendDetail, 
     return frames == 12 && recomposed == 12 && mutations == 12 ? NULL : detail;
 }
 
+/* 2D draw split (setting compose_split): the present runs the two
+ * bands of each layer run on two cores. This runner draws both on this
+ * thread with the bottom band first, so a band that read or wrote
+ * another band's rows would change the picture these checks expect. */
+static unsigned s_rowSplitRuns;
+
+static bool test_row_runner(PbW2_ComposeRowsFn fn, void *ctx) {
+    fn(ctx, 1);
+    fn(ctx, 0);
+    ++s_rowSplitRuns;
+    return true;
+}
+
+static bool check_row_split(void) {
+    PbW2_ComposeSetRowRunner(test_row_runner);
+    PbW2_ComposeSetRowSplit(true);
+    s_rowSplitRuns = 0;
+    bool ok = check_clipped_objs();
+    ok &= check_obj_tile_rows();
+    ok &= check_sharp_text();
+    ok &= check_armed_alpha() == NULL;
+    ok &= check_wide_frame(false, false);
+    PbW2_ComposeSetRowSplit(false);
+    PbW2_ComposeSetRowRunner(NULL);
+    return ok && s_rowSplitRuns > 0;
+}
+
 int main(void) {
     gfxInitDefault();
     archiveMountSdmc();
@@ -3376,6 +3403,10 @@ int main(void) {
         fprintf(f, "Readback split identical %s (%u frames compared, %u converted split, %u pixels differ)\n",
                 s_splitChecked == 12 && s_splitRan == 12 && !s_splitDiffer ? "PASS" : "FAIL", s_splitChecked,
                 s_splitRan, s_splitDiffer);
+        {
+            bool ok = check_row_split();
+            fprintf(f, "2D draw split, bands swapped %s (%u split runs)\n", ok ? "PASS" : "FAIL", s_rowSplitRuns);
+        }
         fclose(f);
     }
     for (;;)
