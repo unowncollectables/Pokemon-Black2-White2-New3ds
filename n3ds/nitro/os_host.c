@@ -344,6 +344,12 @@ void OS_WaitIrq(BOOL clear, OSIrqMask interrupts) {
     Pbw2_GspVblank();
     Pbw2_HostParkPoint();
     pbw2_vblank();
+#if defined(PBW2_LINK_GAME)
+    extern void PbW2_ComposeLatchCapture(void);
+    /* A capture the V-blank handler armed: latch its LCDC bank before
+     * the next update can remap it (ds2d_compose.c capture_main). */
+    PbW2_ComposeLatchCapture();
+#endif
     Pbw2_FramePaceVblankDone();
 }
 
