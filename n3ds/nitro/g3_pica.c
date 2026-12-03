@@ -785,7 +785,7 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     if (width > 1024 || height > 1024) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SIZE);
     u32 tag = key_tag(&texture->key);
     for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
-        if (s_texture[i].bytes && s_textureTag[i] == tag
+        if (s_textureTag[i] == tag && s_texture[i].bytes
             && !memcmp(&s_texture[i].key, &texture->key, sizeof texture->key)) {
             s_texture[i].frame = s_frame;
             ++s_hits;
@@ -809,12 +809,15 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
         slot = oldest_unreferenced();
         if (slot == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SLOTS);
     }
-    unsigned reclaimable = 0;
-    for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
-        if (s_texture[i].bytes && (i == slot || s_texture[i].frame != s_frame))
-            reclaimable += s_texture[i].bytes;
+    /* Only count pinned bytes if replacing the chosen slot would still
+     * put us over budget. The slot is either empty or from an older frame. */
+    if (s_cacheBytes - s_texture[slot].bytes + bytes > TEXTURE_CACHE_BYTES) {
+        unsigned pinnedBytes = 0;
+        for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
+            if (s_texture[i].frame == s_frame) pinnedBytes += s_texture[i].bytes;
+        }
+        if (pinnedBytes + bytes > TEXTURE_CACHE_BYTES) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET);
     }
-    if (s_cacheBytes - reclaimable + bytes > TEXTURE_CACHE_BYTES) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET);
 
     C3D_Tex *tex = &s_texture[slot].texture;
     /* A victim is always fully evicted and re-initialised, never overwritten
