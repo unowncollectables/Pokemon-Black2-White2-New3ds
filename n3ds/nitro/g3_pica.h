@@ -41,8 +41,8 @@ typedef enum {
  * that motivated this sat at ~2.3 MiB of the 16 MiB byte budget
  * with every one of the 256 slots live, evicting on EVERY upload.
  * The byte budget was never the binding constraint in the field;
- * the slot count was. Lookups pre-filter on a 32-bit key tag so
- * the wider linear scan stays cheap (see g3_pica.c). */
+ * the slot count was. Lookups check a slot hint first, then scan the
+ * resident tags on a miss (see g3_pica.c). */
 enum { PICA_TEXTURE_SLOTS = 1024 };
 
 enum {
