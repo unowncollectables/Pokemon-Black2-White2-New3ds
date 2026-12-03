@@ -2390,6 +2390,135 @@ static const char *check_gc_bottom(char *detail, size_t size) {
     return frames == 16 && faded ? NULL : detail;
 }
 
+/* GPU compositor stereo (setting gpu_compose_stereo): with the 3D
+ * slider up, each eye renders at DS resolution (320x192 wide) with the
+ * parallax transform's per-vertex shifts. The GPU pair - both eyes'
+ * pictures, taken the way present takes them (PbW2_ComposeGcTop /
+ * PbW2_ComposeGcTopRight, converted like draw_gc_top) - must equal the
+ * CPU stereo path: each eye composed with its eye shift (left -s, right
+ * +s), assembled from the wide sides and the centre as draw_top_eye
+ * does, and scaled to 400x240 by draw_scaled's nearest map (sharp
+ * scaling). Translucent 3D must stay on the CPU. */
+static u16 s_gcStereoPic[2][400 * 240];
+
+static bool gc_take_stereo(void) {
+    for (int i = 0; i < 200; ++i) {
+        unsigned emitted, fenced, recomposed, refused;
+        PbW2_GcCounters(&emitted, &fenced, &recomposed, &refused);
+        if (fenced == emitted) break;
+        PbW2_PicaPresentIdle();
+        svcSleepThread(1000000);
+    }
+    PbW2_ComposeScreens(pixels, NULL);
+    const u16 *eyes[2] = {PbW2_ComposeGcTop(NULL), PbW2_ComposeGcTopRight()};
+    if (!eyes[0] || !eyes[1]) {
+        PbW2_ComposeReleaseGcTop();
+        return false;
+    }
+    u16 bright = PbW2_ComposeGcTopBright();
+    for (unsigned e = 0; e < 2; ++e) {
+        for (unsigned x = 0; x < 400; ++x)
+            for (unsigned y = 0; y < 240; ++y) {
+                u16 w = eyes[e][x * 240 + 239 - y];
+                s_gcStereoPic[e][y * 400 + x] = (u16)((w & 0xffc0u) | ((w >> 1) & 0x1fu));
+            }
+        PbW2_MasterBright565(s_gcStereoPic[e], 400 * 240, bright);
+    }
+    PbW2_ComposeReleaseGcTop();
+    return true;
+}
+
+/* The CPU stereo eye (GPU compositor off, the frame already published):
+ * compose with the eye's shift, sides + centre, nearest 5/4. */
+static bool gc_stereo_reference(int shift) {
+    static u16 wide[320 * 192];
+    PbW2_ComposeSetEyeShift(shift);
+    PbW2_ComposeScreens(pixels, NULL);
+    const u16 *sides = PbW2_TopSides();
+    if (!sides) return false;
+    for (unsigned y = 0; y < 192; ++y) {
+        memcpy(wide + y * 320, sides + y * 64, 32 * sizeof(u16));
+        memcpy(wide + y * 320 + 32, pixels + y * 256, 256 * sizeof(u16));
+        memcpy(wide + y * 320 + 288, sides + y * 64 + 32, 32 * sizeof(u16));
+    }
+    for (unsigned y = 0; y < 240; ++y)
+        for (unsigned x = 0; x < 400; ++x)
+            s_gcRef[y * 400 + x] = wide[((2 * y + 1) * 192 / 480) * 320 + (2 * x + 1) * 320 / 800];
+    return true;
+}
+
+static const char *check_gc_stereo(char *detail, size_t size) {
+    enum { SHIFT = 4 };
+    unsigned frames = 0, eyesDiffer = 0;
+    s_fuzz = 0x5be0cd19137e2179ull;
+    PbW2_G3RasterSetParallaxEnabled(true);
+    PbW2_G3RasterSetStereoShift(SHIFT);
+    PbW2_GpuComposeSetStereoState(true);
+    const char *failure = NULL;
+    for (unsigned state = 0; state < 8 && !failure; ++state) {
+        gc_frame_setup();
+        u16 seed = (u16)fuzz32();
+        u16 bright = (u16)(state & 1 ? ((fuzz32() & 1 ? 1u : 2u) << 14) | (fuzz32() % 17) : 0);
+        PBW2_VU16(0x0400006c) = bright;
+        /* A different frame first, so the composed pair is never a reuse. */
+        PbW2_ComposeSetEyeShift(-SHIFT);
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, (u16)(seed ^ 0x5555));
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, seed);
+        if (!PbW2_G3PublishedGc() || !gc_take_stereo()) {
+            snprintf(detail, size, "state %u: stereo pair not composed on the GPU", state);
+            failure = detail;
+            break;
+        }
+        PbW2_GpuComposeSetLevel(GPUC_OFF);
+        gc_scene_triangles(31, seed);
+        for (unsigned e = 0; e < 2 && !failure; ++e) {
+            if (!gc_stereo_reference(e ? SHIFT : -SHIFT)) {
+                failure = "no CPU wide sides for a stereo eye";
+                break;
+            }
+            memcpy(s_gcPic, s_gcStereoPic[e], sizeof s_gcPic);
+            unsigned first = 0, maxDelta = 0;
+            unsigned differ = gc_diff(&first, &maxDelta);
+            if (differ) {
+                gc_dump();
+                snprintf(detail, size,
+                         "state %u %s eye (bright %04x): %u pixels differ, first (%u,%u) cpu %04x gpu %04x", state,
+                         e ? "right" : "left", bright, differ, first % 400, first / 400, s_gcRef[first],
+                         s_gcPic[first]);
+                failure = detail;
+            }
+        }
+        if (failure) break;
+        eyesDiffer += memcmp(s_gcStereoPic[0], s_gcStereoPic[1], sizeof s_gcStereoPic[0]) != 0;
+        ++frames;
+    }
+    /* Translucent 3D stays on the CPU (8-bit GPU blend vs the stereo
+     * path's RGB565 one). */
+    bool kept = false;
+    if (!failure) {
+        gc_frame_setup();
+        PBW2_VU16(0x0400006c) = 0;
+        PbW2_ComposeSetEyeShift(-SHIFT);
+        PbW2_GpuComposeSetLevel(GPUC_DRAW);
+        gc_scene_triangles(31, 0x0f0f);
+        gc_scene_triangles(15, 0x1234);
+        kept = !PbW2_G3PublishedGc();
+    }
+    PbW2_GpuComposeSetLevel(GPUC_OFF);
+    PbW2_ComposeSetEyeShift(0);
+    PbW2_GpuComposeSetStereoState(false);
+    PbW2_G3RasterSetStereoShift(0);
+    PbW2_G3RasterSetParallaxEnabled(false);
+    PbW2_G3SetWide(false);
+    if (failure) return failure;
+    if (!kept) return "a translucent stereo frame was composed on the GPU";
+    snprintf(detail, size, "%u pairs equal per eye (%u with eyes that differ), translucent 3D kept on the CPU", frames,
+             eyesDiffer);
+    return frames == 8 && eyesDiffer ? NULL : detail;
+}
+
 /* GPU compositor effects (mega-perf-7): colour effects compose_engine
  * does not act on (brightness with BLDY 0, alpha without both target
  * sets and without BG0) and master brightness (every mode and factor,
@@ -3241,6 +3370,8 @@ int main(void) {
         fprintf(f, "GPU compose sharp text ink vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         failure = PbW2_PicaEnabled() ? check_gc_bottom(detail, sizeof detail) : "GPU initialization";
         fprintf(f, "GPU compose bottom screen vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
+        failure = PbW2_PicaEnabled() ? check_gc_stereo(detail, sizeof detail) : "GPU initialization";
+        fprintf(f, "GPU compose stereo pair vs CPU %s %s\n", failure ? "FAIL" : "PASS", failure ? failure : detail);
         fprintf(f, "Wide edge layouts %s %s\n", check_wide_edge(detail, sizeof detail) ? "PASS" : "FAIL", detail);
         fprintf(f, "Readback split identical %s (%u frames compared, %u converted split, %u pixels differ)\n",
                 s_splitChecked == 12 && s_splitRan == 12 && !s_splitDiffer ? "PASS" : "FAIL", s_splitChecked,

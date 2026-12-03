@@ -9,6 +9,9 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
 - #83 60 fps field: an in-between 3D picture between field frames (setting
   `fps60`, off by default; needs the GPU compositor on DRAW).
+- #82 Draw the 3D slider's two eyes on the GPU compositor (`gpu_compose_stereo`, SYSTEM "GPU compose 3D",
+  off by default; needs Sharp scaling). Translucent 3D, blends and battle stereo_2d stay on the CPU.
+  test-g3 "GPU compose stereo pair vs CPU".
 
 ## 2026-12-02
 
