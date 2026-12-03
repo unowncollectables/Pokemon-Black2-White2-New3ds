@@ -2112,14 +2112,14 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         return refuse_pica(pairRole ? PBW2_GPU_REFUSE_PAIR : PBW2_GPU_REFUSE_DISABLED);
     set_pica_fog();
     int gpuSlots[GPU_TEXTURES_MAX];
+    u8 materialAlpha[GPU_TEXTURES_MAX];
     float invWidth[GPU_TEXTURES_MAX], invHeight[GPU_TEXTURES_MAX];
     unsigned formats = 0, textured = 0, blank = 0;
     float uvRaw = 0.0f, uvSent = 0.0f, wMin = 1e30f, wMax = 0.0f;
     unsigned modeTris[4] = {0}, plainTris = 0, translucentTris = 0;
     bool translucent3d = false;
-    /* Misses convert together at the batch's end, on up to three
-     * threads (upload_split); the trace's alpha read finishes them
-     * early, so traced frames convert inline as before. */
+    /* Alpha is available once all queued texture conversions finish.
+     * Reading it during upload would drain the batch one texture at a time. */
     PbW2_PicaUploadBatchBegin();
     for (unsigned i = 0; i < s_gpuMaterialCount; ++i) {
         const Texture *tex = &s_gpuMaterials[i];
@@ -2137,11 +2137,14 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
             if (trace) {
                 formats |= 1u << tex->format;
                 ++textured;
-                if (!PbW2_PicaTextureAlpha(gpuSlots[i])) ++blank;
             }
         }
     }
     PbW2_PicaUploadBatchEnd();
+    for (unsigned i = 0; i < s_gpuMaterialCount; ++i) {
+        materialAlpha[i] = PbW2_PicaTextureAlpha(gpuSlots[i]);
+        if (trace && !materialAlpha[i]) ++blank;
+    }
     /* 60 fps field (fps60.c): the in-between picture is a first walk of
      * the same triangles with each vertex moved halfway back to last
      * tick; the second walk is the real picture, as before. A failure
@@ -2155,6 +2158,12 @@ walk:
         const Texture *tex = &s_gpuMaterials[material];
         u32 polygon = tri->polygon;
         unsigned alpha = (polygon >> 16) & 31;
+        unsigned textureAlpha = materialAlpha[material];
+        if (alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL)) translucent3d = true;
+        bool decal = textured_decal(tex, polygon);
+        /* Zero-alpha decal texels still draw the polygon colour. The
+         * real-frame trace also measures geometry for invisible materials. */
+        if (!textureAlpha && !decal && !(trace && !mid)) continue;
         float alphaFloat = alpha / 31.0f;
         PicaVertex vertex[3];
         for (unsigned j = 0; j < 3; ++j) {
@@ -2214,11 +2223,9 @@ walk:
         }
         int slot = gpuSlots[material];
         PbW2_PicaSetTriangleFog((polygon & GX_POLYGON_ATTR_MISC_FOG) != 0);
-        unsigned textureAlpha = PbW2_PicaTextureAlpha(slot);
-        if (alpha < 31 || (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL)) translucent3d = true;
         bool translucentDepth = (polygon & (1u << 11)) != 0;
         unsigned translucentId = translucent_id(polygon);
-        if (textured_decal(tex, polygon)) {
+        if (decal) {
             /* PICA interpolation agrees at the endpoints. Fractional GX decals
              * need the software path for their fixed-point color rounding. */
             if (textureAlpha & PICA_TEX_ALPHA_FRACTIONAL) {
@@ -2319,20 +2326,18 @@ walk:
          * formats and how varied their uploaded texels are: a texture
          * uploaded flat (one colour) points at its VRAM source, a varied
          * one drawn flat points at sampling. */
-        unsigned flat = 0;
+        unsigned flat = 0, shown = 0;
         for (unsigned i = 0; i < s_gpuMaterialCount; ++i) {
-            unsigned dominant;
-            if (s_gpuMaterials[i].format && PbW2_PicaTextureVariety(gpuSlots[i], &dominant) <= 1) ++flat;
-        }
-        for (unsigned i = 0, shown = 0; i < s_gpuMaterialCount && shown < 8; ++i) {
             const Texture *tex = &s_gpuMaterials[i];
-            if (!tex->format || tex->width * tex->height < 32 * 32) continue;
-            ++shown;
+            if (!tex->format) continue;
             unsigned dominant, variety = PbW2_PicaTextureVariety(gpuSlots[i], &dominant);
+            if (variety <= 1) ++flat;
+            if (shown == 8 || tex->width * tex->height < 32 * 32) continue;
+            ++shown;
             Log_Line("GPU", "scene frame %u: material %u fmt=%u %ux%u param=%08x pal=%05x slot=%d alpha=%u "
                      "texels %u%s distinct (top %u%%)",
                      s_sceneSwaps + 1, i, tex->format, tex->width, tex->height, tex->param, tex->paletteAddress,
-                     gpuSlots[i], PbW2_PicaTextureAlpha(gpuSlots[i]), variety, variety >= 64 ? "+" : "", dominant);
+                     gpuSlots[i], materialAlpha[i], variety, variety >= 64 ? "+" : "", dominant);
         }
         Log_Line("GPU", "scene frame %u: %u of %u textured materials uploaded as a single colour",
                  s_sceneSwaps + 1, flat, textured);
