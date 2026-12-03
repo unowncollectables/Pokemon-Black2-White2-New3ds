@@ -182,7 +182,7 @@ static const char *const kCstickLabels[] = { "OFF", "D-PAD" };
 enum {
     TAB_LOOK = 0, TAB_BATTLE = 1, TAB_PLAY = 2, TAB_SYSTEM = 3, TAB_DEBUG = 4,
     TAB_COUNT = 5,
-    /* Capacity for the widest tab's staged values: SYSTEM (21 rows
+    /* Capacity for the widest tab's staged values: SYSTEM (22 rows
      * with the 2D draw split and GPU present, checked below) and LOOK (ROWS display rows + Scale +
      * stereo_2d + 3D strength + sharp menu text); the old 8 silently aliased LOOK's rows past index 7 into the
      * next tab's stage cells. */
