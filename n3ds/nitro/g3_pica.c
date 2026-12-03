@@ -554,16 +554,17 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
     return true;
 }
 
-void PbW2_PicaMarkMid(void) {
-    s_midMarked = true;
-    s_midBatches = s_batchCount;
-    s_pairForceNewBatch = true; /* the real picture opens its own batch */
-}
-
-void PbW2_PicaMidAbort(void) {
-    s_midMarked = false;
-    s_batchCount = s_vertexCount = 0;
-    s_pairForceNewBatch = false;
+bool PbW2_PicaFinishMid(bool complete) {
+    /* Only positions, colours and UVs differ between the two walks.
+     * The real picture needs the same number of vertices and batches. */
+    s_midMarked = complete && s_vertexCount <= VERTICES / 2 && s_batchCount <= BATCHES / 2;
+    if (s_midMarked) {
+        s_midBatches = s_batchCount;
+    } else {
+        s_batchCount = s_vertexCount = 0;
+    }
+    s_pairForceNewBatch = s_midMarked;
+    return s_midMarked;
 }
 
 static GPU_TEXTURE_WRAP_PARAM wrap(unsigned repeat, unsigned mirror) {
