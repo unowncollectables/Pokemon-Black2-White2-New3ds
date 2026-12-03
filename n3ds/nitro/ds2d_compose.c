@@ -1080,6 +1080,36 @@ static void apply_layer_brightness(u16 *out, const BgBlend *blend, u16 bldcnt, u
     }
 }
 
+/* Display capture latch. A DS captures during the frame after the
+ * V-blank that armed it, so a game may hand the destination bank to
+ * the texture engine on its very next update: the field's encounter
+ * transition (encounter_effect_capture.c) arms a 3D capture into bank
+ * D in a V-blank task and maps bank D as a texture the frame after.
+ * Here the capture runs at a present, which can come after that
+ * update. With gpu_compose = draw it always does: a GPU-composed
+ * published frame skips the CPU compose (take_gc_top), so the capture
+ * waits for the next read-back frame, by which time bank D is no
+ * longer LCDC, the capture was dropped, and the transition drew an
+ * empty texture (every texel transparent: no GPU batches, a software
+ * frame showing nothing). The game thread latches the armed capture
+ * right after its V-blank handler (PbW2_ComposeLatchCapture), while the
+ * bank is still the LCDC's, and a latched capture writes the bank even
+ * if it has been remapped since. Bank storage is the same either way
+ * (PbW2_VramMap), and the write bumps the bank's revision, so the
+ * texture caches pick the picture up. */
+static u32 s_captureLatch;
+
+void PbW2_ComposeLatchCapture(void) {
+    u32 capture = reg_GX_DISPCAPCNT;
+    u32 latch = 0;
+    if ((capture & REG_GX_DISPCAPCNT_E_MASK) && !(capture & (1u << REG_GX_DISPCAPCNT_SRCB_SHIFT))) {
+        const u8 banks[] = {reg_GX_VRAMCNT_A, reg_GX_VRAMCNT_B, reg_GX_VRAMCNT_C, reg_GX_VRAMCNT_D};
+        if (banks[(capture >> REG_GX_DISPCAPCNT_DEST_SHIFT) & 3] == GX_VRAMCNT_LCDC) latch = capture;
+        else if (__atomic_load_n(&s_captureLatch, __ATOMIC_RELAXED) == capture) return; /* still pending */
+    }
+    __atomic_store_n(&s_captureLatch, latch, __ATOMIC_RELAXED);
+}
+
 static void capture_main(u16 *out, u32 dc) {
     u32 capture = reg_GX_DISPCAPCNT;
     unsigned displayBank = (dc >> 18) & 3;
@@ -1104,7 +1134,15 @@ static void capture_main(u16 *out, u32 dc) {
         }
         if (eva > 16) eva = 16;
         if (evb > 16) evb = 16;
-        if (banks[destBank] == GX_VRAMCNT_LCDC) {
+        bool latched = __atomic_load_n(&s_captureLatch, __ATOMIC_RELAXED) == capture;
+        if (banks[destBank] == GX_VRAMCNT_LCDC || latched) {
+            static unsigned s_latchedLogs;
+            if (banks[destBank] != GX_VRAMCNT_LCDC && s_latchedLogs < 4) {
+                ++s_latchedLogs;
+                Log_Line("GX", "display capture into bank %c written after the game remapped it (VRAMCNT 0x%02x): "
+                               "armed while it was LCDC",
+                         'A' + destBank, banks[destBank]);
+            }
             u32 bankAddress = HW_LCDC_VRAM_A + destBank * 0x20000;
             u16 *dest = PbW2_VramMap((void *)(uintptr_t)bankAddress);
             for (unsigned y = 0; y < heights[size]; ++y) {
@@ -1133,6 +1171,7 @@ static void capture_main(u16 *out, u32 dc) {
             PbW2_VramNoteLcdcWrite(bankAddress + 2 * writeOffset, 2 * first);
             if (written > first) PbW2_VramNoteLcdcWrite(bankAddress, 2 * (written - first));
         }
+        __atomic_store_n(&s_captureLatch, 0, __ATOMIC_RELAXED);
         if (reg_GX_DISPCAPCNT == capture) reg_GX_DISPCAPCNT = capture & ~REG_GX_DISPCAPCNT_E_MASK;
     }
     if (displayMode == 2) {
