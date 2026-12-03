@@ -55,6 +55,7 @@ static const struct {
     { "hunt_counter", 0 },
     { "hunt_stats", 0 },
     { "catch_overlay", 0 },
+    { "net_check", 0 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };
