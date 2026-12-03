@@ -12,6 +12,7 @@
 #include "ds2d_compose.h"
 #include "gpu_compose.h"
 #include "wave_out.h"
+#include "seq_player.h"
 #include "g3_intercept.h"
 #include "g3_raster.h"
 #endif
@@ -233,6 +234,7 @@ static const RowDef s_systemRows[] = {
     { "Low notes in tune", "audio_low_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play very low sampled notes (Kyurem's roars, some sweeps) at their true pitch instead of clamping them up to 4 kHz." },
     { "CPU sound mixer (exp.)", "audio_mixer", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Mix all sound on the CPU with the DS sound chip's own math: notes start on time and high notes keep their bite. Takes effect at next launch." },
     { "Loudness", "audio_loudness", kLoudnessLabels, 4, ROW_VALUE, ROW_SPECIAL_NONE, "Needs CPU sound mixer on. ORIGINAL is the DS exactly. CLEAN keeps the DS level but turns loud peaks down instead of clipping. LOUD (+6 dB) and MAX (+9.5 dB) are louder and never clip." },
+    { "DS voice limit", "audio_ds_voices", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Music uses the DS's own 16 sound channels and its rules for which note gives way, so old note tails stop where the DS stops them. Off lets up to 22 notes ring at once, as before." },
     { "3DS sound limiter", "audio_dsp_limiter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Off clamps loud peaks like the DS. On uses the 3DS's own limiter, which turns the music down while a loud sound plays (old behaviour, for comparison)." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "GPU compositor", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
@@ -429,6 +431,7 @@ static void apply_display(void) {
     PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", true));
     Audio_SetDspLimiter(PbW2_ConfigGetBool("audio_dsp_limiter", false));
     WaveOut_SetLoudness(PbW2_ConfigGetInt("audio_loudness", 0));
+    SeqPlayer_SetDsVoices(PbW2_ConfigGetBool("audio_ds_voices", false));
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", true));
     PbW2_PicaSetUploadSplit(PbW2_ConfigGetBool("upload_split", true));

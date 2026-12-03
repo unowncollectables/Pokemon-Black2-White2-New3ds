@@ -113,6 +113,24 @@
  * voices there; every later claim/steal/free is audio-thread.) */
 #define SEQ_OVERFLOW_CHANNELS 7
 #define SEQ_VOICE_SLOTS (SEQ_DS_CHANNELS + SEQ_OVERFLOW_CHANNELS)
+
+/* Setting audio_ds_voices (SYSTEM, default off, live): the DS's own
+ * voice rules instead of the polyphony lift. A sequence note may only
+ * take a DS channel its player's alloc mask names (the cry channel
+ * included while no cry holds it), PSG notes only 8..13 and noise
+ * only 14..15 (the chip has square and noise generators on those
+ * channels alone), with no overflow or spare voices and no tail
+ * truncation: when all of them sound, the note steals the lowest
+ * priority (a released tail is priority 1), then the quietest, as
+ * the driver's channel allocator does, or drops. The lift keeps up
+ * to 22 notes ringing where the DS keeps at most 16 (hardware logs:
+ * "voices max 22-23" in field and battle windows), so tails the DS
+ * cuts pile up, and battles sum louder into the clamp. */
+static volatile bool s_dsVoices;
+
+void SeqPlayer_SetDsVoices(bool on) {
+    s_dsVoices = on;
+}
 #define SEQ_CALL_DEPTH 4
 #define SEQ_LOOP_DEPTH 4
 #define SEQ_TICKS_PER_QUARTER 48
@@ -746,15 +764,44 @@ static bool seq_voice_spare(int voice, u32 allowed) {
            !(allowed & (1u << voice));
 }
 
-static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int noteIdx, int priority) {
+/* A voice this note may take or steal under audio_ds_voices. */
+static bool seq_voice_ds(int voice, u32 allowed) {
+    return voice < SEQ_DS_CHANNELS && (allowed & (1u << voice)) != 0;
+}
+
+static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int noteIdx, int priority,
+                                             int kind) {
     u32 mask = s_allocChBitFlag[slot->playerNo];
+    const bool dsVoices = s_dsVoices;
     /* NitroSystem leaves the default channel mask in place for zero. */
     u32 allowed = (mask ? mask : 0xffffu) & ~(1u << SEQ_CRY_CHANNEL);
     NNSSndWaveOutHandle wave;
     int victim = -1;
 
+    if (dsVoices) {
+        /* The DS's channel set for this kind of note (SND driver:
+         * PCM any channel, PSG 8..13, noise 14..15). The cry channel
+         * is the game's only while a cry holds it (its wave-out then
+         * owns the slot, so it is not free here). */
+        static const u32 kindMask[] = {0xffffu, 0x3f00u, 0xc000u};
+        allowed = (mask ? mask : 0xffffu) & kindMask[kind >= 0 && kind <= 2 ? kind : 0];
+        for (int ch = 0; ch < SEQ_DS_CHANNELS; ++ch) {
+            if (!(allowed & (1u << ch)) || s_channels[ch].inUse) continue;
+            wave = seq_claim_channel(slot, trackIdx, noteIdx, priority, ch);
+            if (wave) return wave;
+        }
+        for (int ch = 0; ch < SEQ_VOICE_SLOTS; ++ch) {
+            SeqChannel *channel = &s_channels[ch];
+            if (!seq_voice_ds(ch, allowed) || !channel->inUse) continue;
+            if (NNS_SndWaveOutIsPlaying(seq_channel_note(channel)->wave)) continue;
+            seq_free_channel(ch);
+            wave = seq_claim_channel(slot, trackIdx, noteIdx, priority, ch);
+            if (wave) return wave;
+        }
+    }
+
     /* 1. A free DS-mapped voice, in the game's own channel order. */
-    for (int ch = 0; ch < SEQ_DS_CHANNELS; ++ch) {
+    for (int ch = 0; ch < SEQ_DS_CHANNELS && !dsVoices; ++ch) {
         if (!(allowed & (1u << ch)) || s_channels[ch].inUse) continue;
         wave = seq_claim_channel(slot, trackIdx, noteIdx, priority, ch);
         if (wave) return wave;
@@ -764,7 +811,7 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
      * overflow — reclaiming one keeps the overflow pool in reserve
      * for genuinely simultaneous notes. Spare DS voices (below) are
      * reclaimable on the same terms. */
-    for (int ch = 0; ch < SEQ_VOICE_SLOTS; ++ch) {
+    for (int ch = 0; ch < SEQ_VOICE_SLOTS && !dsVoices; ++ch) {
         SeqChannel *channel = &s_channels[ch];
         if (!(seq_voice_eligible(ch, allowed) || seq_voice_spare(ch, allowed)) || !channel->inUse) continue;
         if (NNS_SndWaveOutIsPlaying(seq_channel_note(channel)->wave)) continue;
@@ -775,7 +822,7 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
 
     /* 3. A free overflow voice: the polyphony lift proper. Notes
      * that used to drop as channel-unavailable sound here instead. */
-    for (int ch = SEQ_DS_CHANNELS; ch < SEQ_VOICE_SLOTS; ++ch) {
+    for (int ch = SEQ_DS_CHANNELS; ch < SEQ_VOICE_SLOTS && !dsVoices; ++ch) {
         if (s_channels[ch].inUse) continue;
         wave = seq_claim_channel(slot, trackIdx, noteIdx, priority, ch);
         if (wave) return wave;
@@ -785,7 +832,7 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
      * after every mask-named and overflow voice is spoken for, so
      * the channels other players name stay untouched while any
      * dedicated host voice remains. */
-    for (int ch = 0; ch < SEQ_DS_CHANNELS; ++ch) {
+    for (int ch = 0; ch < SEQ_DS_CHANNELS && !dsVoices; ++ch) {
         if (!seq_voice_spare(ch, allowed) || s_channels[ch].inUse) continue;
         wave = seq_claim_channel(slot, trackIdx, noteIdx, priority, ch);
         if (wave) return wave;
@@ -805,7 +852,8 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
         SeqChannel *channel = &s_channels[ch];
         SeqNote *cnote;
         float level;
-        if (!seq_voice_eligible(ch, allowed) || !channel->inUse) continue;
+        if (!(dsVoices ? seq_voice_ds(ch, allowed) : seq_voice_eligible(ch, allowed)) || !channel->inUse)
+            continue;
         cnote = seq_channel_note(channel);
         if (!NNS_SndWaveOutIsPlaying(cnote->wave)) continue;
         if (channel->priority > priority) continue;
@@ -819,7 +867,7 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
         }
     }
 
-    if (victim < 0) {
+    if (victim < 0 && !dsVoices) {
         /* 5. Final resort: truncate the FAINTEST voice that is already
          * in its ADSR release phase. A releasing voice is past its
          * gate — all that remains is a decaying tail — so trading the
@@ -1511,7 +1559,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         voice->active = TRUE;
         return;
     }
-    waveOut = seq_alloc_channel(slot, trackIdx, freeIdx, slot->channelPrio + track->priority);
+    waveOut = seq_alloc_channel(slot, trackIdx, freeIdx, slot->channelPrio + track->priority, wave.kind);
     if (!waveOut) {
         track->portaKey = prevPortaKey;
         slot->channelUnavailable++;

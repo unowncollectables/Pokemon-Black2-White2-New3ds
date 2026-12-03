@@ -46,9 +46,16 @@ void NNS_SndWaveOutSetVolume(NNSSndWaveOutHandle voice, int volume) {
     voice->volume = volume;
 }
 
+static NNSSndWaveOutHandle note_on_kind(unsigned slot, int priority, int kind) {
+    SeqNote *note = &s_slots[slot].tracks[0].notes[0];
+    note->wave = seq_alloc_channel(&s_slots[slot], 0, 0, priority, kind);
+    note->active = note->wave != NULL;
+    return note->wave;
+}
+
 static NNSSndWaveOutHandle note_on(unsigned slot, int priority) {
     SeqNote *note = &s_slots[slot].tracks[0].notes[0];
-    note->wave = seq_alloc_channel(&s_slots[slot], 0, 0, priority);
+    note->wave = seq_alloc_channel(&s_slots[slot], 0, 0, priority, 0);
     note->active = note->wave != NULL;
     return note->wave;
 }
@@ -225,6 +232,41 @@ static const char *check_residual_pool(void) {
     return NULL;
 }
 
+static const char *check_ds_voices(void) {
+    /* audio_ds_voices: the DS's 16 channels and its rules. Player 0's
+     * real mask 0xbffe names DS 1..13 and 15. */
+    memset(s_slots, 0, sizeof s_slots);
+    memset(s_channels, 0, sizeof s_channels);
+    memset(s_dspVoices, 0, sizeof s_dspVoices);
+    s_channelOrder = 0;
+    s_allocChBitFlag[0] = 0xbffe;
+    SeqPlayer_SetDsVoices(true);
+    const char *failure = NULL;
+    /* PSG takes 8..13 only, noise 14..15 within the mask (15 here). */
+    if (note_on_kind(0, 50, 1) != &s_dspVoices[8]) failure = "PSG note on channel 8";
+    else if (note_on_kind(1, 50, 2) != &s_dspVoices[15]) failure = "noise note on channel 15";
+    else if (note_on_kind(2, 40, 2)) failure = "a lower priority second noise note has no DS channel";
+    if (!failure) {
+        /* PCM fills the remaining named channels: 1..7, 9..13. */
+        for (int i = 3; i < 15 && !failure; ++i)
+            if (!note_on(i, 50)) failure = "PCM fills the named DS channels";
+    }
+    if (!failure) {
+        for (int ch = SEQ_DS_CHANNELS; ch < SEQ_VOICE_SLOTS; ++ch)
+            if (s_dspVoices[ch].allocated) failure = "no overflow voice";
+        if (s_dspVoices[0].allocated || s_dspVoices[14].allocated) failure = "no channel outside the mask";
+    }
+    /* Full: a lower priority note drops; a released tail (priority 1)
+     * is the first victim for an equal-priority note. */
+    if (!failure && note_on(15, 40)) failure = "lower priority note drops when all 14 sound";
+    if (!failure) {
+        s_channels[5].priority = 1;
+        if (note_on(16, 50) != &s_dspVoices[5]) failure = "released tail is stolen first";
+    }
+    SeqPlayer_SetDsVoices(false);
+    return failure;
+}
+
 static const char *check_track_snapshot(void) {
     SNDTrackInfo tracks[16];
     NNSSndHandle handle = {.player = (struct NNSSndSeqPlayer *)&s_slots[0]};
@@ -285,6 +327,7 @@ int main(void) {
     if (!failure) failure = check_synth_release();
     if (!failure) failure = check_overflow_pool();
     if (!failure) failure = check_residual_pool();
+    if (!failure) failure = check_ds_voices();
     if (!failure) failure = check_track_snapshot();
     FILE *out = fopen("sdmc:/seq-voices-test.txt", "w");
     if (out) {
