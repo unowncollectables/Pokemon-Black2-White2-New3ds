@@ -11,6 +11,16 @@ struct NNSSndWaveOut {
 };
 static struct NNSSndWaveOut s_dspVoices[SEQ_VOICE_SLOTS];
 
+bool PbW2_ConfigGetBool(const char *key, bool fallback) {
+    (void)key;
+    return fallback;
+}
+
+void Log_Line(const char *tag, const char *fmt, ...) {
+    (void)tag;
+    (void)fmt;
+}
+
 NNSSndWaveOutHandle WaveOut_AllocSequenceChannel(int channel) {
     struct NNSSndWaveOut *voice = &s_dspVoices[channel];
     if (voice->allocated) return NULL;
@@ -127,13 +137,15 @@ static const char *check_tied_sample(void) {
     SeqSlot *slot = &s_slots[0];
     SeqTrack *track = &slot->tracks[0];
     seq_set_tie(slot, 0, true);
-    if (!track->tie || s_dspVoices[0].allocated) return "tie command releases existing notes";
+    if (!track->tie || !track->notes[0].detached || !s_dspVoices[0].playing)
+        return "tie command detaches existing notes without cutting their release";
+    seq_note_off(slot, 0, 0);
 
     NNSSndWaveOutHandle wave = note_on(0, 20);
     if (!wave) return "start held sample";
     SeqNote *note = &track->notes[0];
     note->key = 60;
-    note->held = note->sampled = true;
+    note->held = true;
     note->endTick = 1;
     slot->tick = 50;
     u64 allocations = s_channelOrder;
@@ -142,7 +154,9 @@ static const char *check_tied_sample(void) {
         return "tied note changes pitch and velocity without restarting";
 
     seq_set_tie(slot, 0, false);
-    if (note->active || wave->allocated || track->tie) return "turning tie off releases the held sample";
+    if (!note->releasing || !note->detached || !wave->playing || track->tie)
+        return "turning tie off starts the held sample's release";
+    seq_note_off(slot, 0, 0);
 
     wave = note_on(0, 20);
     if (!wave) return "start a one-shot sample";
@@ -247,14 +261,21 @@ static const char *check_ds_voices(void) {
     else if (note_on_kind(1, 50, 2) != &s_dspVoices[15]) failure = "noise note on channel 15";
     else if (note_on_kind(2, 40, 2)) failure = "a lower priority second noise note has no DS channel";
     if (!failure) {
-        /* PCM fills the remaining named channels: 1..7, 9..13. */
-        for (int i = 3; i < 15 && !failure; ++i)
-            if (!note_on(i, 50)) failure = "PCM fills the named DS channels";
+        static const int expected[] = {4, 5, 6, 7, 2, 3, 1, 9, 10, 11, 12, 13};
+        for (unsigned i = 0; i < sizeof expected / sizeof expected[0] && !failure; ++i)
+            if (note_on(3 + i, 50) != &s_dspVoices[expected[i]])
+                failure = "PCM fills channels in Nitro allocation order";
     }
     if (!failure) {
         for (int ch = SEQ_DS_CHANNELS; ch < SEQ_VOICE_SLOTS; ++ch)
             if (s_dspVoices[ch].allocated) failure = "no overflow voice";
         if (s_dspVoices[0].allocated || s_dspVoices[14].allocated) failure = "no channel outside the mask";
+    }
+    if (!failure) {
+        for (int i = 0; i < 15; ++i) s_slots[i].tracks[0].notes[0].channelVolume = 96;
+        s_slots[7].tracks[0].notes[0].channelVolume = 127 | (3 << 8);
+        if (note_on(17, 50) != &s_dspVoices[2] || s_slots[7].tracks[0].notes[0].active)
+            failure = "equal-priority note steals the quietest shifted channel";
     }
     /* Full: a lower priority note drops; a released tail (priority 1)
      * is the first victim for an equal-priority note. */
@@ -318,6 +339,197 @@ static const char *check_envelope_db(void) {
     return NULL;
 }
 
+static const char *check_synth_tail_and_modulation(void) {
+    memset(s_channels, 0, sizeof s_channels);
+    memset(s_dspVoices, 0, sizeof s_dspVoices);
+    SeqSlot *slot = &s_slots[0];
+    memset(slot, 0, sizeof *slot);
+    SeqTrack *track = &slot->tracks[0];
+    SeqNote *note = &track->notes[0];
+    SeqPlayer_SetDsVoices(true);
+    s_allocChBitFlag[0] = 1u << 8;
+    NNSSndWaveOutHandle wave = note_on_kind(0, 90, 1);
+    if (!wave) return "start a PSG voice on its masked channel";
+    if (!seq_track_has_playing_notes(track)) return "track waits while its sample is playing";
+    note->releaseSeconds = 0.1f;
+    note->releaseEndTick = 14;
+    seq_finish_note_gate(slot, 0, 0);
+    if (!note->releasing || note->endTick != 14 || !wave->playing || s_channels[8].priority != 1)
+        return "PSG gate lowers priority and keeps the release tail";
+
+    slot->volume = slot->fadeVol = s_playerVolume[0] = 127;
+    track->volume = track->expression = 127;
+    track->pan = note->instrumentPan = 64;
+    note->velocity = 127;
+    note->modType = 2;
+    note->modDepth = 64;
+    note->modRange = 1;
+    note->modCounter = 32 << 8;
+    seq_envelope_step(slot, SEQ_ENV_TICK_SECONDS);
+    if (wave->pan <= 64) return "PSG pan modulation reaches the playing voice";
+    note->modType = 1;
+    note->modCounter = 96 << 8;
+    seq_envelope_step(slot, SEQ_ENV_TICK_SECONDS);
+    if (wave->pan != 64 || wave->volume != SND_CalcChannelVolume(note->modVolDb) || note->modVolDb >= 0)
+        return "PSG volume modulation applies and former pan modulation clears";
+    wave->playing = false;
+    if (seq_track_has_playing_notes(track)) return "finished samples unblock note waits";
+    seq_note_off(slot, 0, 0);
+
+    track->transpose = 12;
+    if (seq_note_key(track, 36) != 48 || seq_note_key(track, 120) != 127)
+        return "instrument lookup uses the transposed and clamped note key";
+    return NULL;
+}
+
+static const char *check_long_synth_waveforms(void) {
+    SeqWave wave = {.kind = 1, .duty = 3, .attack = 127, .sustain = 127, .release = 127};
+    int rate, start;
+    float release;
+    if (seq_synth_note(&wave, 69, 0, 10.0f, 0, 0, FALSE, 0.0f, &release) != 0)
+        return "a long synth note uses a loop instead of truncating its buffer";
+    int samples = seq_synth_loop(&wave, 69, &rate, &start);
+    if (samples != 64 || start != 0 || rate < 28000 || rate > 28200 ||
+        s_synthBuf[31] != -32767 || s_synthBuf[32] != 32767)
+        return "PSG loop contains a complete 50 percent duty cycle at the note rate";
+
+    wave.kind = 2;
+    samples = seq_synth_loop(&wave, 69, &rate, &start);
+    if (samples != 32768 || start != 1 || s_synthBuf[0] != 0 || s_synthBuf[1] != -32767)
+        return "noise loop contains the full generator period after the initial sample";
+    return NULL;
+}
+
+static const char *check_archive_retirement(void) {
+    SeqSlot *first = &s_slots[0];
+    SeqSlot *second = &s_slots[1];
+    memset(first, 0, sizeof *first);
+    memset(second, 0, sizeof *second);
+    u8 original[] = {0x17, 0xff, 0x86};
+    first->inUse = second->inUse = TRUE;
+    first->assets[1].data = original;
+    second->assets[2].data = original;
+
+    seq_preserve_archive_file(original, sizeof original);
+    if (first->assets[1].data == original || !first->assets[1].data ||
+        first->assets[1].data != second->assets[2].data)
+        return "active sequences share a single retained archive";
+    memset(original, 0, sizeof original);
+    seq_release_assets(first);
+    if (second->assets[2].data[0] != 0x17 || second->assets[2].retired->refs != 1)
+        return "remaining sequence plays from the archive after heap reuse";
+    seq_release_assets(second);
+    first->inUse = second->inUse = FALSE;
+    return NULL;
+}
+
+static const char *check_pause_and_track_mute(void) {
+    SeqSlot *slot = &s_slots[0];
+    memset(slot, 0, sizeof *slot);
+    memset(s_channels, 0, sizeof s_channels);
+    memset(s_dspVoices, 0, sizeof s_dspVoices);
+    slot->inUse = TRUE;
+    NNSSndHandle handle = {.player = (struct NNSSndSeqPlayer *)slot};
+    SeqTrack *track = &slot->tracks[0];
+    SeqNote *note = &track->notes[0];
+    NNSSndWaveOutHandle wave = note_on_kind(0, 80, 1);
+    if (!wave) return "allocate a PSG voice before changing track state";
+
+    NNS_SndPlayerSetTrackMuteEx(&handle, 1, NNS_SND_SEQ_MUTE_NO_STOP);
+    if (!track->muted || !wave->playing || note->releasing)
+        return "mute without stopping lets a sounding note continue";
+    NNS_SndPlayerSetTrackMuteEx(&handle, 1, NNS_SND_SEQ_MUTE_OFF);
+    if (track->muted) return "muted track can be unmuted";
+
+    slot->tick = 55;
+    track->wait = 8;
+    note->held = true;
+    NNS_SndPlayerPause(&handle, TRUE);
+    if (!slot->paused || !note->releasing || !note->detached || note->held ||
+        s_channels[note->dsCh].priority != 1 || seq_track_has_playing_notes(track))
+        return "pause releases its voices and removes them from the track's waits";
+    seq_envelope_step(slot, 3 * SEQ_ENV_TICK_SECONDS);
+    if (wave->playing || note->active || slot->tick != 55 || track->wait != 8)
+        return "pause release finishes while sequence time stays frozen";
+
+    NNS_SndPlayerPause(&handle, FALSE);
+    if (slot->paused || slot->tick != 55 || track->wait != 8)
+        return "resume continues at the same sequence position";
+    return NULL;
+}
+
+static const char *check_fixed_point_envelope(void) {
+    SeqEnv env;
+    seq_env_init(&env, 126, 50, 64, 127);
+    seq_env_step(&env);
+    if (env.amp != -361 || env.phase != SEQ_ENV_ATTACK)
+        return "attack truncates each fixed-point multiplication";
+    seq_env_step(&env);
+    if (env.amp != -1 || env.phase != SEQ_ENV_ATTACK)
+        return "attack keeps running below one decibel unit";
+    seq_env_step(&env);
+    if (env.amp != 0 || env.phase != SEQ_ENV_DECAY)
+        return "attack completes at the first zero";
+    seq_env_step(&env);
+    if (env.amp != -101 || env.phase != SEQ_ENV_DECAY)
+        return "decay uses the driver's integer step rate";
+
+    env.amp = 0;
+    env.phase = SEQ_ENV_RELEASE;
+    seq_env_step(&env);
+    if (env.amp != -65535) return "fastest release is partly audible after one tick";
+    seq_env_step(&env);
+    if (env.amp != -SEQ_ENV_AMP_RANGE) return "fastest release reaches silence on the second tick";
+    return NULL;
+}
+
+static const char *check_ds_effect_spare(void) {
+    memset(s_slots, 0, sizeof s_slots);
+    memset(s_channels, 0, sizeof s_channels);
+    memset(s_dspVoices, 0, sizeof s_dspVoices);
+    SeqPlayer_SetDsVoices(true);
+    s_allocChBitFlag[0] = 0x3f00;
+    s_allocChBitFlag[4] = 0x0800;
+    for (int i = 0; i < 6; ++i) {
+        if (!note_on_kind(i, 90, 1)) return "occupy all six square-wave channels";
+    }
+    SeqSlot *slot = &s_slots[6];
+    slot->playerNo = 4;
+    for (int i = 7; i < 17; ++i) {
+        s_allocChBitFlag[0] = 0xc0ff;
+        if (!note_on_kind(i, 90, 0)) return "occupy the remaining DS channels";
+    }
+    if (note_on_kind(6, 75, 1)) return "an effect does not steal an active note outside its mask";
+    SeqNote *tail = seq_channel_note(&s_channels[9]);
+    tail->releasing = true;
+    s_channels[9].priority = 1;
+    if (note_on_kind(6, 75, 1) != &s_dspVoices[9] || tail->active)
+        return "a blocked effect can use a compatible release tail";
+
+    seq_free_channel(4);
+    s_slots[17].playerNo = 4;
+    s_allocChBitFlag[4] = 0xc000;
+    if (note_on_kind(17, 75, 2) != &s_dspVoices[4] || !s_dspVoices[14].playing || !s_dspVoices[15].playing)
+        return "a noise effect can use an idle PCM lane while both noise lanes are busy";
+    return NULL;
+}
+
+static const char *check_unmapped_instrument(void) {
+    u8 bank[0x40] = {0};
+    bank[0x38] = 1;
+    SeqSlot *slot = &s_slots[0];
+    memset(slot, 0, sizeof *slot);
+    slot->assets[0].data = bank;
+    SeqWave wave;
+    const char *reason;
+    if (seq_resolve_wave(slot, 81, 60, &wave, &reason) || reason)
+        return "a program absent from the source bank is an unmapped note";
+    slot->assets[0].data = NULL;
+    if (seq_resolve_wave(slot, 81, 60, &wave, &reason) || !reason)
+        return "an unavailable bank is a missing wave";
+    return NULL;
+}
+
 int main(void) {
     archiveMountSdmc();
     const char *failure = check_voices();
@@ -329,6 +541,13 @@ int main(void) {
     if (!failure) failure = check_residual_pool();
     if (!failure) failure = check_ds_voices();
     if (!failure) failure = check_track_snapshot();
+    if (!failure) failure = check_synth_tail_and_modulation();
+    if (!failure) failure = check_long_synth_waveforms();
+    if (!failure) failure = check_archive_retirement();
+    if (!failure) failure = check_pause_and_track_mute();
+    if (!failure) failure = check_fixed_point_envelope();
+    if (!failure) failure = check_ds_effect_spare();
+    if (!failure) failure = check_unmapped_instrument();
     FILE *out = fopen("sdmc:/seq-voices-test.txt", "w");
     if (out) {
         fprintf(out, "%s\n", failure ? failure : "PASS");

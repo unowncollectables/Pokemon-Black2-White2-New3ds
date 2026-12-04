@@ -25,10 +25,8 @@
  * resolve program -> instrument (SBNK) -> wave (SWAR) -> a host
  * voice (DS-mapped or overflow, see SEQ_VOICE_SLOTS) through the
  * wave player (wave_out.c). The sequence data is copied
- * at StartSeq time, so the sound heap may unload the bank underneath
- * a playing sequence without the parser reading freed memory; a wave
- * is resolved at note-on time and skipped (not hung on) when its bank
- * is gone.
+ * at StartSeq time. Active sequences retain their banks and wave
+ * archives when the game rolls back the sound heap.
  *
  * Format facts, verified against the staged SDAT (see work-log.md,
  * "Sequence player job"): SSEQ data starts at file offset nDataOffset
@@ -114,18 +112,11 @@
 #define SEQ_OVERFLOW_CHANNELS 7
 #define SEQ_VOICE_SLOTS (SEQ_DS_CHANNELS + SEQ_OVERFLOW_CHANNELS)
 
-/* Setting audio_ds_voices (SYSTEM, default off, live): the DS's own
- * voice rules instead of the polyphony lift. A sequence note may only
- * take a DS channel its player's alloc mask names (the cry channel
- * included while no cry holds it), PSG notes only 8..13 and noise
- * only 14..15 (the chip has square and noise generators on those
- * channels alone), with no overflow or spare voices and no tail
- * truncation: when all of them sound, the note steals the lowest
- * priority (a released tail is priority 1), then the quietest, as
- * the driver's channel allocator does, or drops. The lift keeps up
- * to 22 notes ringing where the DS keeps at most 16 (hardware logs:
- * "voices max 22-23" in field and battle windows), so tails the DS
- * cuts pile up, and battles sum louder into the clamp. */
+/* Setting audio_ds_voices (SYSTEM, default off, live): keep 16
+ * hardware-mapped voices with the DS instrument channel restrictions
+ * and priority order. A blocked effect can borrow an idle compatible
+ * channel or replace a release tail outside its player mask. If the
+ * DS synth channels are full, an idle PCM channel can render the effect. */
 static volatile bool s_dsVoices;
 
 void SeqPlayer_SetDsVoices(bool on) {
@@ -135,41 +126,7 @@ void SeqPlayer_SetDsVoices(bool on) {
 #define SEQ_LOOP_DEPTH 4
 #define SEQ_TICKS_PER_QUARTER 48
 
-/* ---- The Nitro sound driver's voice envelope ----
- * The previous model (piecewise-linear segments in linear gain:
- * attack a/127*0.02 s, decay/release d/127*0.30 s, sustain s/127)
- * was a placeholder shape invented when sampled-note ADSR landed;
- * it matches the real driver at no point except the sustain level.
- * The documented driver (kiwi.ds's Nitro Composer SDAT
- * specification, section 4.2, from the reverse-engineered SEQ
- * player; the same text is mirrored by OpenKh's SBNK doc) works
- * in a decibel domain: the level runs from -92544 (= -723*128,
- * silence) to 0 (full), in units of 1/1280 dB. Per driver cycle:
- *   attack:  level *= attackMultiplier/255 (geometric approach)
- *   decay:   level -= decayRate, stopping at the sustain level
- *   release: level -= releaseRate (same table as decay), from
- *            wherever the level is when the gate ends
- * The driver cycle is the ARM7 sound timer tick, 2728*64 /
- * 33513982 s = ~5.21 ms (the constant VGMTrans's hardware
- * conversion uses as INTR_FREQUENCY). The two tables below are
- * the cycle counts implied by the published articulation times
- * (kiwi's tables, as charted in milliseconds by NitroStudio2):
- * attack byte -> cycles to full level (byte 127 is instant);
- * decay/release byte -> cycles for a full-range fall (byte 0
- * falls exactly 92544 cycles at 1 unit per tick, byte 127 falls
- * in one tick). The attack multiplier for a byte is recovered
- * from its cycle count so the geometric approach completes
- * within 0.05 dB of full at the charted tick.
- * The sustain byte converts through the driver's own sustain
- * table (s_seqSustainSquareDb below), NOT the SDK volume table.
- * Round 1 shipped SNDi_DecibelTable here; round 2
- * (audio-round2.md) proved that left sustained notes up to
- * +22.1 dB too hot, because the driver's sustain law is the
- * SQUARE of its volume law: sustain gain = volume gain squared.
- * Because decay falls toward the sustain level, the wrong table
- * also parked decay early at the too-hot level; the fix restores
- * both the hold level and the decay shape. Byte 0 is silence in
- * both laws and keeps its special case below. */
+/* ARM7 sound driver envelope period, paced by the audio clock. */
 #define SEQ_ENV_TICK_SECONDS (174592.0f / 33513982.0f)
 
 /* Sample-timer clock for SWAV playback rates (measured audit, round
@@ -192,46 +149,16 @@ static u32 seq_timer_clock(void) {
     }
     return s_dsClock ? 16756991u : 16777216u;
 }
-#define SEQ_ENV_AMP_RANGE 92544.0f /* 723 * 128 */
-#define SEQ_ENV_ATTACK_DONE (-64.0f) /* 0.05 dB below full */
+#define SEQ_ENV_AMP_RANGE (723 * 128)
 
-static const u16 s_envAttackCycles[128] = {
-    1652, 913, 641, 498, 409, 347, 302, 269,
-    241, 219, 201, 185, 172, 161, 151, 143,
-    135, 128, 121, 115, 111, 105, 101, 97,
-    93, 90, 86, 84, 80, 78, 76, 74,
-    71, 69, 67, 65, 63, 62, 60, 59,
-    57, 56, 55, 53, 52, 51, 50, 49,
-    48, 47, 46, 45, 44, 43, 42, 41,
-    41, 40, 39, 39, 38, 38, 37, 37,
-    35, 35, 34, 34, 33, 33, 33, 32,
-    31, 31, 30, 30, 29, 29, 28, 28,
-    28, 28, 27, 27, 27, 25, 25, 25,
-    24, 24, 24, 24, 23, 23, 23, 22,
-    22, 22, 22, 21, 21, 21, 21, 21,
-    20, 20, 20, 20, 19, 18, 17, 16,
-    15, 14, 13, 12, 11, 10, 9, 8,
-    7, 6, 5, 4, 3, 2, 2, 0,
-};
-
-static const u32 s_envFallCycles[128] = {
-    92544, 30848, 18508, 13220, 10282, 8413, 7118, 6169,
-    5443, 4870, 4406, 4023, 3701, 3427, 3191, 2985,
-    2804, 2644, 2501, 2372, 2257, 2152, 2056, 1969,
-    1888, 1814, 1746, 1682, 1623, 1568, 1517, 1468,
-    1423, 1381, 1341, 1303, 1267, 1233, 1201, 1171,
-    1142, 1114, 1088, 1063, 1039, 1016, 995, 974,
-    954, 934, 915, 903, 891, 879, 867, 855,
-    843, 831, 819, 807, 795, 783, 771, 759,
-    747, 735, 723, 710, 698, 686, 674, 662,
-    650, 638, 626, 614, 602, 590, 578, 566,
-    554, 542, 530, 518, 506, 494, 482, 469,
-    457, 445, 433, 421, 409, 397, 385, 373,
-    361, 349, 337, 325, 313, 301, 289, 277,
-    265, 253, 241, 228, 216, 204, 192, 180,
-    168, 156, 144, 132, 120, 108, 96, 84,
-    72, 60, 48, 36, 24, 12, 6, 1,
-};
+/* The DS uses fixed-point attenuation, in 1/1280 dB. Decay and
+ * release share the same per-tick rate. */
+static int seq_env_fall_rate(unsigned value) {
+    if (value == 127) return 65535;
+    if (value == 126) return 120 * 128;
+    if (value < 50) return 2 * (int)value + 1;
+    return (60 * 128) / (126 - (int)value);
+}
 
 /* The driver's sustain conversion, tenths of a dB for sustain
  * bytes 0..127: the table the shipped driver itself carries.
@@ -275,48 +202,33 @@ enum {
 };
 
 typedef struct {
-    float amp;     /* level in driver units: -92544 .. 0 */
-    float atkMul;  /* attack: per-tick multiplier toward 0 */
-    float decRate; /* decay: per-tick subtract, driver units */
-    float relRate; /* release: per-tick subtract */
-    float susAmp;  /* sustain level in driver units */
-    u16 atkLeft;   /* attack ticks remaining (charted count) */
-    u8 phase;      /* SEQ_ENV_* */
+    int amp;     /* level in driver units: -92544 .. 0 */
+    int atkMul;  /* attack: per-tick multiplier in units of 1/256 */
+    int decRate;
+    int relRate;
+    int susAmp;
+    u8 phase;
 } SeqEnv;
 
 static void seq_env_init(SeqEnv *env, int attack, int decay, int sustain, int release) {
-    u32 atkCycles = s_envAttackCycles[attack & 127];
-    env->decRate = SEQ_ENV_AMP_RANGE / (float)s_envFallCycles[decay & 127];
-    env->relRate = SEQ_ENV_AMP_RANGE / (float)s_envFallCycles[release & 127];
-    env->susAmp = sustain == 0 ? -SEQ_ENV_AMP_RANGE
-                               : (float)s_seqSustainSquareDb[sustain & 127] * 128.0f;
-    if (atkCycles == 0) {
-        /* Attack byte 127: the charted time is 0 — full level at
-         * note-on, straight into the decay phase. */
-        env->amp = 0.0f;
-        env->atkMul = 0.0f;
-        env->atkLeft = 0;
-        env->phase = SEQ_ENV_DECAY;
-    } else {
-        env->amp = -SEQ_ENV_AMP_RANGE;
-        env->atkMul = powf(64.0f / SEQ_ENV_AMP_RANGE, 1.0f / (float)atkCycles);
-        env->atkLeft = (u16)atkCycles;
-        env->phase = SEQ_ENV_ATTACK;
-    }
+    static const u8 fastAttack[] = {
+        0, 1, 5, 14, 26, 38, 51, 63, 73, 84, 92, 100, 109, 116, 123, 127, 132, 137, 143,
+    };
+    attack &= 127;
+    env->atkMul = attack < 109 ? 255 - attack : fastAttack[127 - attack];
+    env->decRate = seq_env_fall_rate(decay & 127);
+    env->relRate = seq_env_fall_rate(release & 127);
+    env->susAmp = sustain == 0 ? -SEQ_ENV_AMP_RANGE : s_seqSustainSquareDb[sustain & 127] * 128;
+    env->amp = env->atkMul ? -SEQ_ENV_AMP_RANGE : 0;
+    env->phase = env->atkMul ? SEQ_ENV_ATTACK : SEQ_ENV_DECAY;
 }
 
 /* One driver tick (~5.21 ms) of the envelope state machine. */
 static void seq_env_step(SeqEnv *env) {
     switch (env->phase) {
     case SEQ_ENV_ATTACK:
-        env->amp *= env->atkMul;
-        /* The charted tick count is the authority: float rounding
-         * in the multiplier must not stretch the attack a tick
-         * past it, and an early crossing ends it early. */
-        if (env->amp >= SEQ_ENV_ATTACK_DONE || (env->atkLeft > 0 && --env->atkLeft == 0)) {
-            env->amp = 0.0f;
-            env->phase = SEQ_ENV_DECAY;
-        }
+        env->amp = -((-env->amp * env->atkMul) >> 8);
+        if (env->amp == 0) env->phase = SEQ_ENV_DECAY;
         break;
     case SEQ_ENV_DECAY:
         env->amp -= env->decRate;
@@ -351,7 +263,7 @@ typedef struct {
     u32 endTick;
     int samplePitch;
     int key; /* MIDI note including transpose at note-on. */
-    bool sampled, held;
+    bool held;
     /* ADSR envelope (sampled notes; the synth bakes its own into the
      * generated buffer). attack/decay/sustain/release are the
      * instrument's SNDInstParam bytes after track overrides. The
@@ -362,16 +274,17 @@ typedef struct {
      * gate end the voice enters the release phase instead of
      * cutting off, keeps its channel through the tail like the
      * real player, and is freed when the envelope reaches silence
-     * (releaseEndTick is the sequence-tick backstop for that). */
+     * Baked notes use releaseEndTick to finish their rendered tail. */
     u8 attack, decay, sustain, release;
     SeqEnv env;
     float envTickAcc, releaseSeconds, envLevel;
     u32 releaseEndTick;
-    bool enveloped, releasing;
+    bool enveloped, releasing, naturalEnd, detached;
+    int channelVolume, appliedEnvAmp;
     /* Modulation (LFO) and portamento state, latched from the
      * track at note-on like the driver's channels (see the FSS
-     * block below seq_sample_speed). modPitch/modPan/modVolMul are
-     * the current terms the tick step computed; appliedVolMul /
+     * block below seq_sample_speed). modPitch/modPan/modVolDb are
+     * the current terms the tick step computed; appliedVolDb /
      * appliedModPan / dynPitch remember what the channel was last
      * told, so the tick step only writes on change. */
     u16 modCounter;  /* 15-bit LFO phase */
@@ -381,9 +294,8 @@ typedef struct {
     u32 modGen; /* track modGen at latch time */
     int modPitch;     /* type 0 term, 1/64 semitones */
     int modPan;       /* type 2 term, pan units */
-    float modVolMul;  /* type 1 term as a gain multiplier */
     int modVolDb;     /* type 1 term in tenths of a dB, as the driver sums it */
-    float appliedVolMul;
+    int appliedVolDb;
     int appliedModPan;
     int sweepPitch;   /* glide offset at note-on, 1/64 semitones */
     int sweepOffset;  /* current glide offset, 1/64 semitones */
@@ -412,6 +324,7 @@ typedef struct {
     u8 program;    /* 0x81 */
     u8 priority;   /* 0xC6, default 64 */
     BOOL noteWait;   /* 0xC7, advance by note length when enabled */
+    bool waitForNotes; /* A zero-length note waits for the track to fall silent. */
     BOOL tie;      /* 0xC8 */
     u8 attack, decay, sustain, release; /* 0xD0-0xD3 */
     u8 modDepth, modSpeed, modType, modRange; /* 0xCA-0xCD */
@@ -434,8 +347,20 @@ typedef struct {
 } SeqTrack;
 
 typedef struct {
+    unsigned refs;
+    u8 data[];
+} SeqRetiredArchive;
+
+typedef struct {
+    const u8 *data;
+    SeqRetiredArchive *retired;
+} SeqArchiveRef;
+
+typedef struct {
     BOOL inUse;
     int playerNo, seqNo, bankNo, playerPrio;
+    /* Bank first, followed by the wave archives in bank slot order. */
+    SeqArchiveRef assets[1 + NNS_SND_ARC_BANK_TO_WAVEARC_NUM];
     int channelPrio; /* SDAT SEQ param cpr: base of every note's channel priority */
     NNSSndHandle *handle;
     u8 *seqData;
@@ -461,9 +386,9 @@ typedef struct {
      * StartSeqEx, as in the driver (FSS Player: variables[32],
      * memset to -1). */
     s16 variables[32];
-    u32 noteCount, droppedNotes, gatedNotes;
+    u32 noteCount, droppedNotes;
     u32 calcOps, noiseNotes, psgNotes; /* round-4 instrumentation */
-    unsigned missingWave, synthesisFailed, channelUnavailable, queueFailed;
+    unsigned unmappedNotes, missingWave, channelUnavailable, queueFailed;
     SeqTrack tracks[SEQ_TRACKS];
 } SeqSlot;
 
@@ -501,6 +426,52 @@ void SeqPlayer_Init(void) {
 
 void SeqPlayer_SetAudioThreadTick(bool on) {
     __atomic_store_n(&s_audioThreadTick, on, __ATOMIC_RELEASE);
+}
+
+/* The game can roll back its sound heap on a BGM change while an
+ * effect still has notes to play. Move any referenced file out of
+ * that heap before its storage can be recycled. Active sequences
+ * share one copy and release it when their slots finish. */
+static void seq_preserve_archive_file(const void *mem, u32 size) {
+    SeqRetiredArchive *retired = NULL;
+    bool attempted = false;
+    for (int i = 0; i < SEQ_SLOTS; ++i) {
+        SeqSlot *slot = &s_slots[i];
+        if (!slot->inUse) continue;
+        for (unsigned j = 0; j < sizeof slot->assets / sizeof slot->assets[0]; ++j) {
+            SeqArchiveRef *asset = &slot->assets[j];
+            if (asset->data != mem) continue;
+            if (!attempted) {
+                attempted = true;
+                retired = malloc(sizeof *retired + size);
+                if (retired) {
+                    retired->refs = 0;
+                    memcpy(retired->data, mem, size);
+                } else {
+                    Log_Line("AUDIO", "cannot retain %lu-byte archive file for seq=%d",
+                             (unsigned long)size, slot->seqNo);
+                }
+            }
+            asset->retired = retired;
+            asset->data = retired ? retired->data : NULL;
+            if (retired) ++retired->refs;
+        }
+    }
+}
+
+void SeqPlayer_ReleaseArchiveFile(uint32_t fileId, const void *mem, uint32_t size) {
+    LightLock_Lock(&s_seqLock);
+    seq_preserve_archive_file(mem, size);
+    if (NNS_SndArcGetFileAddress(fileId) == mem) NNS_SndArcSetFileAddress(fileId, NULL);
+    LightLock_Unlock(&s_seqLock);
+}
+
+static void seq_release_assets(SeqSlot *slot) {
+    for (unsigned i = 0; i < sizeof slot->assets / sizeof slot->assets[0]; ++i) {
+        SeqRetiredArchive *retired = slot->assets[i].retired;
+        if (retired && --retired->refs == 0) free(retired);
+        slot->assets[i] = (SeqArchiveRef){0};
+    }
 }
 
 static u16 seq_rd16(const u8 *p) { return (u16)(p[0] | (p[1] << 8)); }
@@ -576,9 +547,8 @@ typedef struct {
     int duty; /* PSG only: wave[0], 0-7 -> (duty+1)/8 pulse width */
 } SeqWave;
 
-static BOOL seq_resolve_wave(int bankNo, int program, int note, SeqWave *out) {
-    const NNSSndArcBankInfo *bank = SndArc_GetBankInfo(bankNo);
-    const u8 *sbnk;
+static BOOL seq_resolve_wave(const SeqSlot *slot, int program, int note, SeqWave *out, const char **reason) {
+    const u8 *sbnk = slot->assets[0].data;
     u32 nCount, rec, off;
     int frec;
     /* The resolved instrument: type + SNDInstParam fields. */
@@ -586,14 +556,16 @@ static BOOL seq_resolve_wave(int bankNo, int program, int note, SeqWave *out) {
     u16 wave0, wave1;
     u8 defNote, atk, dec, sus, rel, pan;
 
-    if (!bank) return FALSE;
-    sbnk = NNS_SndArcGetFileAddress(bank->fileId);
+    *reason = "bank unloaded";
     if (!sbnk) return FALSE;
+    /* The driver skips empty programs and keys outside an instrument.
+     * Leave reason unset for that case so it is not counted as a lost wave. */
+    *reason = NULL;
     nCount = seq_rd32(sbnk + 0x38);
     if (program < 0 || (u32)program >= nCount) return FALSE;
     rec = seq_rd32(sbnk + 0x3c + 4 * (u32)program);
     frec = (int)(rec & 0xff);
-    off = (rec >> 8) & 0xffff;
+    off = rec >> 8;
     if (frec == 0 || frec == 5) return FALSE;
     if (frec == 1 || frec == 2 || frec == 3 || frec == 4) {
         /* 10-byte SNDInstParam at the record offset. */
@@ -618,8 +590,10 @@ static BOOL seq_resolve_wave(int bankNo, int program, int note, SeqWave *out) {
             for (i = 0; i < 8; ++i) {
                 u8 b = sbnk[off + (u32)i];
                 if (b == 0) break;
-                region = i;
-                if (note <= b) break;
+                if (note <= b) {
+                    region = i;
+                    break;
+                }
             }
             if (region < 0) return FALSE;
             def = sbnk + off + 8 + 12 * (u32)region;
@@ -634,8 +608,10 @@ static BOOL seq_resolve_wave(int bankNo, int program, int note, SeqWave *out) {
         rel = def[10];
         pan = def[11];
     } else {
+        *reason = "instrument type";
         return FALSE;
     }
+    if (instType == 0 || instType == 5) return FALSE;
     out->defNote = defNote;
     out->pan = pan;
     out->attack = atk;
@@ -652,26 +628,29 @@ static BOOL seq_resolve_wave(int bankNo, int program, int note, SeqWave *out) {
         out->duty = 0;
         return TRUE;
     }
-    if (instType != 1) return FALSE; /* DIRECTPCM and anything else: not yet */
+    if (instType != 1) {
+        *reason = "instrument type";
+        return FALSE;
+    }
     /* PCM: wave0 = swav, wave1 = swar. */
     {
         u16 swav = wave0, swarNo = wave1;
-        u16 waveArcNo;
-        u32 fileId, nSamp, infoOff;
+        u32 nSamp, infoOff;
         const u8 *swar, *info;
         int format, rate, loopStartWords;
         u32 loopLenWords, totalWords;
+        *reason = "wave archive reference";
         if (swarNo >= NNS_SND_ARC_BANK_TO_WAVEARC_NUM) return FALSE;
-        waveArcNo = bank->waveArcNo[swarNo];
-        if (waveArcNo == NNS_SND_ARC_INVALID_WAVEARC_NO) return FALSE;
-        fileId = SndArc_GetWaveArcFileId((int)waveArcNo);
-        if (fileId == 0xFFFFFFFFu) return FALSE;
-        swar = NNS_SndArcGetFileAddress(fileId);
+        swar = slot->assets[1 + swarNo].data;
+        *reason = "wave archive unloaded";
         if (!swar) return FALSE;
+        *reason = "sample index or format";
         nSamp = seq_rd32(swar + 0x38);
         if ((u32)swav >= nSamp) return FALSE;
         infoOff = seq_rd32(swar + 0x3c + 4 * (u32)swav);
-        info = swar + infoOff;
+        if (!infoOff) return FALSE;
+        /* The Musical can replace an entry with a live wave address. */
+        info = infoOff < 0x02000000u ? swar + infoOff : (const u8 *)(uintptr_t)infoOff;
         format = info[0];
         if (format < 0 || format > 2) return FALSE;
         out->kind = 0;
@@ -769,6 +748,30 @@ static bool seq_voice_ds(int voice, u32 allowed) {
     return voice < SEQ_DS_CHANNELS && (allowed & (1u << voice)) != 0;
 }
 
+static const u8 s_dsChannelOrder[SEQ_DS_CHANNELS] = {
+    4, 5, 6, 7, 2, 0, 3, 1, 8, 9, 10, 11, 14, 12, 15, 13,
+};
+
+static int seq_channel_level(int volume) {
+    static const u8 shifts[] = {0, 1, 2, 4};
+    return ((volume & 127) << 4) >> shifts[(volume >> 8) & 3];
+}
+
+static NNSSndWaveOutHandle seq_claim_idle_ds(SeqSlot *slot, int trackIdx, int noteIdx,
+                                               int priority, u32 allowed) {
+    for (int i = 0; i < SEQ_DS_CHANNELS; ++i) {
+        int ch = s_dsChannelOrder[i];
+        if (!(allowed & (1u << ch))) continue;
+        if (s_channels[ch].inUse) {
+            if (NNS_SndWaveOutIsPlaying(seq_channel_note(&s_channels[ch])->wave)) continue;
+            seq_free_channel(ch);
+        }
+        NNSSndWaveOutHandle wave = seq_claim_channel(slot, trackIdx, noteIdx, priority, ch);
+        if (wave) return wave;
+    }
+    return NULL;
+}
+
 static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int noteIdx, int priority,
                                              int kind) {
     u32 mask = s_allocChBitFlag[slot->playerNo];
@@ -777,6 +780,8 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
     u32 allowed = (mask ? mask : 0xffffu) & ~(1u << SEQ_CRY_CHANNEL);
     NNSSndWaveOutHandle wave;
     int victim = -1;
+    u32 effectSpare = 0;
+    u32 effectPcmSpare = 0;
 
     if (dsVoices) {
         /* The DS's channel set for this kind of note (SND driver:
@@ -784,23 +789,22 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
          * is the game's only while a cry holds it (its wave-out then
          * owns the slot, so it is not free here). */
         static const u32 kindMask[] = {0xffffu, 0x3f00u, 0xc000u};
-        allowed = (mask ? mask : 0xffffu) & kindMask[kind >= 0 && kind <= 2 ? kind : 0];
-        for (int ch = 0; ch < SEQ_DS_CHANNELS; ++ch) {
-            if (!(allowed & (1u << ch)) || s_channels[ch].inUse) continue;
-            wave = seq_claim_channel(slot, trackIdx, noteIdx, priority, ch);
-            if (wave) return wave;
-        }
-        for (int ch = 0; ch < SEQ_VOICE_SLOTS; ++ch) {
-            SeqChannel *channel = &s_channels[ch];
-            if (!seq_voice_ds(ch, allowed) || !channel->inUse) continue;
-            if (NNS_SndWaveOutIsPlaying(seq_channel_note(channel)->wave)) continue;
-            seq_free_channel(ch);
-            wave = seq_claim_channel(slot, trackIdx, noteIdx, priority, ch);
-            if (wave) return wave;
+        u32 compatible = kindMask[kind];
+        allowed = (mask ? mask : 0xffffu) & compatible;
+        wave = seq_claim_idle_ds(slot, trackIdx, noteIdx, priority, allowed);
+        if (wave) return wave;
+        /* The game's SFX players are 1..5. In a saturated player
+         * mask, they can borrow a compatible channel before dropping
+         * a note. Leave the cry channel available for direct playback. */
+        if (slot->playerNo >= 1 && slot->playerNo <= 5) {
+            effectSpare = compatible & ~allowed & ~(1u << SEQ_CRY_CHANNEL);
+            /* Synth effects already reach the host as PCM. If their
+             * DS synth lanes are full, an idle PCM lane can carry them. */
+            effectPcmSpare = 0x00ffu & ~compatible;
         }
     }
 
-    /* 1. A free DS-mapped voice, in the game's own channel order. */
+    /* 1. A free DS-mapped voice in expanded mode. */
     for (int ch = 0; ch < SEQ_DS_CHANNELS && !dsVoices; ++ch) {
         if (!(allowed & (1u << ch)) || s_channels[ch].inUse) continue;
         wave = seq_claim_channel(slot, trackIdx, noteIdx, priority, ch);
@@ -841,14 +845,15 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
     /* 4. Only with the whole pool sounding does priority-stealing
      * remain, across DS and overflow voices alike: the lowest
      * priority first; among equals the QUIETEST channel, then the
-     * oldest — the driver's Chn_Alloc compares the victim's current
-     * volume (FSS_ChnVol). envLevel is the gain the owning note
-     * maintains for enveloped notes; baked (synth) notes report
-     * full level so they are never preferred on a guess. A victim
+     * oldest in expanded mode. DS mode compares the actual packed
+     * channel level and breaks ties in hardware allocation order.
+     * Expanded mode retains the existing envelope-based order. A victim
      * must sit at or below the new note's priority: notes never
      * steal up. */
-    float victimLevel = 2.0f;
-    for (int ch = 0; ch < SEQ_VOICE_SLOTS; ++ch) {
+    float victimLevel = 0.0f;
+    int channelCount = dsVoices ? SEQ_DS_CHANNELS : SEQ_VOICE_SLOTS;
+    for (int i = 0; i < channelCount; ++i) {
+        int ch = dsVoices ? s_dsChannelOrder[i] : i;
         SeqChannel *channel = &s_channels[ch];
         SeqNote *cnote;
         float level;
@@ -857,14 +862,39 @@ static NNSSndWaveOutHandle seq_alloc_channel(SeqSlot *slot, int trackIdx, int no
         cnote = seq_channel_note(channel);
         if (!NNS_SndWaveOutIsPlaying(cnote->wave)) continue;
         if (channel->priority > priority) continue;
-        level = cnote->enveloped ? cnote->envLevel : 1.0f;
+        level = dsVoices ? (float)seq_channel_level(cnote->channelVolume)
+                         : cnote->enveloped ? cnote->envLevel : 1.0f;
         if (victim < 0 || channel->priority < s_channels[victim].priority ||
             (channel->priority == s_channels[victim].priority && level < victimLevel) ||
-            (channel->priority == s_channels[victim].priority && level == victimLevel &&
+            (!dsVoices && channel->priority == s_channels[victim].priority && level == victimLevel &&
              channel->order < s_channels[victim].order)) {
             victim = ch;
             victimLevel = level;
         }
+    }
+
+    if (victim < 0 && effectSpare) {
+        wave = seq_claim_idle_ds(slot, trackIdx, noteIdx, priority, effectSpare);
+        if (wave) return wave;
+        /* A tail can give way here. Notes still in their gate stay
+         * with their original player, even when they're quieter. */
+        for (int i = 0; i < SEQ_DS_CHANNELS; ++i) {
+            int ch = s_dsChannelOrder[i];
+            if (!(effectSpare & (1u << ch)) || !s_channels[ch].inUse ||
+                s_channels[ch].priority > priority) continue;
+            const SeqNote *note = seq_channel_note(&s_channels[ch]);
+            if (!note->releasing) continue;
+            int level = seq_channel_level(note->channelVolume);
+            if (victim < 0 || level < victimLevel) {
+                victim = ch;
+                victimLevel = (float)level;
+            }
+        }
+    }
+
+    if (victim < 0 && effectPcmSpare) {
+        wave = seq_claim_idle_ds(slot, trackIdx, noteIdx, priority, effectPcmSpare);
+        if (wave) return wave;
     }
 
     if (victim < 0 && !dsVoices) {
@@ -943,10 +973,14 @@ static int seq_final_volume(SeqSlot *slot, SeqTrack *track, int velocity) {
  * unrelated update never stomps the envelope. The packed channel
  * volume keeps its shift bits; only the 0..127 part scales, which
  * is the part wave_set_mix treats linearly. */
+static bool seq_note_live_envelope(const SeqNote *note) {
+    return note->enveloped || note->env.phase == SEQ_ENV_RELEASE;
+}
+
 static void seq_apply_note_volume(SeqSlot *slot, SeqTrack *track, SeqNote *note) {
     int volume;
     if (!note->wave) return;
-    if (note->enveloped) {
+    if (seq_note_live_envelope(note)) {
         /* The driver adds the envelope level (its 1/1280 dB units
          * >> 7) and the type-1 (volume) LFO term (tenths of a dB)
          * to the channel's decibel sum, and only then converts the
@@ -958,12 +992,14 @@ static void seq_apply_note_volume(SeqSlot *slot, SeqTrack *track, SeqNote *note)
          * (1/16) keeps it at 20 steps. */
         int db = seq_volume_db(slot, track, note->velocity);
         if (note->env.amp <= -SEQ_ENV_AMP_RANGE) db = -32768;
-        else db += (int)floorf(note->env.amp / 128.0f) + note->modVolDb;
+        else db += (note->env.amp >> 7) + note->modVolDb;
         volume = SND_CalcChannelVolume(db);
     } else {
-        volume = seq_final_volume(slot, track, note->velocity);
+        volume = SND_CalcChannelVolume(seq_volume_db(slot, track, note->velocity) + note->modVolDb);
     }
-    note->appliedVolMul = note->modVolMul;
+    note->appliedVolDb = note->modVolDb;
+    note->appliedEnvAmp = note->env.amp;
+    note->channelVolume = volume;
     NNS_SndWaveOutSetVolume(note->wave, volume);
 }
 
@@ -974,7 +1010,7 @@ static int seq_note_pan(const SeqTrack *track, unsigned instrumentPan) {
 static void seq_update_track_pan(SeqTrack *track) {
     for (unsigned i = 0; i < SEQ_TRACK_NOTES; ++i) {
         SeqNote *note = &track->notes[i];
-        if (note->active && note->wave)
+        if (note->active && note->wave && !note->releasing)
             WaveOut_SetPan(note->wave, seq_note_pan(track, note->instrumentPan) + note->modPan);
     }
 }
@@ -1005,6 +1041,39 @@ static void seq_note_off(SeqSlot *slot, int trackIdx, int noteIdx) {
     }
     note->active = FALSE;
     note->dsCh = -1;
+}
+
+static void seq_lower_note_priority(SeqSlot *slot, int track, int index) {
+    const SeqNote *note = &slot->tracks[track].notes[index];
+    if (note->dsCh < 0 || note->dsCh >= SEQ_VOICE_SLOTS) return;
+    SeqChannel *channel = &s_channels[note->dsCh];
+    if (channel->inUse && channel->slot == (int)(slot - s_slots) &&
+        channel->track == track && channel->noteIdx == index)
+        channel->priority = 1;
+}
+
+static void seq_release_note(SeqSlot *slot, int trackIdx, int index, int release, bool detach) {
+    SeqNote *note = &slot->tracks[trackIdx].notes[index];
+    if (!note->active || note->detached) return;
+    if (!note->wave) {
+        seq_note_off(slot, trackIdx, index);
+        return;
+    }
+    /* An interrupted baked note fades its current samples with a
+     * release-only envelope. The pitch of the baked voice is unchanged. */
+    if (!seq_note_live_envelope(note)) note->env.amp = 0;
+    unsigned rate = release < 0 ? note->release : (unsigned)release;
+    note->env.relRate = seq_env_fall_rate(rate & 127);
+    note->env.phase = SEQ_ENV_RELEASE;
+    note->held = false;
+    note->naturalEnd = false;
+    note->releasing = true;
+    note->detached = detach;
+    seq_lower_note_priority(slot, trackIdx, index);
+}
+
+static void seq_release_track_notes(SeqSlot *slot, int trackIdx, int release, bool detach) {
+    for (int i = 0; i < SEQ_TRACK_NOTES; ++i) seq_release_note(slot, trackIdx, i, release, detach);
 }
 
 /* Synthesize a PSG square wave or noise burst for one note into a
@@ -1108,9 +1177,8 @@ static void seq_note_start_mod(SeqTrack *track, SeqNote *voice, u32 durationTick
     voice->modGen = track->modGen;
     voice->modPitch = 0;
     voice->modPan = 0;
-    voice->modVolMul = 1.0f;
     voice->modVolDb = 0;
-    voice->appliedVolMul = 1.0f;
+    voice->appliedVolDb = 0;
     voice->appliedModPan = 0;
     voice->sweepPitch = track->sweepPitch;
     voice->sweepCnt = 0;
@@ -1136,7 +1204,7 @@ static void seq_note_start_mod(SeqTrack *track, SeqNote *voice, u32 durationTick
  * applies them. Manual sweeps count in seq_advance instead. */
 static void seq_mod_step(SeqTrack *track, SeqNote *note) {
     bool modulating;
-    if (note->modGen != track->modGen) {
+    if (!note->releasing && note->modGen != track->modGen) {
         /* Mid-note parameter change: re-copy the values only —
          * the phase and delay counter keep running (FSS UpdateMod). */
         note->modDepth = track->modDepth;
@@ -1153,7 +1221,6 @@ static void seq_mod_step(SeqTrack *track, SeqNote *note) {
     }
     note->modPitch = 0;
     note->modPan = 0;
-    note->modVolMul = 1.0f;
     note->modVolDb = 0;
     if (modulating) {
         int param = seq_cnv_sine(note->modCounter >> 8) * (int)note->modRange * (int)note->modDepth;
@@ -1168,7 +1235,6 @@ static void seq_mod_step(SeqTrack *track, SeqNote *note) {
         case 0: note->modPitch = (param * 60) >> 14; break;
         case 1:
             note->modVolDb = param >> 8;
-            note->modVolMul = powf(10.0f, (float)note->modVolDb / 200.0f);
             break;
         case 2: note->modPan = param >> 8; break;
         default: break;
@@ -1187,7 +1253,7 @@ static void seq_update_track_pitch(SeqTrack *track) {
     int pitch = seq_track_pitch(track);
     for (unsigned i = 0; i < SEQ_TRACK_NOTES; ++i) {
         SeqNote *note = &track->notes[i];
-        if (note->active && note->wave && note->sampled) {
+        if (note->active && note->wave && note->enveloped && !note->releasing) {
             int total = note->samplePitch + pitch + note->modPitch + note->sweepOffset;
             note->dynPitch = total;
             NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(total));
@@ -1220,9 +1286,48 @@ static int seq_synth_sweep_offset(int total, u32 len, BOOL manual, int drvTick,
     return (int)((s64)total * (s64)(len - cnt) / (s64)len);
 }
 
+static const s8 s_dutyTbl[8][8] = { /* FSS wavedutytbl, as +/-1 */
+    {-1, -1, -1, -1, -1, -1, -1, 1}, {-1, -1, -1, -1, -1, -1, 1, 1},
+    {-1, -1, -1, -1, -1, 1, 1, 1},    {-1, -1, -1, -1, 1, 1, 1, 1},
+    {-1, -1, -1, 1, 1, 1, 1, 1},    {-1, -1, 1, 1, 1, 1, 1, 1},
+    {-1, 1, 1, 1, 1, 1, 1, 1},    {-1, -1, -1, -1, -1, -1, -1, -1},
+};
+
+/* Render one period of the oscillator. A long note loops this buffer
+ * while its envelope and pitch are advanced by the sequence clock. */
+static int seq_synth_loop(const SeqWave *wave, int key, int *rate, int *loopStart) {
+    float frequency = 440.0f * ((float)seq_timer_clock() / 16777216.0f) *
+                      powf(2.0f, (float)(key - 69) / 12.0f);
+    const int stepsPerCycle = 8;
+    *loopStart = 0;
+    if (wave->kind == 1) {
+        const int samplesPerStep = 8;
+        int duty = wave->duty & 7;
+        *rate = (int)(frequency * stepsPerCycle * samplesPerStep + 0.5f);
+        for (int i = 0; i < stepsPerCycle * samplesPerStep; ++i)
+            s_synthBuf[i] = (s16)(s_dutyTbl[duty][i / samplesPerStep] * 32767);
+        return stepsPerCycle * samplesPerStep;
+    }
+
+    /* The 15-bit noise generator returns to its seed after 32767
+     * steps. Keep the initial zero outside the repeating period. */
+    *rate = (int)(frequency * stepsPerCycle + 0.5f);
+    *loopStart = 1;
+    s_synthBuf[0] = 0;
+    u32 lfsr = 0x7fffu;
+    int sample = *loopStart;
+    do {
+        s_synthBuf[sample++] = (lfsr & 1u) ? -32767 : 32767;
+        lfsr = (lfsr >> 1) ^ ((lfsr & 1u) ? 0x6000u : 0);
+    } while (lfsr != 0x7fffu);
+    return sample;
+}
+
 static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSeconds,
                           int sweepTotal, u32 sweepLen, BOOL sweepManual,
                           float seqTickSeconds, float *releaseSeconds) {
+    if (noteSeconds <= 0.0f || noteSeconds >= (float)SEQ_SYNTH_MAX_SAMPLES / SEQ_SYNTH_RATE)
+        return 0;
     /* SOUND_FREQ(440*8) is a timer of 2^24 / 3520 ticks, but the DS
      * timer counts at 16756991 Hz, so key 69 really sounds 2.09 cents
      * under 440 Hz. With the DS clock on, the synth follows it like
@@ -1254,12 +1359,6 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
      * 33-120, median 74) a median 6.81x too fast, range
      * 0.48x-72.7x (round-4 census) — and the square's edges were
      * never stepped at all. */
-    static const s8 s_dutyTbl[8][8] = { /* FSS wavedutytbl, as +/-1 */
-        {-1, -1, -1, -1, -1, -1, -1, 1}, {-1, -1, -1, -1, -1, -1, 1, 1},
-        {-1, -1, -1, -1, -1, 1, 1, 1},    {-1, -1, -1, -1, 1, 1, 1, 1},
-        {-1, -1, -1, 1, 1, 1, 1, 1},    {-1, -1, 1, 1, 1, 1, 1, 1},
-        {-1, 1, 1, 1, 1, 1, 1, 1},    {-1, -1, -1, -1, -1, -1, -1, -1},
-    };
     float stepRate = 8.0f * freq;
     int stepTick = -1; /* driver tick stepRate was last computed for */
     float stepAcc = 0.0f;
@@ -1273,12 +1372,12 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
         u32 k;
         for (k = 0; k < gateTicks; ++k) seq_env_step(&probe);
         if (probe.amp > -SEQ_ENV_AMP_RANGE && probe.relRate > 0.0f) {
-            relTicks = (u32)((probe.amp + SEQ_ENV_AMP_RANGE) / probe.relRate) + 1;
+            relTicks = (u32)((probe.amp + SEQ_ENV_AMP_RANGE + probe.relRate - 1) / probe.relRate);
         }
     }
     *releaseSeconds = (float)relTicks * SEQ_ENV_TICK_SECONDS;
     samples = (u32)((noteSeconds + *releaseSeconds) * (float)SEQ_SYNTH_RATE);
-    if (samples > SEQ_SYNTH_MAX_SAMPLES) samples = SEQ_SYNTH_MAX_SAMPLES;
+    if (samples > SEQ_SYNTH_MAX_SAMPLES) return 0;
     if (samples == 0) return 0;
     /* The envelope only moves once per driver tick, so its gain (a
      * powf) is computed per tick, not per sample: a long note was
@@ -1330,6 +1429,11 @@ static u32 seq_synth_note(const SeqWave *wave, int note, int pitch, float noteSe
     return samples;
 }
 
+static int seq_note_key(const SeqTrack *track, int note) {
+    int key = note + track->transpose;
+    return key < 0 ? 0 : key > 127 ? 127 : key;
+}
+
 static bool seq_continue_tied_note(SeqSlot *slot, int trackIdx, int note, int velocity,
                                    u32 duration) {
     SeqTrack *track = &slot->tracks[trackIdx];
@@ -1340,7 +1444,7 @@ static bool seq_continue_tied_note(SeqSlot *slot, int trackIdx, int note, int ve
             seq_note_off(slot, trackIdx, i);
             continue;
         }
-        int key = note + track->transpose;
+        int key = seq_note_key(track, note);
         voice->samplePitch += (key - voice->key) * 64;
         voice->key = key;
         voice->note = (u8)note;
@@ -1366,7 +1470,7 @@ static bool seq_continue_tied_note(SeqSlot *slot, int trackIdx, int note, int ve
 static void seq_set_tie(SeqSlot *slot, int trackIdx, bool enabled) {
     /* Nitro releases current notes at either TIE command. The next note
      * starts the new held voice when the command enables ties. */
-    for (int i = 0; i < SEQ_TRACK_NOTES; ++i) seq_note_off(slot, trackIdx, i);
+    seq_release_track_notes(slot, trackIdx, -1, true);
     slot->tracks[trackIdx].tie = enabled;
 }
 
@@ -1411,22 +1515,26 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     int synthBasePitch = 0;
     u32 endTick;
     float releaseSeconds = 0.0f;
+    bool liveEnvelope = true;
 
     if (track->muted) return;
-    /* Volume-0 gate, mirroring the mute path: a track faded fully to
-     * 0 (the ISS movement/proximity gate via SetTrackVolume, or an
-     * authored 0xC1 volume of 0) is silent by design, so its notes
-     * must not resolve waves, consume voices, inflate noteCount, or
-     * count as drops. They are accounted separately in gatedNotes.
-     * Only an exact 0 gates: during a partial fade (volume 1..127)
-     * notes still sound at the faded volume, as on the original.
-     * Placed before the tie continuation so a tied gated note cannot
-     * re-enter through seq_continue_tied_note either. */
-    if (track->volume == 0) {
-        ++slot->gatedNotes;
+    /* A zero-volume note can become audible in mid-note when the game
+     * fades in an area or proximity music layer. */
+    if (track->tie && seq_continue_tied_note(slot, trackIdx, note, velocity, duration)) return;
+    int key = seq_note_key(track, note);
+    const char *reason;
+    if (!seq_resolve_wave(slot, track->program, key, &wave, &reason)) {
+        if (!reason) {
+            ++slot->unmappedNotes;
+            return;
+        }
+        if (!slot->missingWave)
+            Log_Line("AUDIO", "seq=%d missing wave: %s, bank=%d program=%d key=%d track=%d",
+                     slot->seqNo, reason, slot->bankNo, track->program, key, trackIdx);
+        slot->missingWave++;
+        slot->droppedNotes++;
         return;
     }
-    if (track->tie && seq_continue_tied_note(slot, trackIdx, note, velocity, duration)) return;
     /* No same-pitch retrigger cut: the driver allocates a fresh
      * channel for the new note and leaves the earlier note —
      * gated or releasing — completely untouched, so repeated
@@ -1457,11 +1565,6 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
             freeIdx = reuseIdx;
         }
     }
-    if (!seq_resolve_wave(slot->bankNo, track->program, note, &wave)) {
-        slot->missingWave++;
-        slot->droppedNotes++;
-        return;
-    }
     /* Track ADSR opcodes (0xD0-0xD3) override the instrument's
      * envelope, for sampled and synthesized notes alike. */
     seq_synth_apply_overrides(&wave, track);
@@ -1469,7 +1572,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     pan = seq_note_pan(track, wave.pan);
     endTick = slot->tick + duration;
     if (wave.kind == 0) {
-        samplePitch = ((int)note - (int)wave.defNote + track->transpose) * 64;
+        samplePitch = (key - (int)wave.defNote) * 64;
         speed = seq_sample_speed(samplePitch + seq_track_pitch(track));
         format = (NNSSndWaveFormat)wave.format;
         data = wave.data;
@@ -1477,12 +1580,6 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         loopStart = (int)wave.loopStart;
         samples = (int)wave.samples;
         rate = wave.rate;
-        /* The release tail's sequence-tick backstop: a full-range
-         * fall at this byte's rate is the longest the driver's
-         * release can run from any level; the envelope step frees
-         * the voice at the true silence point, which is earlier
-         * whenever the gate ended below full level. */
-        releaseSeconds = SEQ_ENV_TICK_SECONDS * (float)s_envFallCycles[wave.release & 127];
     } else {
         /* PSG and noise bake the envelope into the generated buffer.
          * Round 5: the note-on sweep glide is baked too (it is fully
@@ -1495,27 +1592,27 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         u32 sweepLen;
         BOOL sweepManual;
         float seqTickSeconds = slot->tempo > 0 ? 1.0f / ((float)slot->tempo * 0.8f) : 0.0f;
-        seq_synth_sweep_preview(track, note + track->transpose, duration,
+        seq_synth_sweep_preview(track, key, duration,
                                 &sweepTotal, &sweepLen, &sweepManual);
         releaseSeconds = 0.0f;
-        u32 synthSamples = seq_synth_note(&wave, note, pitch, noteSeconds, sweepTotal,
+        u32 synthSamples = track->tie ? 0 : seq_synth_note(&wave, key, seq_track_pitch(track), noteSeconds, sweepTotal,
                                           sweepLen, sweepManual, seqTickSeconds,
                                           &releaseSeconds);
         synthBasePitch = pitch;
-        if (synthSamples == 0) {
-            slot->synthesisFailed++;
-            slot->droppedNotes++;
-            return;
-        }
-        endTick = slot->tick + duration +
-                  (u32)(releaseSeconds * (float)slot->tempo * 0.8f);
         format = NNS_SND_WAVE_FORMAT_PCM16;
         data = s_synthBuf;
-        loop = FALSE;
-        loopStart = 0;
-        samples = (int)synthSamples;
-        rate = SEQ_SYNTH_RATE;
-        speed = 0x8000;
+        if (synthSamples) {
+            liveEnvelope = false;
+            loop = FALSE;
+            loopStart = 0;
+            samples = (int)synthSamples;
+            rate = SEQ_SYNTH_RATE;
+            speed = 0x8000;
+        } else {
+            loop = TRUE;
+            samples = seq_synth_loop(&wave, key, &rate, &loopStart);
+            speed = seq_sample_speed(seq_track_pitch(track));
+        }
     }
     ++slot->noteCount;
     if (wave.kind == 2) ++slot->noiseNotes;
@@ -1524,13 +1621,14 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     *voice = (SeqNote){
         .dsCh = -1, .note = (u8)note, .velocity = (u8)velocity, .instrumentPan = wave.pan,
         .endTick = endTick, .samplePitch = samplePitch, .synthBasePitch = synthBasePitch,
-        .key = note + track->transpose,
-        .sampled = wave.kind == 0, .held = track->tie && wave.kind == 0,
+        .key = key,
+        .naturalEnd = duration == 0,
+        .held = track->tie && liveEnvelope,
         .attack = wave.attack, .decay = wave.decay, .sustain = wave.sustain,
         .release = wave.release,
         .releaseSeconds = releaseSeconds,
         .releaseEndTick = endTick + (u32)(releaseSeconds * (float)slot->tempo * 0.8f),
-        .enveloped = wave.kind == 0,
+        .enveloped = liveEnvelope,
     };
     if (voice->enveloped) {
         seq_env_init(&voice->env, wave.attack, wave.decay, wave.sustain, wave.release);
@@ -1538,14 +1636,14 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     }
     /* LFO/portamento note-on setup (all note kinds, as in the
      * driver — the track's portaKey advances even for synth notes;
-     * only sampled voices sound the terms). The channel starts at
+     * voices with live envelopes apply the sweep to playback speed). The channel starts at
      * the sweep's initial offset, not the bare key. If the channel
      * allocation below fails, portaKey is restored: in the driver
      * a note that never gets a channel never becomes the glide
      * origin. */
     int prevPortaKey = track->portaKey;
     seq_note_start_mod(track, voice, duration);
-    if (voice->sampled) {
+    if (voice->enveloped) {
         int total = samplePitch + seq_track_pitch(track) + voice->sweepOffset;
         speed = seq_sample_speed(total);
         voice->dynPitch = total;
@@ -1578,6 +1676,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     }
     voice->active = TRUE;
     voice->wave = waveOut;
+    voice->channelVolume = finalVol;
     /* Start from the envelope's first gain rather than the full
      * channel volume Start just set, so a slow attack does not blip
      * at full volume until the first envelope step. */
@@ -1724,8 +1823,9 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
                 track->pos += 2 + adv;
             }
             seq_note_on(slot, trackIdx, note, vel, dur);
-            if (!track->noteWait || !dur) continue;
-            track->wait = dur;
+            if (!track->noteWait) continue;
+            track->waitForNotes = dur == 0;
+            track->wait = dur ? dur : 1;
             return;
         }
         if (op == 0x80) {
@@ -1986,7 +2086,8 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
     }
     if (!track->active) {
         for (int i = 0; i < SEQ_TRACK_NOTES; ++i) {
-            if (track->notes[i].held) seq_note_off(slot, trackIdx, i);
+            if (track->notes[i].held || track->notes[i].naturalEnd)
+                seq_release_note(slot, trackIdx, i, -1, true);
         }
     }
 }
@@ -2005,12 +2106,15 @@ static BOOL seq_slot_has_tracks(SeqSlot *slot) {
 static void seq_log_finish(SeqSlot *slot) {
     if (slot->finishLogged) return;
     slot->finishLogged = TRUE;
-    Log_Line("AUDIO", "SeqPlayer seq=%d finished: %lu notes, %lu dropped, gated=%lu, %lu ticks",
+    Log_Line("AUDIO", "SeqPlayer seq=%d finished: %lu notes, %lu dropped, %lu ticks",
              slot->seqNo, (unsigned long)slot->noteCount, (unsigned long)slot->droppedNotes,
-             (unsigned long)slot->gatedNotes, (unsigned long)slot->tick);
+             (unsigned long)slot->tick);
+    if (slot->unmappedNotes)
+        Log_Line("AUDIO", "SeqPlayer seq=%d skipped %u notes with no instrument in its bank",
+                 slot->seqNo, slot->unmappedNotes);
     if (slot->droppedNotes)
-        Log_Line("AUDIO", "SeqPlayer seq=%d drop reasons: wave=%u synth=%u channels=%u queue=%u",
-                 slot->seqNo, slot->missingWave, slot->synthesisFailed, slot->channelUnavailable, slot->queueFailed);
+        Log_Line("AUDIO", "SeqPlayer seq=%d drop reasons: wave=%u channels=%u queue=%u",
+                 slot->seqNo, slot->missingWave, slot->channelUnavailable, slot->queueFailed);
     if (slot->calcOps || slot->noiseNotes || slot->psgNotes)
         Log_Line("AUDIO", "SeqPlayer seq=%d sfx detail: calcOps=%lu noise=%lu psg=%lu",
                  slot->seqNo, (unsigned long)slot->calcOps, (unsigned long)slot->noiseNotes,
@@ -2027,6 +2131,7 @@ static void seq_finish_slot(int idx) {
     if (slot->handle && slot->handle->player == (struct NNSSndSeqPlayer *)slot) slot->handle->player = NULL;
     seq_log_finish(slot);
     free(slot->seqData);
+    seq_release_assets(slot);
     memset(slot, 0, sizeof *slot);
 }
 
@@ -2077,6 +2182,32 @@ static void seq_begin_drain(int idx) {
     }
 }
 
+static void seq_finish_note_gate(SeqSlot *slot, int t, int n) {
+    SeqNote *note = &slot->tracks[t].notes[n];
+    if (!note->releasing && (note->enveloped || note->releaseSeconds > 0.0f)) {
+        /* Gate end: enter the release phase. PSG and noise
+         * already have this decay in their PCM buffer. The voice
+         * keeps sounding (and keeps its channel, like
+         * the real player) until the tail ends. The
+         * envelope step picks the phase up from the
+         * releasing flag and falls from the current
+         * level, as the driver does. */
+        note->releasing = TRUE;
+        note->endTick = note->releaseEndTick;
+        seq_lower_note_priority(slot, t, n);
+    } else {
+        seq_note_off(slot, t, n);
+    }
+}
+
+static bool seq_track_has_playing_notes(const SeqTrack *track) {
+    for (int n = 0; n < SEQ_TRACK_NOTES; ++n) {
+        const SeqNote *note = &track->notes[n];
+        if (note->active && !note->detached && NNS_SndWaveOutIsPlaying(note->wave)) return true;
+    }
+    return false;
+}
+
 static void seq_advance(SeqSlot *slot, float ticks) {
     int t, n;
     u32 whole;
@@ -2094,7 +2225,8 @@ static void seq_advance(SeqSlot *slot, float ticks) {
             if (track->active && track->wait < step) step = track->wait;
             for (n = 0; n < SEQ_TRACK_NOTES; ++n) {
                 SeqNote *note = &track->notes[n];
-                if (note->active && !note->held) {
+                if (note->active && !note->detached && !note->held && !note->naturalEnd &&
+                    !(seq_note_live_envelope(note) && note->releasing)) {
                     u32 remaining = note->endTick > slot->tick ? note->endTick - slot->tick : 0;
                     if (remaining < step) step = remaining;
                 }
@@ -2113,35 +2245,26 @@ static void seq_advance(SeqSlot *slot, float ticks) {
                     u32 next = note->sweepCnt + step;
                     note->sweepCnt = next > note->sweepLen ? note->sweepLen : next;
                 }
-                if (!note->active || note->held || slot->tick < note->endTick) continue;
-                if (note->enveloped && !note->releasing && note->releaseSeconds > 0.0f) {
-                    /* Gate end: enter the release phase. The voice
-                     * keeps sounding (and keeps its channel, like
-                     * the real player) until the tail ends. The
-                     * envelope step picks the phase up from the
-                     * releasing flag and falls from the current
-                     * level, as the driver does. */
-                    note->releasing = TRUE;
-                    note->endTick = note->releaseEndTick;
-                    /* The driver drops a released channel's priority
-                     * to 1 (FSS Chn_Release), making tails the first
-                     * steal victims. Mirror it on the channel record
-                     * (same ownership check as seq_note_off). */
-                    if (note->dsCh >= 0 && note->dsCh < SEQ_VOICE_SLOTS &&
-                        s_channels[note->dsCh].inUse &&
-                        s_channels[note->dsCh].slot == (int)(slot - s_slots) &&
-                        s_channels[note->dsCh].noteIdx == n &&
-                        s_channels[note->dsCh].track == t)
-                        s_channels[note->dsCh].priority = 1;
-                } else {
-                    seq_note_off(slot, t, n);
+                if (note->active && note->naturalEnd) {
+                    if (!NNS_SndWaveOutIsPlaying(note->wave)) seq_note_off(slot, t, n);
+                    continue;
                 }
+                if (!note->active || note->detached || note->held || slot->tick < note->endTick ||
+                    (seq_note_live_envelope(note) && note->releasing)) continue;
+                seq_finish_note_gate(slot, t, n);
             }
         }
         for (t = 0; t < SEQ_TRACKS; ++t) {
             SeqTrack *track = &slot->tracks[t];
             if (!track->active) continue;
             track->wait -= step;
+            if (track->wait) continue;
+            if (track->waitForNotes) {
+                /* A length of zero waits for every sounding voice on this track.
+                 * Recheck on the next sequence tick, including after a steal. */
+                track->waitForNotes = seq_track_has_playing_notes(track);
+                if (track->waitForNotes) track->wait = 1;
+            }
             if (!track->wait) seq_process_events(slot, t);
         }
     }
@@ -2187,16 +2310,13 @@ static void seq_start_fade(SeqSlot *slot, int target, int frames, BOOL stopAtEnd
     slot->stopAtFadeEnd = stopAtEnd;
 }
 
-/* Advance every sampled note's driver envelope by dt wall-clock
+/* Advance the live envelopes by dt wall-clock
  * seconds, in whole driver ticks (~5.21 ms), and re-apply its
  * channel volume when the gain moved. Runs on the audio thread
  * (the ~5 ms polls), so the envelope is paced by the audio clock
  * alone, never by rendered frames. A note whose release reaches
- * the driver's silence floor is freed here, at the exact tick —
- * releaseEndTick in seq_advance is only the backstop. Synth
- * notes skip the envelope work (theirs is baked into the
- * generated buffer) but still step their LFO here so their pitch
- * can follow the track (round 5). */
+ * the silence floor is freed here. Pre-rendered synth notes
+ * normally only update their pitch, pan and volume modulation. */
 static void seq_envelope_step(SeqSlot *slot, float dt) {
     int t, n;
     if (dt <= 0.0f) return;
@@ -2204,68 +2324,37 @@ static void seq_envelope_step(SeqSlot *slot, float dt) {
         SeqTrack *track = &slot->tracks[t];
         for (n = 0; n < SEQ_TRACK_NOTES; ++n) {
             SeqNote *note = &track->notes[n];
-            float gain;
             if (!note->active || !note->wave) continue;
-            if (!note->enveloped) {
-                /* Round 5: a synth voice's envelope is baked into its
-                 * buffer, but its pitch is live like a sampled
-                 * note's. Step the LFO on the driver tick and follow
-                 * post-note-on pitch changes (bend, bend range,
-                 * transpose, pitch LFO) as a playback-rate delta
-                 * from the bake's pitch term. The sweep is NOT
-                 * applied here — it was rendered into the bake.
-                 * (The type-1 volume LFO term stays unapplied for
-                 * synth voices, as before; volume and pan commands
-                 * already reach them via seq_update_volume /
-                 * seq_update_track_pan.) */
-                note->envTickAcc += dt;
-                while (note->envTickAcc >= SEQ_ENV_TICK_SECONDS) {
-                    note->envTickAcc -= SEQ_ENV_TICK_SECONDS;
-                    seq_mod_step(track, note);
-                }
-                {
-                    int delta = track->transpose * 64 + seq_track_pitch(track) +
-                                note->modPitch - note->synthBasePitch;
-                    if (delta != note->dynPitch) {
-                        note->dynPitch = delta;
-                        NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(delta));
-                    }
-                }
-                continue;
-            }
-            if (note->releasing && note->env.phase != SEQ_ENV_RELEASE)
-                note->env.phase = SEQ_ENV_RELEASE;
+            bool liveEnvelope = seq_note_live_envelope(note);
+            if (liveEnvelope && note->releasing) note->env.phase = SEQ_ENV_RELEASE;
             note->envTickAcc += dt;
             while (note->envTickAcc >= SEQ_ENV_TICK_SECONDS) {
                 note->envTickAcc -= SEQ_ENV_TICK_SECONDS;
-                seq_env_step(&note->env);
-                if (note->env.phase == SEQ_ENV_RELEASE &&
-                    note->env.amp <= -SEQ_ENV_AMP_RANGE) {
-                    seq_note_off(slot, t, n);
-                    break;
+                if (liveEnvelope) {
+                    seq_env_step(&note->env);
+                    if (note->env.phase == SEQ_ENV_RELEASE && note->env.amp <= -SEQ_ENV_AMP_RANGE) {
+                        seq_note_off(slot, t, n);
+                        break;
+                    }
                 }
                 seq_mod_step(track, note);
             }
             if (!note->active) continue;
-            gain = seq_env_gain(note->env.amp);
-            if (gain != note->envLevel || note->modVolMul != note->appliedVolMul) {
-                note->envLevel = gain;
+            if ((liveEnvelope && note->env.amp != note->appliedEnvAmp) || note->modVolDb != note->appliedVolDb) {
+                if (liveEnvelope) note->envLevel = seq_env_gain((float)note->env.amp);
                 seq_apply_note_volume(slot, track, note);
             }
-            /* The LFO pitch term, the glide and the LFO pan term
-             * ride the same audio-clock ticks as the envelope. */
-            {
-                int total = note->samplePitch + seq_track_pitch(track) + note->modPitch +
-                            note->sweepOffset;
-                if (total != note->dynPitch) {
-                    note->dynPitch = total;
-                    NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(total));
-                }
-                if (note->modType == 2 && note->modPan != note->appliedModPan) {
-                    note->appliedModPan = note->modPan;
-                    WaveOut_SetPan(note->wave,
-                                   seq_note_pan(track, note->instrumentPan) + note->modPan);
-                }
+            /* Pre-rendered synth buffers include the note-on pitch and sweep. */
+            int pitch = seq_track_pitch(track) + note->modPitch;
+            if (note->enveloped) pitch += note->samplePitch + note->sweepOffset;
+            else pitch += track->transpose * 64 - note->synthBasePitch;
+            if (pitch != note->dynPitch) {
+                note->dynPitch = pitch;
+                NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(pitch));
+            }
+            if (note->modPan != note->appliedModPan) {
+                note->appliedModPan = note->modPan;
+                WaveOut_SetPan(note->wave, seq_note_pan(track, note->instrumentPan) + note->modPan);
             }
         }
     }
@@ -2316,9 +2405,9 @@ static bool seq_run(float dt, u64 now) {
             SeqSlot *slot = &s_slots[i];
             float ticks;
             if (!slot->inUse) continue;
+            seq_envelope_step(slot, chunk);
             if (slot->paused) continue;
             playing = true;
-            seq_envelope_step(slot, chunk);
             ticks = chunk * (float)slot->tempo * SEQ_TICKS_PER_TEMPO_SECOND * ((float)slot->tempoRatio / 256.0f);
             seq_advance(slot, ticks);
             if (slot->inUse && !seq_slot_has_tracks(slot)) seq_begin_drain(i);
@@ -2450,9 +2539,9 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
         }
         seq_finish_slot(lowest);
     }
-    if (!NNS_SndArcLoadSeqEx(seqNo,
-                             NNS_SND_ARC_LOAD_SEQ | NNS_SND_ARC_LOAD_BANK | NNS_SND_ARC_LOAD_WAVE,
-                             s_heap)) {
+    const NNSSndArcBankInfo *bank = SndArc_GetBankInfo(bankNo);
+    if (!bank || !NNS_SndArcLoadSeqEx(seqNo, NNS_SND_ARC_LOAD_SEQ, s_heap) ||
+        !SndArc_LoadBank(bankNo, NNS_SND_ARC_LOAD_BANK | NNS_SND_ARC_LOAD_WAVE, s_heap)) {
         Log_Line("BTLSE", "startfail seq=%d reason=loadfail", seqNo);
         LightLock_Unlock(&s_seqLock);
         return FALSE;
@@ -2464,8 +2553,9 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
         return FALSE;
     }
     dataOff = seq_rd32(seqBytes + 0x18);
-    fileSize = SndArc_GetFileSize(info->fileId);
-    if (dataOff >= fileSize) {
+    /* The game can supply a different SSEQ in memory for the Musical. */
+    fileSize = seq_rd32(seqBytes + 8);
+    if (dataOff < 0x1c || dataOff >= fileSize) {
         Log_Line("BTLSE", "startfail seq=%d reason=badoffset off=%lu size=%lu", seqNo, (unsigned long)dataOff,
                  (unsigned long)fileSize);
         LightLock_Unlock(&s_seqLock);
@@ -2498,6 +2588,11 @@ BOOL NNS_SndArcPlayerStartSeqEx(NNSSndHandle *handle, int playerNo, int bankNo, 
     slot->playerNo = playerNo;
     slot->seqNo = seqNo;
     slot->bankNo = bankNo;
+    slot->assets[0].data = NNS_SndArcGetFileAddress(bank->fileId);
+    for (unsigned arc = 0; arc < NNS_SND_ARC_BANK_TO_WAVEARC_NUM; ++arc) {
+        u32 fileId = SndArc_GetWaveArcFileId(bank->waveArcNo[arc]);
+        slot->assets[1 + arc].data = NNS_SndArcGetFileAddress(fileId);
+    }
     slot->playerPrio = playerPrio;
     slot->channelPrio = (int)info->param.channelPrio;
     slot->seqData = copy;
@@ -2597,7 +2692,12 @@ void NNS_SndPlayerPause(NNSSndHandle *handle, BOOL flag) {
     SeqSlot *slot;
     LightLock_Lock(&s_seqLock);
     slot = seq_slot_from_handle(handle);
-    if (slot) slot->paused = flag ? TRUE : FALSE;
+    if (slot) {
+        if (flag && !slot->paused) {
+            for (int t = 0; t < SEQ_TRACKS; ++t) seq_release_track_notes(slot, t, 127, true);
+        }
+        slot->paused = flag ? TRUE : FALSE;
+    }
     LightLock_Unlock(&s_seqLock);
 }
 
@@ -2681,29 +2781,23 @@ void NNS_SndPlayerSetChannelPriority(NNSSndHandle *handle, int prio) {
     LightLock_Unlock(&s_seqLock);
 }
 
-void NNS_SndPlayerSetTrackMute(NNSSndHandle *handle, u16 trackBitMask, BOOL flag) {
-    SeqSlot *slot;
-    int t, n;
+void NNS_SndPlayerSetTrackMuteEx(NNSSndHandle *handle, u16 trackBitMask, NNSSndSeqMute muteType) {
     LightLock_Lock(&s_seqLock);
-    slot = seq_slot_from_handle(handle);
-    if (!slot) {
-        LightLock_Unlock(&s_seqLock);
-        return;
-    }
-    for (t = 0; t < SEQ_TRACKS; ++t) {
-        if (!(trackBitMask & (1u << t))) continue;
-        slot->tracks[t].muted = flag ? TRUE : FALSE;
-        if (flag) {
-            for (n = 0; n < SEQ_TRACK_NOTES; ++n) seq_note_off(slot, t, n);
+    SeqSlot *slot = seq_slot_from_handle(handle);
+    if (slot && muteType >= NNS_SND_SEQ_MUTE_OFF && muteType <= NNS_SND_SEQ_MUTE_STOP) {
+        for (int t = 0; t < SEQ_TRACKS; ++t) {
+            if (!(trackBitMask & (1u << t))) continue;
+            slot->tracks[t].muted = muteType != NNS_SND_SEQ_MUTE_OFF;
+            if (muteType == NNS_SND_SEQ_MUTE_RELEASE || muteType == NNS_SND_SEQ_MUTE_STOP)
+                seq_release_track_notes(slot, t, muteType == NNS_SND_SEQ_MUTE_STOP ? 127 : -1,
+                                        muteType == NNS_SND_SEQ_MUTE_STOP);
         }
     }
     LightLock_Unlock(&s_seqLock);
 }
 
-/* No lock here: SetTrackMute takes it. */
-void NNS_SndPlayerSetTrackMuteEx(NNSSndHandle *handle, u16 trackBitMask, NNSSndSeqMute muteType) {
-    /* Mute types other than plain mute are treated as mute/unmute. */
-    NNS_SndPlayerSetTrackMute(handle, trackBitMask, muteType != 0);
+void NNS_SndPlayerSetTrackMute(NNSSndHandle *handle, u16 trackBitMask, BOOL flag) {
+    NNS_SndPlayerSetTrackMuteEx(handle, trackBitMask, flag ? NNS_SND_SEQ_MUTE_STOP : NNS_SND_SEQ_MUTE_OFF);
 }
 
 void NNS_SndPlayerSetTrackVolume(NNSSndHandle *handle, u16 trackBitMask, int volume) {
