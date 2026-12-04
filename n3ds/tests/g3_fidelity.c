@@ -1375,6 +1375,36 @@ static uint32_t test_texel(const void *source, unsigned x, unsigned y) {
     return *(const uint32_t *)source;
 }
 
+/* Alternating polygon IDs force one batch per triangle. A single ID
+ * fills the vertex buffer while using only one batch per picture. */
+static bool check_mid_capacity(unsigned triangles, bool alternateIds, bool expectMid) {
+    PicaVertex vertices[3] = {0};
+    if (!PbW2_PicaBegin(0)) return false;
+    for (unsigned picture = 0; picture < 2; ++picture) {
+        for (unsigned i = 0; i < triangles; ++i) {
+            unsigned id = alternateIds ? 1 + (i & 1) : 1;
+            if (!PbW2_PicaTriangle(vertices, -1, PICA_ALPHA_VISIBLE, false, id, true)) return false;
+        }
+        if (picture == 0 && PbW2_PicaFinishMid(true) != expectMid) return false;
+    }
+    return true;
+}
+
+static bool check_texture_tag_collision(void) {
+    uint32_t color = 0xff0000ff;
+    PicaTexture a = { .width = 8, .height = 8, .source = &color, .texel = test_texel };
+    PicaTexture b = a;
+    /* Swapping these two fields preserves their XOR in key_tag. */
+    a.key.param = b.key.palette = 1;
+    a.key.palette = b.key.param = 2;
+    PbW2_PicaInvalidate();
+    if (!PbW2_PicaBegin(0)) return false;
+    int first = PbW2_PicaUpload(&a);
+    int second = PbW2_PicaUpload(&b);
+    return first >= 0 && second >= 0 && first != second &&
+           PbW2_PicaUpload(&a) == first && PbW2_PicaUpload(&b) == second;
+}
+
 static int s_evictStep;
 static unsigned s_evictInfo[3];
 static bool check_pica_storage_eviction(void) {
@@ -3367,6 +3397,11 @@ int main(void) {
             if (!ok) fprintf(f, " (step %d; slot %u alpha %u allocs +%u)", s_evictStep, s_evictInfo[0], s_evictInfo[1], s_evictInfo[2]);
             fprintf(f, "\n");
         }
+        fprintf(f, "Colliding texture keys %s\n", check_texture_tag_collision() ? "PASS" : "FAIL");
+        fprintf(f, "FPS60 reserves real frame batches %s\n",
+                check_mid_capacity(512, true, true) && check_mid_capacity(513, true, false) ? "PASS" : "FAIL");
+        fprintf(f, "FPS60 reserves real frame vertices %s\n",
+                check_mid_capacity(4096, false, true) && check_mid_capacity(4097, false, false) ? "PASS" : "FAIL");
         fprintf(f, "Pinned native frame %s\n", check_pinned_native_frame() ? "PASS" : "FAIL");
         fprintf(f, "Clipped OBJ priority %s\n", check_clipped_objs() ? "PASS" : "FAIL");
         fprintf(f, "Clipped tile rows and flips %s\n", check_obj_tile_rows() ? "PASS" : "FAIL");

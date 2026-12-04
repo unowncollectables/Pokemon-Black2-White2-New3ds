@@ -107,6 +107,10 @@ static struct {
  * content hashes), so collisions are rare and always resolved by
  * the memcmp -- the tag never decides a hit, only a miss. */
 static u32 s_textureTag[PICA_TEXTURE_SLOTS];
+/* The high byte of the tag selects a likely resident slot. An eviction
+ * may leave a stale hint, so both lookup paths check the resident key. */
+static u16 s_textureHint[256];
+static unsigned s_textureScanHits;
 static u32 key_tag(const PicaTextureKey *key) {
     u32 tag = key->param ^ key->palette ^ key->banks;
     for (unsigned i = 0; i < 7; ++i) tag ^= key->revision[i];
@@ -554,16 +558,17 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
     return true;
 }
 
-void PbW2_PicaMarkMid(void) {
-    s_midMarked = true;
-    s_midBatches = s_batchCount;
-    s_pairForceNewBatch = true; /* the real picture opens its own batch */
-}
-
-void PbW2_PicaMidAbort(void) {
-    s_midMarked = false;
-    s_batchCount = s_vertexCount = 0;
-    s_pairForceNewBatch = false;
+bool PbW2_PicaFinishMid(bool complete) {
+    /* Only positions, colours and UVs differ between the two walks.
+     * The real picture needs the same number of vertices and batches. */
+    s_midMarked = complete && s_vertexCount <= VERTICES / 2 && s_batchCount <= BATCHES / 2;
+    if (s_midMarked) {
+        s_midBatches = s_batchCount;
+    } else {
+        s_batchCount = s_vertexCount = 0;
+    }
+    s_pairForceNewBatch = s_midMarked;
+    return s_midMarked;
 }
 
 static GPU_TEXTURE_WRAP_PARAM wrap(unsigned repeat, unsigned mirror) {
@@ -779,17 +784,33 @@ void PbW2_PicaSetUploadSplit(bool enabled) {
     s_uploadSplit = enabled;
 }
 
+static bool texture_matches(unsigned slot, u32 tag, const PicaTextureKey *key) {
+    return s_textureTag[slot] == tag && s_texture[slot].bytes
+        && !memcmp(&s_texture[slot].key, key, sizeof *key);
+}
+
+static unsigned find_texture(u32 tag, const PicaTextureKey *key) {
+    u16 *hint = &s_textureHint[tag >> 24];
+    if (texture_matches(*hint, tag, key)) return *hint;
+    for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
+        if (texture_matches(i, tag, key)) {
+            *hint = i;
+            ++s_textureScanHits;
+            return i;
+        }
+    }
+    return PICA_TEXTURE_SLOTS;
+}
+
 int PbW2_PicaUpload(const PicaTexture *texture) {
     unsigned width = texture->width, height = texture->height;
     if (width > 1024 || height > 1024) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SIZE);
     u32 tag = key_tag(&texture->key);
-    for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
-        if (s_texture[i].bytes && s_textureTag[i] == tag
-            && !memcmp(&s_texture[i].key, &texture->key, sizeof texture->key)) {
-            s_texture[i].frame = s_frame;
-            ++s_hits;
-            return i;
-        }
+    unsigned slot = find_texture(tag, &texture->key);
+    if (slot < PICA_TEXTURE_SLOTS) {
+        s_texture[slot].frame = s_frame;
+        ++s_hits;
+        return slot;
     }
     unsigned bytes = width * height * 4;
     if (bytes > TEXTURE_CACHE_BYTES) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SIZE);
@@ -802,18 +823,21 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
      * every remaining slot was pinned this frame, permanently thinning
      * the cache on each failure -- a ratchet that guaranteed harder
      * eviction work on every later zone entry. */
-    unsigned slot = 0;
+    slot = 0;
     while (slot < PICA_TEXTURE_SLOTS && s_texture[slot].bytes) ++slot;
     if (slot == PICA_TEXTURE_SLOTS) {
         slot = oldest_unreferenced();
         if (slot == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SLOTS);
     }
-    unsigned reclaimable = 0;
-    for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
-        if (s_texture[i].bytes && (i == slot || s_texture[i].frame != s_frame))
-            reclaimable += s_texture[i].bytes;
+    /* Only count pinned bytes if replacing the chosen slot would still
+     * put us over budget. The slot is either empty or from an older frame. */
+    if (s_cacheBytes - s_texture[slot].bytes + bytes > TEXTURE_CACHE_BYTES) {
+        unsigned pinnedBytes = 0;
+        for (unsigned i = 0; i < PICA_TEXTURE_SLOTS; ++i) {
+            if (s_texture[i].frame == s_frame) pinnedBytes += s_texture[i].bytes;
+        }
+        if (pinnedBytes + bytes > TEXTURE_CACHE_BYTES) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET);
     }
-    if (s_cacheBytes - reclaimable + bytes > TEXTURE_CACHE_BYTES) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET);
 
     C3D_Tex *tex = &s_texture[slot].texture;
     /* A victim is always fully evicted and re-initialised, never overwritten
@@ -879,6 +903,7 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     C3D_TexSetWrap(tex, wrap(mode & (1u << 16), mode & (1u << 18)), wrap(mode & (1u << 17), mode & (1u << 19)));
     s_texture[slot].key = texture->key;
     s_textureTag[slot] = tag;
+    s_textureHint[tag >> 24] = slot;
     s_texture[slot].frame = s_frame;
     s_texture[slot].bytes = bytes;
     /* A deferred texture's alpha is written by finish_uploads. */
@@ -1166,8 +1191,8 @@ static void finish_stats(uint64_t ticks, uint64_t queueTicks, uint64_t resolveTi
     }
     if (s_frame == 2 || sampleCount == 120) {
         unsigned averageUs = totalTicks * 1000000ull / ((uint64_t)sampleCount * SYSCLOCK_ARM11);
-        Log_Line("GPU", "texture cache: %u hits, %u uploads, %u invalidations, frame and readback avg %u us (%u frames)",
-                 s_hits, s_uploads, s_invalidations, averageUs, sampleCount);
+        Log_Line("GPU", "texture cache: %u hits, %u uploads, %u invalidations, frame and readback avg %u us (%u frames), %u hits via slot hint",
+                 s_hits, s_uploads, s_invalidations, averageUs, sampleCount, s_hits - s_textureScanHits);
         if (asyncCount) {
             Log_Line("GPU", "async readback: queue avg %u us, resolve avg %u us (%u frames)",
                      (unsigned)(asyncQueueTicks * 1000000ull / ((uint64_t)asyncCount * SYSCLOCK_ARM11)),

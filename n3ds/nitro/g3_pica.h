@@ -41,8 +41,8 @@ typedef enum {
  * that motivated this sat at ~2.3 MiB of the 16 MiB byte budget
  * with every one of the 256 slots live, evicting on EVERY upload.
  * The byte budget was never the binding constraint in the field;
- * the slot count was. Lookups pre-filter on a 32-bit key tag so
- * the wider linear scan stays cheap (see g3_pica.c). */
+ * the slot count was. Lookups check a slot hint first, then scan the
+ * resident tags on a miss (see g3_pica.c). */
 enum { PICA_TEXTURE_SLOTS = 1024 };
 
 enum {
@@ -105,10 +105,9 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result);
 /* 60 fps field (fps60.c): the triangles submitted since PbW2_PicaBegin
  * are the in-between picture, the ones after it the real picture. A
  * GPU-composed finish composes both into compositor sets; every other
- * finish draws only the real one. MidAbort drops the in-between
- * triangles (the walk could not complete them). */
-void PbW2_PicaMarkMid(void);
-void PbW2_PicaMidAbort(void);
+ * finish draws only the real one. Return false and discard the first
+ * walk if it was incomplete or if both pictures would not fit. */
+bool PbW2_PicaFinishMid(bool complete);
 /* Async readback (Build 24, SoulSilver's gpu3d_async pattern): with the
  * gpu_async toggle on, PbW2_PicaFinish only queues the draw + display
  * transfer and returns; the fence, cache invalidate and CPU convert for
