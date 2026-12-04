@@ -117,6 +117,7 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
          * spike frame itself; these can. */
         u32 worstFillCount;
         u32 worstFillUsec;
+        PbW2_FsFillInfo worstFrameSlowestFill;
         /* The worst frame's update split (field stutter): time
          * waiting for the 3D worker, time in the LZ decoder, bytes
          * loaded into VRAM and 3D commands issued. */
@@ -139,12 +140,11 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
     lastUncompress += frameUncompress;
     lastVram += frameVram;
     lastCmds += frameCmds;
-    /* This frame's fills (block fills run only on this thread, in
-     * update): drained every frame so the pair below always names
-     * the frame that just ended. */
-    u32 frameFillCount = 0, frameFillUsec = 0;
+    /* Drain this thread's fills so the totals describe the frame
+     * that just ended. */
+    uint32_t frameFillCount = 0, frameFillUsec = 0;
     PbW2_FsTakeFrameFillStats(&frameFillCount, &frameFillUsec);
-    u32 frameReadCalls = 0, frameReadBytes = 0, frameReadUsec = 0;
+    uint32_t frameReadCalls = 0, frameReadBytes = 0, frameReadUsec = 0;
     PbW2_FsTakeFrameReadStats(&frameReadCalls, &frameReadBytes, &frameReadUsec);
     profile.readCalls += frameReadCalls;
     profile.readBytes += frameReadBytes;
@@ -172,6 +172,7 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                 profile.worst[i] = phases[i];
             profile.worstFillCount = frameFillCount;
             profile.worstFillUsec = frameFillUsec;
+            PbW2_FsTakeFrameSlowestFill(&profile.worstFrameSlowestFill);
             profile.worstWait = frameWait;
             profile.worstUncompress = frameUncompress;
             profile.worstVram = frameVram;
@@ -180,6 +181,8 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
             profile.worstReadCalls = frameReadCalls;
             profile.worstReadBytes = frameReadBytes;
             profile.worstReadUsec = frameReadUsec;
+        } else {
+            PbW2_FsTakeFrameSlowestFill(NULL);
         }
     }
     memset(PbW2_UpdProf, 0, sizeof PbW2_UpdProf);
@@ -188,7 +191,7 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
          * how many content-cache fills hit the card and what their
          * fseek+fread time totalled, so a PERF2 window can split
          * SD stall from game CPU inside update=. */
-        u32 fillCount = 0, fillUsec = 0;
+        uint32_t fillCount = 0, fillUsec = 0;
         PbW2_FsTakeFillStats(&fillCount, &fillUsec);
         Log_Line(
             "PERF2",
@@ -249,16 +252,9 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                      (unsigned)((now->estCmdOtherTicks - gxSnap.estCmdOtherTicks) / 268ull / n),
                      (now->fastScreenHits - gxSnap.fastScreenHits) / n, (now->trisIn - gxSnap.trisIn) / n);
         }
-        /* One autopsy line per window, only when the worst frame
-         * materially blew the frame budget: the cadence is two
-         * VBlank edges (33.3 ms), so 50 ms means the frame slipped a
-         * whole extra edge -- a visible hitch, not jitter. It names
-         * the dominant stage of THAT frame and, when the window had
-         * fills, the slowest fill's file. Diagnostics only. */
+        /* Report frames that exceed the two-VBlank field cadence by
+         * at least one edge. The fill details belong to that frame. */
         {
-            char slowPath[160];
-            u32 slowBlock = 0;
-            u32 slowUsec = PbW2_FsTakeSlowestFill(slowPath, sizeof slowPath, &slowBlock);
             if (profile.worstTotal >= OS_MilliSecondsToTicks(50)) {
                 static const char *const stageNames[5] = { "update", "submit", "wait+irq", "transfers", "render" };
                 unsigned dom = 0;
@@ -274,19 +270,15 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                 LogUpdateSplit("SPIKE", "worst frame update split ms", profile.updWorst,
                                OS_TicksToMicroSeconds(profile.worst[0]), 1, profile.worstReadCalls,
                                profile.worstReadBytes, profile.worstReadUsec);
-                if (fillCount) {
-                    Log_Line("SPIKE",
-                             "worst frame %u ms, dominant %s (%u ms); frame fills=%u fillms=%u; window fills=%u "
-                             "fillms=%u, slowest %s block %u (%u ms)",
-                             (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
-                             (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000), profile.worstFillCount,
-                             profile.worstFillUsec / 1000, fillCount, fillUsec / 1000, slowPath, slowBlock,
-                             slowUsec / 1000);
-                } else {
-                    Log_Line("SPIKE",
-                             "worst frame %u ms, dominant %s (%u ms); no FS fills this window (worst frame included)",
-                             (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
-                             (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000));
+                Log_Line("SPIKE",
+                         "worst frame %u ms, dominant %s (%u ms); frame fills=%u fillms=%u; window fills=%u fillms=%u",
+                         (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), stageNames[dom],
+                         (unsigned)(OS_TicksToMicroSeconds(profile.worst[dom]) / 1000), profile.worstFillCount,
+                         profile.worstFillUsec / 1000, fillCount, fillUsec / 1000);
+                const PbW2_FsFillInfo *slowest = &profile.worstFrameSlowestFill;
+                if (slowest->usec) {
+                    Log_Line("SPIKE", "slowest fill in this frame: %s block %u, %u bytes (%u us)", slowest->path,
+                             (unsigned)slowest->block, (unsigned)slowest->bytes, (unsigned)slowest->usec);
                 }
             }
             profile.worstTotal = 0;

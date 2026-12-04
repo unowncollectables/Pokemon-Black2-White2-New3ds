@@ -147,10 +147,10 @@ static void root_path(void) {
  * bytes can be cached forever. 256 blocks of 32 KB (8 MB of the New
  * 3DS's 256 MB) with LRU eviction - archive-style access re-reads
  * headers and directories constantly, and every one of those reads
- * used to hit the SD card. Misses are filled by adaptive runs in
+ * used to hit the SD card. Misses covering multiple blocks are grouped in
  * one card read (block_fill_run, below). All users hold
  * s_cacheLock, like the handle cache. */
-enum { BLOCK_BYTES = 32 * 1024, BLOCK_COUNT = 256 };
+enum { BLOCK_BYTES = 32 * 1024, BLOCK_COUNT = 256, BLOCK_BUCKETS = 512 };
 /* Set on a block the prefetch worker staged and the game thread
  * adopted; cleared (and counted) on the first real hit, which is
  * what makes pfUsed/pfFetched computable from a run log. */
@@ -161,51 +161,35 @@ typedef struct {
     uint32_t bytes;
     uint32_t flags;
     uint64_t used;
-    uint8_t data[BLOCK_BYTES];
+    uint32_t hash;
+    uint16_t next;
 } ContentBlock;
 static ContentBlock s_blocks[BLOCK_COUNT];
+static uint8_t s_blockData[BLOCK_COUNT][BLOCK_BYTES];
+/* A link is the slot index plus one; zero ends a chain. */
+static uint16_t s_blockBuckets[BLOCK_BUCKETS];
 static uint64_t s_blockUse;
 static uint32_t s_blockHits, s_blockFills;
 
 /* Fill-time instrument (mining find #5, minimal form): every
  * block_fill that reaches the card accumulates its fseek+fread time
  * here, and PbW2_FsTakeFillStats drains the pair once per PERF2
- * window. Fills run on the game thread under s_cacheLock, and so
- * does the drain, so no extra synchronisation is needed. */
-static uint32_t s_fillCount;
-static uint64_t s_fillTicks;
+ * window. Keep profiling state per caller so concurrent audio or
+ * loader traffic cannot enter a game frame's totals. */
+static __thread uint32_t s_fillCount;
+static __thread uint64_t s_fillTicks;
 
-/* Autopsy support (Build 30): the slowest single fill since the last
- * drain, with its path and block, so a [SPIKE] line can name the file
- * that missed instead of leaving only a fillms total. Bounded by
- * design: one record, replaced only by a slower fill. Same thread
- * and lock as the counters above. */
-static char s_slowPath[160];
-static uint32_t s_slowBlock;
-static uint64_t s_slowTicks;
+/* One slowest SD read per caller, drained at each frame boundary. */
+static __thread PbW2_FsFillInfo s_slowFill;
+static __thread uint64_t s_slowTicks;
 
 /* Per-frame fill accounting (perf round 3): the window counters
  * above cannot attribute fills to the one frame the [SPIKE] autopsy
  * names — a window's fillms may belong to any of its ~120 frames.
  * These accumulate over a single game frame and are drained by
- * LogFramePhases once per frame (game thread, same lock discipline
- * as the window pair). */
-static uint32_t s_fillCountFrame;
-static uint64_t s_fillTicksFrame;
-
-/* Deferred readahead (perf round 3): block_get used to fill block+1
- * synchronously before returning, so every cache miss cost TWO card
- * reads serialized into the caller's frame — in battle, where reads
- * jump between NARC members, the second read was speculative and
- * the caller (mid-animation load) paid for it anyway. The want is
- * recorded here instead and serviced at the head of the next cached
- * read on the same file, microseconds before a sequential reader
- * actually needs the block; a random reader never pays for a block
- * it does not touch. One deep, most-recent-wins; game thread under
- * s_cacheLock, like every fill. */
-static char s_raPath[160];
-static uint32_t s_raBlock;
-static bool s_raPending;
+ * LogFramePhases once per frame on the game thread. */
+static __thread uint32_t s_fillCountFrame;
+static __thread uint64_t s_fillTicksFrame;
 
 /* Zone prefetch hooks, defined in the prefetch section below (after
  * the cache it stages into): every successful fill is offered to
@@ -228,26 +212,83 @@ void PbW2_FsTakeFrameFillStats(uint32_t *fills, uint32_t *usec) {
     s_fillTicksFrame = 0;
 }
 
-uint32_t PbW2_FsTakeSlowestFill(char *path, unsigned cap, uint32_t *block) {
-    uint32_t usec = (uint32_t)(s_slowTicks * 1000000ull / SYSCLOCK_ARM11);
-    if (path && cap) snprintf(path, cap, "%s", s_slowPath);
-    if (block) *block = s_slowBlock;
-    s_slowPath[0] = '\0';
-    s_slowBlock = 0;
+void PbW2_FsTakeFrameSlowestFill(PbW2_FsFillInfo *fill) {
+    if (fill) {
+        if (s_slowTicks) {
+            *fill = s_slowFill;
+            fill->usec = (uint32_t)(s_slowTicks * 1000000ull / SYSCLOCK_ARM11);
+        } else {
+            *fill = (PbW2_FsFillInfo){0};
+        }
+    }
     s_slowTicks = 0;
-    return usec;
+}
+
+static void block_note_fill(const char *path, uint32_t block, uint32_t bytes, uint32_t count, uint64_t ticks) {
+    s_fillTicks += ticks;
+    s_fillCount += count;
+    s_fillTicksFrame += ticks;
+    s_fillCountFrame += count;
+    if (ticks > s_slowTicks) {
+        s_slowTicks = ticks;
+        s_slowFill.block = block;
+        s_slowFill.bytes = bytes;
+        snprintf(s_slowFill.path, sizeof s_slowFill.path, "%s", path);
+    }
+}
+
+static uint32_t block_hash(const char *path, uint32_t block) {
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)path; *p; ++p)
+        hash = (hash ^ *p) * 16777619u;
+    return (hash ^ block) * 16777619u;
+}
+
+static uint8_t *block_data(const ContentBlock *slot) {
+    return s_blockData[slot - s_blocks];
+}
+
+/* All index accesses hold s_cacheLock. A full key comparison keeps
+ * paths and block numbers distinct even when their hashes collide. */
+static ContentBlock *block_peek(const char *path, uint32_t block) {
+    uint32_t hash = block_hash(path, block);
+    for (uint16_t link = s_blockBuckets[hash % BLOCK_BUCKETS]; link;) {
+        ContentBlock *slot = &s_blocks[link - 1];
+        if (slot->hash == hash && slot->block == block && strcmp(slot->path, path) == 0) return slot;
+        link = slot->next;
+    }
+    return NULL;
+}
+
+static void block_invalidate(ContentBlock *slot) {
+    if (!slot->bytes) return;
+    uint16_t index = (uint16_t)(slot - s_blocks + 1);
+    uint16_t *link = &s_blockBuckets[slot->hash % BLOCK_BUCKETS];
+    while (*link != index) link = &s_blocks[*link - 1].next;
+    *link = slot->next;
+    slot->bytes = 0;
+}
+
+static void block_install(ContentBlock *slot, const char *path, uint32_t block, uint32_t bytes, uint32_t flags) {
+    block_invalidate(slot);
+    snprintf(slot->path, sizeof slot->path, "%s", path);
+    slot->block = block;
+    slot->bytes = bytes;
+    slot->flags = flags;
+    slot->used = ++s_blockUse;
+    slot->hash = block_hash(path, block);
+    uint16_t *bucket = &s_blockBuckets[slot->hash % BLOCK_BUCKETS];
+    slot->next = *bucket;
+    *bucket = (uint16_t)(slot - s_blocks + 1);
 }
 
 static ContentBlock *block_find(const char *path, uint32_t block) {
-    for (unsigned i = 0; i < BLOCK_COUNT; ++i) {
-        if (s_blocks[i].bytes && s_blocks[i].block == block && strcmp(s_blocks[i].path, path) == 0) {
-            s_blocks[i].used = ++s_blockUse;
-            ++s_blockHits;
-            pf_note_used(&s_blocks[i]);
-            return &s_blocks[i];
-        }
-    }
-    return NULL;
+    ContentBlock *slot = block_peek(path, block);
+    if (!slot) return NULL;
+    slot->used = ++s_blockUse;
+    ++s_blockHits;
+    pf_note_used(slot);
+    return slot;
 }
 
 static ContentBlock *block_victim(void) {
@@ -270,68 +311,30 @@ static ContentBlock *block_fill(CachedFile *entry, const char *path, uint32_t bl
     size_t want = BLOCK_BYTES;
     if (start + want > (uint64_t)entry->length) want = (size_t)(entry->length - start);
     clearerr(entry->fp);
-    size_t got = fread(slot->data, 1, want, entry->fp);
-    uint64_t fillTicks = svcGetSystemTick() - fillStart;
-    s_fillTicks += fillTicks;
-    ++s_fillCount;
-    s_fillTicksFrame += fillTicks;
-    ++s_fillCountFrame;
-    if (fillTicks > s_slowTicks) {
-        s_slowTicks = fillTicks;
-        s_slowBlock = block;
-        snprintf(s_slowPath, sizeof s_slowPath, "%s", path);
-    }
-    if (!got || ferror(entry->fp)) return NULL;
-    snprintf(slot->path, sizeof slot->path, "%s", path);
-    slot->block = block;
-    slot->bytes = (uint32_t)got;
-    slot->flags = 0;
-    slot->used = ++s_blockUse;
+    /* A failed read can have overwritten part of the old block. */
+    block_invalidate(slot);
+    size_t got = fread(block_data(slot), 1, want, entry->fp);
+    block_note_fill(path, block, (uint32_t)got, 1, svcGetSystemTick() - fillStart);
+    if (got != want || ferror(entry->fp)) return NULL;
+    block_install(slot, path, block, (uint32_t)got, 0);
     if (++s_blockFills % 1024 == 0)
         Log_Line("FS", "content cache: %u hits, %u fills", s_blockHits, s_blockFills);
     pf_learn(path, block, (uint32_t)entry->length);
     return slot;
 }
 
-/* Presence test without block_find's LRU/hit side effects, for the
- * deferred-readahead service below. */
-static bool block_present(const char *path, uint32_t block) {
-    for (unsigned i = 0; i < BLOCK_COUNT; ++i) {
-        if (s_blocks[i].bytes && s_blocks[i].block == block && strcmp(s_blocks[i].path, path) == 0)
-            return true;
-    }
-    return false;
-}
-
-/* Adaptive run readahead (ss-perf-mining; the policy is SoulSilver's
- * romcache3ds.c fill(), soulsilver3ds/platform/romcache3ds.c in the
- * SoulSilver port, adapted to this (path, block) cache): a miss is
- * filled not as one 32 KiB block but as a RUN of blocks in ONE
- * fseek+fread. The run starts at 1 block; a miss landing exactly
- * where the previous run ended (the signature of a sequential
- * stream: NARC member loads, LZ streams, the sound bank) doubles
- * it, up to RA_MAX_BLOCKS; any other miss restarts it at 1, so
- * random access never pays for speculation. The caller's own
- * remaining need is always covered up to the cap, and the run stops
- * at the first block already resident. Run 27's convicted spikes
- * (34 fills / 236 ms inside one battle frame) become ~6 card reads
- * under this policy, and the stream's following frames hit cache.
- * This supersedes the inline half of the perf-round-3 readahead for
- * streaming reads; the deferred want below still extends a stream
- * that pauses between reads. fs_readahead=0 in config.txt restores
- * the exact pre-existing single-fill behaviour. */
-enum { RA_MAX_BLOCKS = 16 }; /* 16 x 32 KiB = 512 KiB per card read */
-static uint8_t *s_raBuf;     /* RA_MAX_BLOCKS * BLOCK_BYTES scratch */
+/* Coalesce only blocks the current reader needs, in runs of up to
+ * 512 KiB. A short NARC member or stream read can otherwise look like
+ * a continuing sequential run and pay for up to 16 blocks on the
+ * game thread. The zone worker can still fetch ahead independently. */
+enum { RA_MAX_BLOCKS = 16 };
+static uint8_t *s_raBuf;
 static int s_raCfg = -1;
-static char s_raSeqPath[160];
-static uint32_t s_raSeqEnd; /* first block the last run did NOT cover */
-static uint32_t s_raRunLen; /* blocks the last run installed */
-static bool s_raSeqValid;
 
 static bool ra_enabled(void) {
     if (s_raCfg < 0) {
         s_raCfg = PbW2_ConfigGetBool("fs_readahead", true) ? 1 : 0;
-        Log_Line("FS", "fs_readahead=%d (adaptive run fills: up to %u blocks / %u KiB in one card read)",
+        Log_Line("FS", "fs_readahead=%d (demand-only run fills: up to %u blocks / %u KiB in one card read)",
                  s_raCfg, RA_MAX_BLOCKS, RA_MAX_BLOCKS * BLOCK_BYTES / 1024);
     }
     return s_raCfg != 0;
@@ -350,81 +353,42 @@ static uint8_t *ra_buf(void) {
     return s_raBuf;
 }
 
-/* Fill a run of blocks starting at `block` in one card read and
- * install them all; returns the slot for `block` itself, or NULL
- * when that block cannot be filled (the caller falls back to fread,
- * as with block_fill). *filledOut, when given, receives the number
- * of blocks installed. */
-static ContentBlock *block_fill_run(CachedFile *entry, const char *path, uint32_t block,
-                                    uint32_t needBlocks, uint32_t *filledOut) {
-    if (filledOut) *filledOut = 0;
-    uint8_t *buf = ra_enabled() ? ra_buf() : NULL;
-    if (!buf) {
-        ContentBlock *slot = block_fill(entry, path, block);
-        if (slot && filledOut) *filledOut = 1;
-        return slot;
-    }
+/* Read a contiguous run into scratch before installing complete blocks. */
+static ContentBlock *block_fill_run(CachedFile *entry, const char *path, uint32_t block, uint32_t needBlocks) {
+    uint8_t *buf = needBlocks > 1 && ra_enabled() ? ra_buf() : NULL;
+    if (!buf) return block_fill(entry, path, block);
     uint64_t start = (uint64_t)block * BLOCK_BYTES;
     if (entry->length < 0 || start >= (uint64_t)entry->length) return NULL;
     uint32_t maxBlock = (uint32_t)(((uint64_t)entry->length + BLOCK_BYTES - 1) / BLOCK_BYTES);
-    uint32_t run = 1;
-    if (s_raSeqValid && s_raRunLen && block == s_raSeqEnd && strcmp(s_raSeqPath, path) == 0) {
-        run = s_raRunLen * 2;
-        if (run > RA_MAX_BLOCKS) run = RA_MAX_BLOCKS;
-    }
-    if (needBlocks > run) run = needBlocks;
+    uint32_t run = needBlocks;
     if (run > RA_MAX_BLOCKS) run = RA_MAX_BLOCKS;
     if (run > maxBlock - block) run = maxBlock - block;
     /* Stop at the first block already resident: re-reading it would
      * waste the card and evict colder blocks for nothing. */
     uint32_t k = 0;
-    while (k < run && !block_present(path, block + k)) ++k;
+    while (k < run && !block_peek(path, block + k)) ++k;
     if (!k) return NULL; /* unreachable: `block` itself just missed */
     size_t want = (size_t)k * BLOCK_BYTES;
     if (start + want > (uint64_t)entry->length) want = (size_t)(entry->length - start);
     uint64_t fillStart = svcGetSystemTick();
-    if (fseek(entry->fp, (long)start, SEEK_SET) != 0) {
-        s_raSeqValid = false;
-        return NULL;
-    }
+    if (fseek(entry->fp, (long)start, SEEK_SET) != 0) return NULL;
     clearerr(entry->fp);
     size_t got = fread(buf, 1, want, entry->fp);
     uint64_t fillTicks = svcGetSystemTick() - fillStart;
-    if (!got || ferror(entry->fp)) {
-        s_raSeqValid = false;
-        return NULL;
-    }
+    if (!got || ferror(entry->fp)) return NULL;
     uint32_t whole = (uint32_t)(got / BLOCK_BYTES);
     if ((got % BLOCK_BYTES) && start + got >= (uint64_t)entry->length) ++whole; /* short EOF tail block */
-    if (!whole) {
-        s_raSeqValid = false;
-        return NULL;
-    }
+    if (!whole) return NULL;
     if (whole > k) whole = k;
-    /* One card read installed `whole` blocks; the fill instruments
-     * count blocks and the read's ticks, exactly as if the slowest
-     * single fill were this fread (it is one). */
-    s_fillTicks += fillTicks;
-    s_fillCount += whole;
-    s_fillTicksFrame += fillTicks;
-    s_fillCountFrame += whole;
-    if (fillTicks > s_slowTicks) {
-        s_slowTicks = fillTicks;
-        s_slowBlock = block;
-        snprintf(s_slowPath, sizeof s_slowPath, "%s", path);
-    }
+    block_note_fill(path, block, (uint32_t)got, whole, fillTicks);
     ContentBlock *first = NULL;
     for (uint32_t i = 0; i < whole; ++i) {
         ContentBlock *slot = block_victim();
         uint64_t bstart = (uint64_t)(block + i) * BLOCK_BYTES;
         size_t bytes = BLOCK_BYTES;
         if (bstart + bytes > (uint64_t)entry->length) bytes = (size_t)(entry->length - bstart);
-        memcpy(slot->data, buf + (size_t)i * BLOCK_BYTES, bytes);
-        snprintf(slot->path, sizeof slot->path, "%s", path);
-        slot->block = block + i;
-        slot->bytes = (uint32_t)bytes;
-        slot->flags = 0;
-        slot->used = ++s_blockUse;
+        memcpy(block_data(slot), buf + (size_t)i * BLOCK_BYTES, bytes);
+        block_install(slot, path, block + i, (uint32_t)bytes, 0);
         if (!i) first = slot;
         pf_learn(path, block + i, (uint32_t)entry->length);
     }
@@ -432,29 +396,12 @@ static ContentBlock *block_fill_run(CachedFile *entry, const char *path, uint32_
     s_blockFills += whole;
     if (s_blockFills / 1024 != fillsBefore / 1024)
         Log_Line("FS", "content cache: %u hits, %u fills", s_blockHits, s_blockFills);
-    snprintf(s_raSeqPath, sizeof s_raSeqPath, "%s", path);
-    s_raSeqEnd = block + whole;
-    s_raRunLen = whole;
-    s_raSeqValid = true;
-    if (filledOut) *filledOut = whole;
     return first;
 }
 
 static ContentBlock *block_get(CachedFile *entry, const char *path, uint32_t block, uint32_t needBlocks) {
     ContentBlock *found = block_find(path, block);
-    if (found) return found;
-    uint32_t filled = 0;
-    found = block_fill_run(entry, path, block, needBlocks, &filled);
-    if (found) {
-        /* Record the sequential readahead as a want instead of
-         * filling it inline (see s_raPending's comment): the next
-         * cached read on this file services it at its head. The
-         * want now points past the whole run just installed. */
-        snprintf(s_raPath, sizeof s_raPath, "%s", path);
-        s_raBlock = block + (filled ? filled : 1);
-        s_raPending = true;
-    }
-    return found;
+    return found ? found : block_fill_run(entry, path, block, needBlocks);
 }
 
 /* ------------------------------------------------------------------ */
@@ -755,19 +702,6 @@ void PbW2_PrefetchNoteZone(int zone) {
              prev, zone, learnedPrev, prev, s_pfFetched, s_pfAdopted, s_pfUsed);
 }
 
-/* Presence check without block_find's LRU/hit side effects, for the
- * adopt path (s_cacheLock held) and for the prefetch worker's
- * advisory skip in pf_pick_from_zone (lock-free: s_blocks is
- * game-thread-owned, a torn answer only wastes or skips one stage,
- * and the adopt path re-checks authoritatively). */
-static ContentBlock *block_peek(const char *path, uint32_t block) {
-    for (unsigned i = 0; i < BLOCK_COUNT; ++i) {
-        if (s_blocks[i].bytes && s_blocks[i].block == block && strcmp(s_blocks[i].path, path) == 0)
-            return &s_blocks[i];
-    }
-    return NULL;
-}
-
 void PbW2_FsPrefetchAdopt(void) {
     if (!s_pfOn) return;
     pf_battle_file();
@@ -785,12 +719,8 @@ void PbW2_FsPrefetchAdopt(void) {
         __lock_release(s_pfLock);
         if (!block_peek(path, meta->block)) {
             ContentBlock *slot = block_victim();
-            memcpy(slot->data, s_pfStageData + (size_t)i * BLOCK_BYTES, meta->bytes);
-            snprintf(slot->path, sizeof slot->path, "%s", path);
-            slot->block = meta->block;
-            slot->bytes = meta->bytes;
-            slot->flags = BLOCK_FLAG_PF_UNUSED;
-            slot->used = ++s_blockUse;
+            memcpy(block_data(slot), s_pfStageData + (size_t)i * BLOCK_BYTES, meta->bytes);
+            block_install(slot, path, meta->block, meta->bytes, BLOCK_FLAG_PF_UNUSED);
             ++s_pfAdopted;
         }
         /* A block that arrived by other means while staged is
@@ -850,15 +780,7 @@ static bool pf_pick_from_zone(PfZone *z, uint16_t *fileOut, uint32_t *blockOut) 
                 }
             }
             if (staged) continue;
-            /* Residency is tested by the caller, outside s_pfLock
-             * (grok/fs47-fixes): block_peek is a 256-entry strcmp
-             * walk, and run per candidate under s_pfLock it held the
-             * lock for the whole resident stretch of a zone's
-             * ranges. The game thread takes s_pfLock on every fill
-             * (pf_learn's miss ring), and this worker runs at the
-             * lowest priority on core 2, where compose and audio
-             * preempt it while it holds the lock: a fill on the game
-             * thread could wait out a whole compose. */
+            /* The caller tests residency outside s_pfLock. */
             *fileOut = range->file;
             *blockOut = blk;
             return true;
@@ -932,10 +854,12 @@ static bool pf_stage_one(void) {
             }
             return false;
         }
-        /* Advisory, unlocked (as before): adopt re-checks under
-         * s_cacheLock, so a stale answer costs one wasted read or
-         * one skipped prefetch, never correctness. */
-        if (!block_peek(path, block)) break;
+        /* Back off if a foreground read holds the cache. Adoption
+         * rechecks before installing a staged block. */
+        if (__lock_try_acquire(s_cacheLock) != 0) return true;
+        bool resident = block_peek(path, block) != NULL;
+        __lock_release(s_cacheLock);
+        if (!resident) break;
     }
     --s_pfBudget; /* attempts are budgeted, so a bad block cannot spin us */
     PfSlotMeta *meta = &s_pfSlots[slot];
@@ -965,6 +889,7 @@ static bool pf_stage_one(void) {
             if (start + want > fileSize) want = (size_t)(fileSize - start);
             if (fseek(s_pfFp, (long)start, SEEK_SET) == 0)
                 got = fread(s_pfStageData + (size_t)slot * BLOCK_BYTES, 1, want, s_pfFp);
+            if (got != want || ferror(s_pfFp)) got = 0;
             if (!got) {
                 fclose(s_pfFp);
                 s_pfFp = NULL;
@@ -1346,7 +1271,7 @@ static s32 fs_read_file_body(FSFile *file, void *dest, s32 size) {
                 if (offset >= block->bytes) break;
                 unsigned chunk = block->bytes - offset;
                 if (chunk > (unsigned)(size - done)) chunk = (unsigned)(size - done);
-                memcpy((u8 *)dest + done, block->data + offset, chunk);
+                memcpy((u8 *)dest + done, block_data(block) + offset, chunk);
                 done += (s32)chunk;
             }
             if (done == size) {
@@ -1373,33 +1298,9 @@ static s32 fs_read_file_body(FSFile *file, void *dest, s32 size) {
             file->error = FS_RESULT_FAILURE;
             return -1;
         }
-        /* A file opened through s_lengthMemo got its handle just now,
-         * unmeasured: measure it so the content cache below serves it. */
-        if (entry->length < 0 && fseek(entry->fp, 0, SEEK_END) == 0) entry->length = ftell(entry->fp);
-        /* Service the deferred readahead want (perf round 3): a
-         * miss on this file during the previous read asked for the
-         * next block; fill it now, at this read's head, if it is
-         * still uncached. A want left by a different file is simply
-         * dropped — the readahead was speculative. */
-        /* grok/fs47-fixes: with adaptive runs on, the want is NOT
-         * serviced. block_get leaves it at s_raSeqEnd, so servicing it
-         * here entered block_fill_run's doubling branch: a NARC read
-         * member-by-member at random (battle sprites, a/0/0/4 and
-         * kin) paid a speculative 2..16-block (up to 512 KiB) card
-         * read at the head of EVERY next read of the same file,
-         * before its own member — the exact in-frame speculation
-         * perf round 3 removed. A genuinely sequential reader loses
-         * nothing: its next read starts at s_raSeqEnd, misses there,
-         * and the run path doubles as demand. fs_readahead=0 keeps
-         * the old single-block service unchanged. */
-        if (s_raPending && ra_enabled()) s_raPending = false;
-        if (s_raPending) {
-            bool sameFile = strcmp(s_raPath, file->argument) == 0;
-            uint32_t want = s_raBlock;
-            s_raPending = false;
-            if (sameFile && entry->length >= 0 && !block_present(file->argument, want))
-                block_fill_run(entry, file->argument, want, 1, NULL);
-        }
+        /* A logical NitroFS handle already knows this immutable file's
+         * length. Reopening the OS handle needs no seek to EOF. */
+        if (entry->length < 0) entry->length = range->bottom;
         /* Serve from the content cache when the length is known;
          * any block that cannot be filled falls back to fread for
          * the remainder of the read. */
@@ -1417,7 +1318,7 @@ static s32 fs_read_file_body(FSFile *file, void *dest, s32 size) {
                 if (offset >= block->bytes) break;
                 unsigned chunk = block->bytes - offset;
                 if (chunk > (unsigned)(size - done)) chunk = (unsigned)(size - done);
-                memcpy((u8 *)dest + done, block->data + offset, chunk);
+                memcpy((u8 *)dest + done, block_data(block) + offset, chunk);
                 done += (s32)chunk;
             }
         }
@@ -1448,8 +1349,8 @@ static s32 fs_read_file_body(FSFile *file, void *dest, s32 size) {
  * time, cache hits included, so the SPIKE autopsy can tell game CPU
  * from reads served out of the content cache (the fills counters only
  * see reads that reached the card). Counters only. */
-static uint32_t s_readCalls, s_readBytes;
-static uint64_t s_readTicks;
+static __thread uint32_t s_readCalls, s_readBytes;
+static __thread uint64_t s_readTicks;
 
 void PbW2_FsTakeFrameReadStats(uint32_t *calls, uint32_t *bytes, uint32_t *usec) {
     if (calls) *calls = s_readCalls;
