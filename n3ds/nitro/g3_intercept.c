@@ -370,10 +370,10 @@ static u64 s_deferWaitTotal;
 static u32 s_deferBusyUs;
 /* The runner's matrices: the last DEFER_MTX it ran. */
 static MtxFx44 s_runClip, s_runTexture, s_runVector;
-/* Mode 2: the worker, its wake event and its asleep flag. */
+/* Mode 2: work and completion events with one waiter per direction. */
 static Worker *s_deferWorker;
-static Handle s_deferEvent;
-static u32 s_deferSleep;
+static Handle s_deferEvent, s_deferDone;
+static u32 s_deferSleep, s_deferWaiting;
 /* This thread is running records: the worker, or the game thread in a
  * mode 1 run. Raster calls made from a record must not drain or
  * record again. */
@@ -396,7 +396,7 @@ int PbW2_G3DeferMode(void) {
 
 /* Run records up to head (the runner only). */
 static void defer_run_until(u32 head) {
-    u32 tail = s_qTail;
+    u32 tail = __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE);
     bool wasRunning = t_deferRunning;
     t_deferRunning = true;
     while (tail != head) {
@@ -449,6 +449,18 @@ static void defer_flush(void) {
         svcSignalEvent(s_deferEvent);
 }
 
+/* The game thread also advances the tail in mode 1. A parked
+ * worker may see an older published head even though the queue is
+ * empty. Only a head ahead of the tail belongs to the worker. */
+static bool defer_pending(u32 head) {
+    return (s32)(head - __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE)) > 0;
+}
+
+static void defer_notify_waiter(void) {
+    if (s_deferDone && __atomic_exchange_n(&s_deferWaiting, 0, __ATOMIC_ACQ_REL))
+        svcSignalEvent(s_deferDone);
+}
+
 /* Game thread: until the runner has run everything recorded. Returns
  * the ticks it waited. */
 static u64 defer_wait_empty(void) {
@@ -458,19 +470,28 @@ static u64 defer_wait_empty(void) {
         return 0;
     }
     defer_flush();
-    if (__atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE) == head) return 0;
+    if (!defer_pending(head)) return 0;
     u64 start = svcGetSystemTick();
     bool warned = false;
     unsigned spins = 0;
-    /* Signed distance: stop once the runner has reached or passed head,
-     * so a waiter can never spin past its mark. */
-    while ((s32)(head - __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE)) > 0) {
-        if (++spins < 2000) {
-            __asm__ volatile("yield");
-            continue;
+    while (defer_pending(head)) {
+        if (s_deferDone) {
+            /* If the worker already finished, the exchange acquires
+             * its completion and the tail check sees it. Otherwise
+             * the worker sees this waiter and signals the event. */
+            __atomic_exchange_n(&s_deferWaiting, 1, __ATOMIC_ACQ_REL);
+            if (!defer_pending(head)) break;
+            if (R_SUCCEEDED(svcWaitSynchronization(s_deferDone, 2000000ll))) continue;
+        } else {
+            /* The completion event is optional. Keep the old polling
+             * path if the OS cannot allocate another event. */
+            if (++spins < 2000) {
+                __asm__ volatile("yield");
+                continue;
+            }
+            spins = 0;
+            svcSleepThread(20000);
         }
-        spins = 0;
-        svcSleepThread(20000);
         if (__atomic_exchange_n(&s_deferSleep, 0, __ATOMIC_SEQ_CST)) svcSignalEvent(s_deferEvent);
         if (!warned && svcGetSystemTick() - start > 2ull * 268111856u) {
             warned = true;
@@ -478,6 +499,7 @@ static u64 defer_wait_empty(void) {
                       head - __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE));
         }
     }
+    if (s_deferDone) __atomic_store_n(&s_deferWaiting, 0, __ATOMIC_RELAXED);
     return svcGetSystemTick() - start;
 }
 
@@ -650,9 +672,10 @@ static void defer_worker_main(void *arg) {
     unsigned idle = 0;
     while (Worker_Run(worker)) {
         u32 head = __atomic_load_n(&s_qPub, __ATOMIC_ACQUIRE);
-        if (head != s_qTail) {
+        if (defer_pending(head)) {
             u64 start = svcGetSystemTick();
             defer_run_until(head);
+            defer_notify_waiter();
             __atomic_fetch_add(&s_deferBusyUs, (u32)((svcGetSystemTick() - start) / 268u), __ATOMIC_RELAXED);
             idle = 0;
             continue;
@@ -663,7 +686,7 @@ static void defer_worker_main(void *arg) {
         }
         idle = 0;
         __atomic_store_n(&s_deferSleep, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&s_qPub, __ATOMIC_SEQ_CST) != s_qTail) {
+        if (defer_pending(__atomic_load_n(&s_qPub, __ATOMIC_SEQ_CST))) {
             __atomic_store_n(&s_deferSleep, 0, __ATOMIC_SEQ_CST);
             continue;
         }
@@ -677,6 +700,10 @@ static bool defer_start_worker(void) {
     if (!s_deferEvent && R_FAILED(svcCreateEvent(&s_deferEvent, RESET_ONESHOT))) {
         s_deferEvent = 0;
         return false;
+    }
+    if (!s_deferDone && R_FAILED(svcCreateEvent(&s_deferDone, RESET_ONESHOT))) {
+        s_deferDone = 0;
+        Log_Line("G3THR", "completion event unavailable; polling the worker");
     }
     /* Core 2, below the compositor (0x30): the worker takes the time
      * the presenter leaves, and never delays a present. 64 KiB stack,
@@ -703,7 +730,7 @@ static void defer_apply(void) {
         }
         __atomic_store_n(&s_deferWant, want, __ATOMIC_RELAXED);
         s_defer = want;
-        s_qPub = s_qHead;
+        __atomic_store_n(&s_qPub, s_qHead, __ATOMIC_RELEASE);
         s_mtxSent = s_deferVramSent = s_deferRegsSent = false;
         s_deferSwapHeld = PbW2_G3RasterSwapPending();
         static const char *const names[] = {"direct", "deferred on the game thread", "on the g3 worker, core 2"};
