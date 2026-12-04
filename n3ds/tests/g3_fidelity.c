@@ -3364,6 +3364,30 @@ static bool check_row_split(void) {
     return ok && s_rowSplitRuns > 0;
 }
 
+static const char *check_defer_mode_transitions(void) {
+    const int saved = PbW2_G3DeferMode();
+    const int modes[] = {2, 1, 0, 2};
+    const char *failure = NULL;
+    PbW2_PicaSetOptions(false, false);
+    for (unsigned i = 0; i < sizeof modes / sizeof modes[0]; ++i) {
+        PbW2_G3SetDeferMode(modes[i]);
+        failure = checks();
+        if (failure) break;
+        if (PbW2_G3DeferMode() != modes[i]) {
+            failure = "requested raster mode did not start";
+            break;
+        }
+        /* The parked worker can wake on its 50 ms timeout, including
+         * while the game thread owns the deferred queue. */
+        svcSleepThread(60000000ll);
+        failure = checks();
+        if (failure) break;
+    }
+    PbW2_G3SetDeferMode(saved);
+    PbW2_G3InterceptInit();
+    return failure;
+}
+
 int main(void) {
     gfxInitDefault();
     archiveMountSdmc();
@@ -3460,6 +3484,8 @@ int main(void) {
             bool ok = check_row_split();
             fprintf(f, "2D draw split, bands swapped %s (%u split runs)\n", ok ? "PASS" : "FAIL", s_rowSplitRuns);
         }
+        failure = check_defer_mode_transitions();
+        fprintf(f, "Raster worker mode switches %s%s\n", failure ? "FAIL " : "PASS", failure ? failure : "");
         fclose(f);
     }
     for (;;)

@@ -4,6 +4,29 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Map-load cache and threaded 3D queue
+
+NitroFS groups only the blocks the current read spans. Small requests no longer grow a speculative
+run at a block boundary. Reopened SD handles reuse the logical file length. The block index keeps
+LRU behavior and separates cache metadata from the 8 MiB of file data. The prefetch worker checks
+the same index without waiting on a foreground read. Frame I/O metrics are per-thread so audio and
+loader reads cannot distort a game frame’s profile. The spike log names the slowest fill from the
+worst frame itself, including the archive, block, bytes read, and elapsed time.
+
+After switching the 3D worker to deferred execution on the game thread, the game thread can advance
+the queue tail past the worker's last published head. The worker now checks the signed distance
+before reading a record, including after waking. This prevents replaying stale records from a prior
+mode. The reported intermittent flipped frame during steady-state worker rendering still needs a
+hardware reproduction. The game thread now waits on a completion event when the 3D queue is busy.
+It rechecks the queue after a wake and falls back to the old poll if the event cannot be allocated.
+
+At presentation join, an unclaimed 2D compose job is reclaimed immediately and drawn inline. A
+claimed job is still joined before its buffers are read. This avoids waiting for a busy helper to
+start work after the presenter has finished its own half.
+
+Hardware checks: walk through several doors and back, then compare frame fill time and the slowest
+card read in the log. Switch between Worker, Deferred and Off while walking and entering a battle.
+
 ## Audio transition and channel behavior
 
 Pausing a sequence lets its sounding notes release quickly while the sequence position stays frozen.
