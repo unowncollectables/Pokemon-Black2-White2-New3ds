@@ -530,6 +530,50 @@ static const char *check_unmapped_instrument(void) {
     return NULL;
 }
 
+static const char *check_sample_start_volume(void) {
+    u8 bank[0x4a] = {
+        [0x38] = 1, [0x3c] = 1, [0x3d] = 0x40,
+        [0x44] = 60, [0x45] = 100, [0x46] = 127,
+        [0x47] = 127, [0x48] = 100, [0x49] = 64,
+    };
+    static const u8 samples[0x50] = {
+        [0x38] = 1, [0x3c] = 0x40,
+        [0x42] = 0x80, [0x43] = 0x3e, [0x48] = 1,
+        [0x4c] = 32, [0x4d] = 64, [0x4e] = 64, [0x4f] = 32,
+    };
+    memset(s_slots, 0, sizeof s_slots);
+    memset(s_channels, 0, sizeof s_channels);
+    memset(s_dspVoices, 0, sizeof s_dspVoices);
+    s_allocChBitFlag[0] = 0;
+    s_playerVolume[0] = 127;
+    SeqSlot *slot = &s_slots[0];
+    SeqTrack *track = &slot->tracks[0];
+    slot->volume = slot->fadeVol = 127;
+    slot->assets[0].data = bank;
+    slot->assets[1].data = samples;
+    track->volume = track->expression = 127;
+    track->pan = 64;
+    track->attack = track->decay = track->sustain = track->release = 0xff;
+    seq_note_on(slot, 0, 60, 127, 24);
+    SeqNote *note = &track->notes[0];
+    int firstAmp = -((SEQ_ENV_AMP_RANGE * (255 - 100)) >> 8);
+    int firstVolume = SND_CalcChannelVolume(firstAmp >> 7);
+    if (!note->wave || note->wave->startVolume != firstVolume || note->wave->volume != firstVolume)
+        return "sample starts at the first attack level";
+    seq_envelope_step(slot, SEQ_ENV_TICK_SECONDS);
+    int secondAmp = -((-firstAmp * (255 - 100)) >> 8);
+    if (!note->wave || note->wave->volume != SND_CalcChannelVolume(secondAmp >> 7))
+        return "sample advances to the second attack level on the next tick";
+    seq_note_off(slot, 0, 0);
+
+    bank[0x45] = 127;
+    seq_note_on(slot, 0, 60, 127, 24);
+    if (!note->wave || note->wave->startVolume != 127 || note->wave->volume != 127)
+        return "instant attack starts at full level";
+    seq_note_off(slot, 0, 0);
+    return NULL;
+}
+
 static const char *check_sample_pitch_range(void) {
     /* The opening movie samples its high notes from a C5 instrument. */
     int cs8 = seq_sample_speed(37 * 64);
@@ -576,6 +620,7 @@ int main(void) {
     if (!failure) failure = check_fixed_point_envelope();
     if (!failure) failure = check_ds_effect_spare();
     if (!failure) failure = check_unmapped_instrument();
+    if (!failure) failure = check_sample_start_volume();
     if (!failure) failure = check_sample_pitch_range();
     FILE *out = fopen("sdmc:/seq-voices-test.txt", "w");
     if (out) {
