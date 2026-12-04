@@ -22,13 +22,9 @@ static volatile uint32_t s_saveGeneration;
 static volatile uint64_t s_lastWriteTick;
 static volatile bool s_writeInProgress;
 
-/* Write-burst accounting (hitch audit): a game save is dozens of
- * stepped Save_GameWrite calls, each paying fopen + fwrite + fflush +
- * fsync + fclose on the game thread, and none of it is visible to the
- * FS fill instrument (fills count content-cache reads only). Price the
- * burst here instead: accumulate per-call totals, and emit one line
- * when the burst has been quiet for the same 2 s settle the save
- * backup poll uses. Diagnostics only; no behaviour change. */
+/* The frame's NitroFS metrics cover reads. Report save writes and sync
+ * time when the stepped save ends. Outside that state machine, the next
+ * access after two seconds of inactivity reports the preceding writes. */
 static const uint64_t kTicksPerSecond = 268111856;
 static uint32_t s_burstCalls;
 static uint32_t s_burstBytes;
@@ -41,9 +37,8 @@ static uint32_t ticks_to_ms(uint64_t ticks) {
     return (uint32_t)(ticks * 1000ull / kTicksPerSecond);
 }
 
-static void save_burst_flush_if_settled(void) {
+static void save_burst_report(void) {
     if (!s_burstCalls) return;
-    if (svcGetSystemTick() - s_burstLastTick < 2 * kTicksPerSecond) return;
     Log_Line("SAVE", "write burst: %u calls, %u bytes, %u ms total, %u ms in fflush+fsync, slowest call %u ms",
              s_burstCalls, s_burstBytes, ticks_to_ms(s_burstTicks), ticks_to_ms(s_burstSyncTicks),
              ticks_to_ms(s_burstSlowTicks));
@@ -52,6 +47,12 @@ static void save_burst_flush_if_settled(void) {
     s_burstTicks = 0;
     s_burstSyncTicks = 0;
     s_burstSlowTicks = 0;
+}
+
+static void save_burst_flush_if_settled(void) {
+    if (s_burstCalls && svcGetSystemTick() - s_burstLastTick >= 2 * kTicksPerSecond) {
+        save_burst_report();
+    }
 }
 
 bool Save_WriteInProgress(void) {
@@ -237,6 +238,7 @@ void Save_StepSaveEnd(const char *outcome) {
     if (!s_stepFrames) return;
     Log_Line("SAVE", "save %s: %u steps in %u frames, %u ms", outcome, s_stepFrames + s_stepCount, s_stepFrames,
              ticks_to_ms(svcGetSystemTick() - s_stepSaveStart));
+    save_burst_report();
     s_stepFrames = 0;
     s_stepCount = 0;
 }
