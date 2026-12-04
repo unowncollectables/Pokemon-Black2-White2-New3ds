@@ -4,6 +4,40 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Audio transition and channel behavior
+
+Pausing a sequence lets its sounding notes release quickly while the sequence position stays frozen.
+The track mute mode used by the game leaves notes already playing alone. Tied notes release when
+tie mode changes. A zero-volume note stays timed and can fade in midway through the note, as with
+layered field music around Skyarrow Bridge or interactive sound areas.
+
+Envelopes use the driver's integer attenuation steps. The 16-channel setting uses the DS allocation
+order and compares packed channel volume when priorities match. Expanded mode keeps its overflow
+policy. Both paths use the same pause, mute and envelope behavior. A sound effect whose usual
+channels are all occupied can use an idle compatible DS channel or replace a fading tail outside
+its player mask. A blocked synth effect can also use an idle PCM lane within the 16-channel cap.
+This covers the overlapping noise notes in `SEQ_SE_FLD_144`. Both modes submitted all 18 PC chime notes in 24 phase offsets over Pokémon Center
+music and the stairs effect. The 16-channel mode previously dropped chime notes in four offsets.
+
+## Sound effect duration and heap lifetime
+
+Long PSG and noise notes play a looping oscillator with the sequence player's live envelope and pitch.
+The eight effects that exceeded the old 8.192-second synth buffer limit use this path. Short synth
+notes still use their pre-rendered buffer.
+
+On sound-heap rollback, active sequences share a retained copy of any reclaimed bank or wave archive
+they still reference. Each sequence releases its reference when it finishes. In the ARM replay,
+reclaiming the stairs effect's bank and wave archive after the first note caused three missing notes
+with retention disabled. With retention enabled, the effect submitted all four notes even after the
+original buffers were overwritten.
+
+Hardware checks: repeat the stairs transition with music playing, check the PC chime during busy music,
+and listen for continuity through long field ambience and the Riz demo. Check Pokémon Musical playback
+and the ending effects. Both ship scene scripts use the silent sequence 1228 as a BGM cue. Its
+original sequence selects program 81 and the original bank contains only program 0. The scripts
+start three separate ambience effects. Notes with no instrument in their bank are counted separately
+from missing wave data.
+
 ## 3D slider with blends on the GPU (branch claude/project-thread-pg2wc4)
 
 Base: main 702d368 (#81). Nathan's build-47 log (2026-12-03, PRs 77-83, `gpu_compose_stereo` on): with the 3D slider up in Floccesy (overlay 80) the field fell from 59-61 to 15-18 LCD fps for as long as the slider stayed up. `[GPUC] draw ... stereo pairs 0/155; cpu because: stereo-blend=155`: the field's haze is an acting alpha blend in every frame, so no stereo pair was GPU-composed; each eye went through readback (4.3 ms convert) and the CPU compose (12 ms, `PRES2 compose=12071`), the game thread waited 16 ms a frame on the 3D worker (`submit=16374`), worst frames 95 ms, and fps60 skipped every frame (`not GPU-composed`).
