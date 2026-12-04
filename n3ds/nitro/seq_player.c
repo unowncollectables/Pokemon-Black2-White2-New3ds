@@ -962,42 +962,25 @@ static int seq_volume_db(SeqSlot *slot, SeqTrack *track, int velocity) {
            seq_volume_attenuation(s_playerVolume[slot->playerNo]) + seq_volume_attenuation(slot->fadeVol);
 }
 
-static int seq_final_volume(SeqSlot *slot, SeqTrack *track, int velocity) {
-    return SND_CalcChannelVolume(seq_volume_db(slot, track, velocity));
-}
-
-/* The one place a sounding note's channel volume is written: the
- * sequence volume stack (velocity/track/expression/seq/player/
- * fade) with the note's ADSR envelope gain multiplied in for
- * sampled notes. Every volume change (track controls, fades, tie
- * continuation, the envelope step itself) goes through here so an
- * unrelated update never stomps the envelope. The packed channel
- * volume keeps its shift bits; only the 0..127 part scales, which
- * is the part wave_set_mix treats linearly. */
 static bool seq_note_live_envelope(const SeqNote *note) {
     return note->enveloped || note->env.phase == SEQ_ENV_RELEASE;
 }
 
-static void seq_apply_note_volume(SeqSlot *slot, SeqTrack *track, SeqNote *note) {
-    int volume;
-    if (!note->wave) return;
+/* Use the same packed channel volume at note start and on later updates. */
+static int seq_note_volume(SeqSlot *slot, SeqTrack *track, const SeqNote *note) {
+    int db = seq_volume_db(slot, track, note->velocity);
     if (seq_note_live_envelope(note)) {
-        /* The driver adds the envelope level (its 1/1280 dB units
-         * >> 7) and the type-1 (volume) LFO term (tenths of a dB)
-         * to the channel's decibel sum, and only then converts the
-         * sum to a 7-bit volume and a data shift. Scaling the
-         * already-converted 7-bit volume instead (the old code)
-         * left quiet notes and release tails in coarse steps that
-         * reached 0 early: a -40 dB tail of a full-volume note was
-         * 127 * 0.01 = 1 step, where the driver's data shift
-         * (1/16) keeps it at 20 steps. */
-        int db = seq_volume_db(slot, track, note->velocity);
-        if (note->env.amp <= -SEQ_ENV_AMP_RANGE) db = -32768;
-        else db += (note->env.amp >> 7) + note->modVolDb;
-        volume = SND_CalcChannelVolume(db);
-    } else {
-        volume = SND_CalcChannelVolume(seq_volume_db(slot, track, note->velocity) + note->modVolDb);
+        /* Add the envelope level in the driver's 1/1280 dB units
+         * before quantizing to a 7-bit volume and a data shift. */
+        if (note->env.amp <= -SEQ_ENV_AMP_RANGE) return SND_CalcChannelVolume(-32768);
+        db += note->env.amp >> 7;
     }
+    return SND_CalcChannelVolume(db + note->modVolDb);
+}
+
+static void seq_apply_note_volume(SeqSlot *slot, SeqTrack *track, SeqNote *note) {
+    if (!note->wave) return;
+    int volume = seq_note_volume(slot, track, note);
     note->appliedVolDb = note->modVolDb;
     note->appliedEnvAmp = note->env.amp;
     note->channelVolume = volume;
@@ -1521,7 +1504,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     SeqWave wave;
     int i, freeIdx = -1, oldestIdx = -1;
     u32 oldestEnd = 0xffffffffu;
-    int finalVol, pan;
+    int pan;
     NNSSndWaveOutHandle waveOut;
     /* Resolved playback parameters (sampled or synthesized). */
     NNSSndWaveFormat format;
@@ -1586,7 +1569,6 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     /* Track ADSR opcodes (0xD0-0xD3) override the instrument's
      * envelope, for sampled and synthesized notes alike. */
     seq_synth_apply_overrides(&wave, track);
-    finalVol = seq_final_volume(slot, track, velocity);
     pan = seq_note_pan(track, wave.pan);
     endTick = slot->tick + duration;
     if (wave.kind == 0) {
@@ -1648,6 +1630,9 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     };
     if (voice->enveloped) {
         seq_env_init(&voice->env, wave.attack, wave.decay, wave.sustain, wave.release);
+        /* Nitro steps the attack before starting the hardware channel.
+         * Instant attack is already at full level after initialization. */
+        if (voice->env.phase == SEQ_ENV_ATTACK) seq_env_step(&voice->env);
         voice->envLevel = seq_env_gain(voice->env.amp);
     }
     /* LFO/portamento note-on setup (all note kinds, as in the
@@ -1680,8 +1665,8 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         slot->droppedNotes++;
         return;
     }
-    if (!NNS_SndWaveOutStart(waveOut, format, data, loop, loopStart, samples, rate, finalVol,
-                             speed, pan)) {
+    int volume = seq_note_volume(slot, track, voice);
+    if (!NNS_SndWaveOutStart(waveOut, format, data, loop, loopStart, samples, rate, volume, speed, pan)) {
         NNS_SndWaveOutFreeChannel(waveOut);
         s_channels[voice->dsCh].inUse = FALSE;
         voice->dsCh = -1;
@@ -1692,11 +1677,8 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     }
     voice->active = TRUE;
     voice->wave = waveOut;
-    voice->channelVolume = finalVol;
-    /* Start from the envelope's first gain rather than the full
-     * channel volume Start just set, so a slow attack does not blip
-     * at full volume until the first envelope step. */
-    if (voice->enveloped) seq_apply_note_volume(slot, track, voice);
+    voice->channelVolume = volume;
+    voice->appliedEnvAmp = voice->env.amp;
 }
 
 /* Walk one track's events until a NOTE/REST sets a wait, or the track
