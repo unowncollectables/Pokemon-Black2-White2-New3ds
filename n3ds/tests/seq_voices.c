@@ -530,6 +530,34 @@ static const char *check_unmapped_instrument(void) {
     return NULL;
 }
 
+static const char *check_sample_pitch_range(void) {
+    /* The opening movie samples its high notes from a C5 instrument. */
+    int cs8 = seq_sample_speed(37 * 64);
+    int ds8 = seq_sample_speed(39 * 64);
+    int fs8 = seq_sample_speed(42 * 64);
+    int gs8 = seq_sample_speed(44 * 64);
+    if (!(cs8 > 262144 && cs8 < ds8 && ds8 < fs8 && fs8 < gs8))
+        return "high sampled notes retain their different pitches";
+    if (seq_sample_speed(-48 * 64) != 2048)
+        return "low sampled notes retain their pitch before timer limits";
+    if (seq_sample_speed(-200 * 64) != 1 || seq_sample_speed(200 * 64) != INT32_MAX)
+        return "extreme pitches stay in the positive speed range";
+
+    const SeqNote note = {.sampleTimer = 512};
+    const struct {
+        int semitones;
+        int period;
+    } tuning[] = {{32, 80}, {37, 60}, {39, 53}, {42, 45}, {44, 40}};
+    for (unsigned i = 0; i < sizeof(tuning) / sizeof(tuning[0]); ++i) {
+        int speed = seq_note_speed(&note, tuning[i].semitones * 64);
+        /* Reconstruct the integer period as the CPU mixer does. */
+        int period = ((note.sampleTimer << 15) + speed / 2) / speed;
+        if (period != tuning[i].period)
+            return "sample tuning truncates the DS timer before playback";
+    }
+    return NULL;
+}
+
 int main(void) {
     archiveMountSdmc();
     const char *failure = check_voices();
@@ -548,6 +576,7 @@ int main(void) {
     if (!failure) failure = check_fixed_point_envelope();
     if (!failure) failure = check_ds_effect_spare();
     if (!failure) failure = check_unmapped_instrument();
+    if (!failure) failure = check_sample_pitch_range();
     FILE *out = fopen("sdmc:/seq-voices-test.txt", "w");
     if (out) {
         fprintf(out, "%s\n", failure ? failure : "PASS");
