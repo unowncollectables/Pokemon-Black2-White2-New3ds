@@ -12,6 +12,7 @@
 
 #include <3ds.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -264,6 +265,7 @@ typedef struct {
     int samplePitch;
     int key; /* MIDI note including transpose at note-on. */
     bool held;
+    u16 sampleTimer;
     /* ADSR envelope (sampled notes; the synth bakes its own into the
      * generated buffer). attack/decay/sustain/release are the
      * instrument's SNDInstParam bytes after track overrides. The
@@ -542,6 +544,7 @@ typedef struct {
     const u8 *data; /* sampled only; ADPCM: points at the 4-byte header */
     u32 samples;    /* sampled only: total samples incl. ADPCM header samples */
     u32 loopStart;  /* sampled only: loop start in samples */
+    u16 timer; /* sampled only: SWAV playback period */
     u8 defNote, pan;
     u8 attack, decay, sustain, release;
     int duty; /* PSG only: wave[0], 0-7 -> (duty+1)/8 pulse width */
@@ -666,12 +669,10 @@ static BOOL seq_resolve_wave(const SeqSlot *slot, int program, int note, SeqWave
          * falls out: 16777216 / time. (The cry path already does
          * this via its speed derivation; sequences now match.) */
         rate = seq_rd16(info + 2);
-        {
-            int timer = seq_rd16(info + 4);
-            if (timer > 0) {
-                u32 clock = seq_timer_clock();
-                rate = (int)((clock + (u32)timer / 2) / (u32)timer);
-            }
+        out->timer = seq_rd16(info + 4);
+        if (out->timer > 0) {
+            u32 clock = seq_timer_clock();
+            rate = (int)((clock + out->timer / 2u) / out->timer);
         }
         if (rate <= 0) return FALSE;
         out->rate = rate;
@@ -1099,9 +1100,25 @@ static int seq_track_pitch(const SeqTrack *track) {
 }
 
 static int seq_sample_speed(int pitch) {
-    if (pitch <= -36 * 64) return 4096;
-    if (pitch >= 36 * 64) return 262144;
-    return (int)(32768.0f * powf(2.0f, (float)pitch / (12 * 64)));
+    /* Keep the requested pitch until WaveOut knows the sample's rate.
+     * A fixed octave cap flattened the opening movie's high melody. */
+    float speed = 32768.0f * powf(2.0f, (float)pitch / (12 * 64));
+    if (speed < 1.0f) return 1;
+    if (speed >= (float)INT32_MAX) return INT32_MAX;
+    return (int)speed;
+}
+
+static int seq_note_speed(const SeqNote *note, int pitch) {
+    int speed = seq_sample_speed(pitch);
+    if (!note->sampleTimer) return speed;
+
+    /* Nitro truncates the tuned SWAV period before applying timer limits.
+     * Convert that period back to the Q15 speed expected by WaveOut. */
+    u32 numerator = (u32)note->sampleTimer << 15;
+    u32 period = numerator / (u32)speed;
+    if (period < 16) period = 16;
+    else if (period > 65535) period = 65535;
+    return (int)((numerator + period / 2) / period);
 }
 
 /* ---- Modulation (LFO) and portamento ----
@@ -1256,7 +1273,7 @@ static void seq_update_track_pitch(SeqTrack *track) {
         if (note->active && note->wave && note->enveloped && !note->releasing) {
             int total = note->samplePitch + pitch + note->modPitch + note->sweepOffset;
             note->dynPitch = total;
-            NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(total));
+            NNS_SndWaveOutSetSpeed(note->wave, seq_note_speed(note, total));
         }
     }
 }
@@ -1458,7 +1475,7 @@ static bool seq_continue_tied_note(SeqSlot *slot, int trackIdx, int note, int ve
                         voice->sweepOffset;
             s_channels[voice->dsCh].priority = slot->channelPrio + track->priority;
             voice->dynPitch = total;
-            NNS_SndWaveOutSetSpeed(voice->wave, seq_sample_speed(total));
+            NNS_SndWaveOutSetSpeed(voice->wave, seq_note_speed(voice, total));
             seq_apply_note_volume(slot, track, voice);
         }
         ++slot->noteCount;
@@ -1510,7 +1527,8 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     NNSSndWaveFormat format;
     const void *data;
     BOOL loop;
-    int loopStart, samples, rate, speed;
+    int loopStart, samples, rate;
+    int speed = 0x8000;
     int samplePitch = 0;
     int synthBasePitch = 0;
     u32 endTick;
@@ -1573,7 +1591,6 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     endTick = slot->tick + duration;
     if (wave.kind == 0) {
         samplePitch = (key - (int)wave.defNote) * 64;
-        speed = seq_sample_speed(samplePitch + seq_track_pitch(track));
         format = (NNSSndWaveFormat)wave.format;
         data = wave.data;
         loop = wave.loop;
@@ -1607,11 +1624,9 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
             loopStart = 0;
             samples = (int)synthSamples;
             rate = SEQ_SYNTH_RATE;
-            speed = 0x8000;
         } else {
             loop = TRUE;
             samples = seq_synth_loop(&wave, key, &rate, &loopStart);
-            speed = seq_sample_speed(seq_track_pitch(track));
         }
     }
     ++slot->noteCount;
@@ -1622,6 +1637,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         .dsCh = -1, .note = (u8)note, .velocity = (u8)velocity, .instrumentPan = wave.pan,
         .endTick = endTick, .samplePitch = samplePitch, .synthBasePitch = synthBasePitch,
         .key = key,
+        .sampleTimer = wave.kind == 0 ? wave.timer : 0,
         .naturalEnd = duration == 0,
         .held = track->tie && liveEnvelope,
         .attack = wave.attack, .decay = wave.decay, .sustain = wave.sustain,
@@ -1645,7 +1661,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
     seq_note_start_mod(track, voice, duration);
     if (voice->enveloped) {
         int total = samplePitch + seq_track_pitch(track) + voice->sweepOffset;
-        speed = seq_sample_speed(total);
+        speed = seq_note_speed(voice, total);
         voice->dynPitch = total;
     }
     if (!Audio_IsNdspReady()) {
@@ -2350,7 +2366,7 @@ static void seq_envelope_step(SeqSlot *slot, float dt) {
             else pitch += track->transpose * 64 - note->synthBasePitch;
             if (pitch != note->dynPitch) {
                 note->dynPitch = pitch;
-                NNS_SndWaveOutSetSpeed(note->wave, seq_sample_speed(pitch));
+                NNS_SndWaveOutSetSpeed(note->wave, seq_note_speed(note, pitch));
             }
             if (note->modPan != note->appliedModPan) {
                 note->appliedModPan = note->modPan;
