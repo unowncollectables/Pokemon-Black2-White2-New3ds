@@ -332,7 +332,7 @@ typedef struct {
     u8 modDepth, modSpeed, modType, modRange; /* 0xCA-0xCD */
     u16 modDelay;  /* 0xE0, in driver ticks */
     u32 modGen;    /* bumped by 0xCA-0xCD / 0xE0 and the API setters */
-    BOOL portamento; /* the driver's PortamentoBit: 0xC9/0xCE/0xE3 */
+    BOOL portamento; /* the driver's portamento flag: 0xC9/0xCE */
     u8 portaTime;    /* 0xCF */
     BOOL lastCmp;    /* result of the last 0xB8-0xBD compare, read by 0xA2 IF */
     s16 sweepPitch;  /* 0xE3, 1/64 semitones */
@@ -1162,6 +1162,27 @@ static int seq_sweep_offset(const SeqNote *note) {
                  (s64)note->sweepLen);
 }
 
+/* A pitch sweep can play by itself. Portamento additionally offsets
+ * it by the distance from the preceding key. */
+static void seq_note_sweep(const SeqTrack *track, int key, u32 duration,
+                           int *pitch, u32 *length, BOOL *manual) {
+    int total = track->sweepPitch;
+    if (track->portamento) total += (track->portaKey - key) * 64;
+
+    *pitch = total;
+    *length = 0;
+    *manual = FALSE;
+    if (total == 0) return;
+
+    if (track->portaTime == 0) {
+        *length = duration;
+        *manual = TRUE;
+    } else {
+        u32 magnitude = (u32)(total < 0 ? -total : total);
+        *length = (u32)(((u64)magnitude * track->portaTime * track->portaTime) >> 11);
+    }
+}
+
 /* Note-on setup for the LFO and the glide (the driver's NoteOn +
  * UpdatePorta): latch the track's modulation parameters, reset
  * phase and delay, compute the sweep from the previous key, then
@@ -1180,22 +1201,10 @@ static void seq_note_start_mod(SeqTrack *track, SeqNote *voice, u32 durationTick
     voice->modVolDb = 0;
     voice->appliedVolDb = 0;
     voice->appliedModPan = 0;
-    voice->sweepPitch = track->sweepPitch;
     voice->sweepCnt = 0;
-    voice->manualSweep = FALSE;
-    voice->sweepLen = 0;
-    voice->sweepOffset = 0;
-    if (track->portamento) {
-        voice->sweepPitch += (track->portaKey - voice->key) * 64;
-        if (track->portaTime == 0) {
-            voice->sweepLen = durationTicks;
-            voice->manualSweep = TRUE;
-        } else {
-            u32 mag = voice->sweepPitch < 0 ? (u32)-voice->sweepPitch : (u32)voice->sweepPitch;
-            voice->sweepLen = (u32)(((u64)mag * (u32)track->portaTime * (u32)track->portaTime) >> 11);
-        }
-        voice->sweepOffset = seq_sweep_offset(voice);
-    }
+    seq_note_sweep(track, voice->key, durationTicks,
+                   &voice->sweepPitch, &voice->sweepLen, &voice->manualSweep);
+    voice->sweepOffset = seq_sweep_offset(voice);
     track->portaKey = voice->key;
 }
 
@@ -1474,31 +1483,6 @@ static void seq_set_tie(SeqSlot *slot, int trackIdx, bool enabled) {
     slot->tracks[trackIdx].tie = enabled;
 }
 
-/* Read-only preview of the sweep seq_note_start_mod will latch for
- * a note started now, so the synth bake can render the glide. The
- * math is seq_note_start_mod's own (FSS UpdatePorta): the glide
- * starts at the track's 0xE3 sweep pitch plus the portamento-key
- * term and runs for the note's length in sequence ticks when
- * portaTime is 0 (manual), or (|sweep| * portaTime^2) >> 11 driver
- * ticks otherwise. No glide at all when the portamento bit is off. */
-static void seq_synth_sweep_preview(const SeqTrack *track, int key, u32 duration,
-                                    int *outTotal, u32 *outLen, BOOL *outManual) {
-    int total = track->sweepPitch;
-    *outLen = 0;
-    *outManual = FALSE;
-    if (track->portamento) {
-        total += (track->portaKey - key) * 64;
-        if (track->portaTime == 0) {
-            *outLen = duration;
-            *outManual = TRUE;
-        } else {
-            u32 mag = total < 0 ? (u32)-total : (u32)total;
-            *outLen = (u32)(((u64)mag * (u32)track->portaTime * (u32)track->portaTime) >> 11);
-        }
-    }
-    *outTotal = total;
-}
-
 static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32 duration) {
     SeqTrack *track = &slot->tracks[trackIdx];
     SeqWave wave;
@@ -1591,8 +1575,7 @@ static void seq_note_on(SeqSlot *slot, int trackIdx, int note, int velocity, u32
         u32 sweepLen;
         BOOL sweepManual;
         float seqTickSeconds = slot->tempo > 0 ? 1.0f / ((float)slot->tempo * 0.8f) : 0.0f;
-        seq_synth_sweep_preview(track, key, duration,
-                                &sweepTotal, &sweepLen, &sweepManual);
+        seq_note_sweep(track, key, duration, &sweepTotal, &sweepLen, &sweepManual);
         releaseSeconds = 0.0f;
         u32 synthSamples = track->tie ? 0 : seq_synth_note(&wave, key, seq_track_pitch(track), noteSeconds, sweepTotal,
                                           sweepLen, sweepManual, seqTickSeconds,
@@ -2062,9 +2045,8 @@ static void seq_process_events(SeqSlot *slot, int trackIdx) {
                 track->modGen++;
             } else if (op == 0xE1) {
                 slot->tempo = v ? v : 120; /* TEMPO */
-            } else { /* 0xE3 SWEEP PITCH: sets the sweep AND the bit */
+            } else { /* 0xE3 SWEEP PITCH */
                 track->sweepPitch = (s16)v;
-                track->portamento = TRUE;
             }
             continue;
         }
