@@ -7,7 +7,7 @@
 struct NNSSndWaveOut {
     bool allocated;
     bool playing;
-    int pan, speed, volume;
+    int pan, speed, volume, startVolume;
 };
 static struct NNSSndWaveOut s_dspVoices[SEQ_VOICE_SLOTS];
 
@@ -34,6 +34,23 @@ NNSSndWaveOutHandle WaveOut_AllocSequenceOverflowChannel(int overflow) {
     if (voice->allocated) return NULL;
     voice->allocated = voice->playing = true;
     return voice;
+}
+
+bool Audio_IsNdspReady(void) {
+    return true;
+}
+
+BOOL NNS_SndWaveOutStart(NNSSndWaveOutHandle voice, NNSSndWaveFormat format, const void *data,
+                         BOOL loop, int loopStart, int samples, int rate, int volume, int speed, int pan) {
+    (void)format;
+    (void)loop;
+    (void)loopStart;
+    if (!data || samples <= 0 || rate <= 0) return FALSE;
+    voice->playing = true;
+    voice->startVolume = voice->volume = volume;
+    voice->speed = speed;
+    voice->pan = pan;
+    return TRUE;
 }
 
 BOOL NNS_SndWaveOutIsPlaying(NNSSndWaveOutHandle voice) {
@@ -113,15 +130,19 @@ static const char *check_mix(void) {
     SeqTrack *track = &slot->tracks[0];
     slot->volume = slot->fadeVol = s_playerVolume[0] = 127;
     track->volume = track->expression = 127;
-    if (seq_final_volume(slot, track, 127) != 127 || (seq_final_volume(slot, track, 0) & 127))
+    SeqNote full = {.velocity = 127};
+    SeqNote silent = {.velocity = 0};
+    if (seq_note_volume(slot, track, &full) != 127 || (seq_note_volume(slot, track, &silent) & 127))
         return "full and silent mix levels";
     track->volume = 32;
     /* The driver sums decibel-square attenuations and clamps at -72.3 dB
      * (SND_CalcChannelVolume), like Nitro: velocity 2 (-72.1 dB) under a
      * track volume of 32 is silence on the DS too, while velocity 64
      * (-11.9 dB) + 32 (-23.9 dB) is an audible, shifted level. */
-    if (seq_final_volume(slot, track, 2) != SND_CalcChannelVolume(-723)) return "sub-floor mix is DS silence";
-    int quiet = seq_final_volume(slot, track, 64);
+    SeqNote belowFloor = {.velocity = 2};
+    SeqNote quietNote = {.velocity = 64};
+    if (seq_note_volume(slot, track, &belowFloor) != SND_CalcChannelVolume(-723)) return "sub-floor mix is DS silence";
+    int quiet = seq_note_volume(slot, track, &quietNote);
     if (quiet != SND_CalcChannelVolume(-119 - 239) || !(quiet >> 8) || !(quiet & 127))
         return "quiet mix keeps its level and shift";
 
@@ -150,7 +171,7 @@ static const char *check_tied_sample(void) {
     slot->tick = 50;
     u64 allocations = s_channelOrder;
     if (!seq_continue_tied_note(slot, 0, 72, 96, 0) || note->wave != wave || s_channelOrder != allocations ||
-        note->velocity != 96 || wave->speed != 65536 || wave->volume != seq_final_volume(slot, track, 96))
+        note->velocity != 96 || wave->speed != 65536 || wave->volume != seq_note_volume(slot, track, note))
         return "tied note changes pitch and velocity without restarting";
 
     seq_set_tie(slot, 0, false);
@@ -602,6 +623,39 @@ static const char *check_sample_pitch_range(void) {
     return NULL;
 }
 
+static const char *check_sweep_independent_of_portamento(void) {
+    static u8 events[] = {
+        0xe3, 0x00, 0x00, 0x80, 1,
+        0xe3, 0x80, 0x00, 0x80, 1,
+        0xc9, 60, 0xe3, 0x00, 0x00, 0x80, 1,
+    };
+    SeqSlot *slot = &s_slots[0];
+    memset(slot, 0, sizeof *slot);
+    slot->seqData = events;
+    slot->seqLen = sizeof events;
+    SeqTrack *track = &slot->tracks[0];
+    track->pos = events;
+    track->active = TRUE;
+    track->portaKey = 60;
+    SeqNote voice = {.key = 62};
+
+    seq_process_events(slot, 0);
+    seq_note_start_mod(track, &voice, 71);
+    if (track->portamento || voice.sweepOffset != 0 || voice.sweepLen != 0)
+        return "zero sweep preserves a new note's pitch";
+
+    seq_process_events(slot, 0);
+    seq_note_start_mod(track, &voice, 71);
+    if (track->portamento || voice.sweepOffset != 128 || voice.sweepLen != 71 || !voice.manualSweep)
+        return "an explicit sweep plays with portamento disabled";
+
+    seq_process_events(slot, 0);
+    seq_note_start_mod(track, &voice, 71);
+    if (!track->portamento || voice.sweepOffset != -128 || voice.sweepLen != 71)
+        return "portamento still glides from the previous key";
+    return NULL;
+}
+
 int main(void) {
     archiveMountSdmc();
     const char *failure = check_voices();
@@ -621,6 +675,7 @@ int main(void) {
     if (!failure) failure = check_ds_effect_spare();
     if (!failure) failure = check_unmapped_instrument();
     if (!failure) failure = check_sample_start_volume();
+    if (!failure) failure = check_sweep_independent_of_portamento();
     if (!failure) failure = check_sample_pitch_range();
     FILE *out = fopen("sdmc:/seq-voices-test.txt", "w");
     if (out) {
