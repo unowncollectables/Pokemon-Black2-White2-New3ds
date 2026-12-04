@@ -2,8 +2,10 @@
 #include "snd_arc.h"
 
 #include "log.h"
+#include "seq_player.h"
 #include "nitro/fs.h"
 
+#include <3ds.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,9 +23,15 @@ static uint32_t le32(const uint8_t *p) {
     return le16(p) | le16(p + 2) << 16;
 }
 
+static LightLock s_arcReadLock;
+
 static int read_at(FSFile *file, uint64_t offset, void *out, unsigned size) {
-    return offset + size <= FS_GetLength(file) && FS_SeekFile(file, (s32)offset, FS_SEEK_SET)
-           && FS_ReadFile(file, out, (s32)size) == (s32)size;
+    /* The BGM loader and SFX starts share the same file cursor. */
+    LightLock_Lock(&s_arcReadLock);
+    int result = offset + size <= FS_GetLength(file) && FS_SeekFile(file, (s32)offset, FS_SEEK_SET)
+                 && FS_ReadFile(file, out, (s32)size) == (s32)size;
+    LightLock_Unlock(&s_arcReadLock);
+    return result;
 }
 
 static struct {
@@ -181,9 +189,8 @@ void *NNS_SndArcGetFileAddress(u32 fileId) {
 }
 
 static void release_heap_file(void *mem, u32 size, u32 fileId, u32 unused) {
-    (void)size;
     (void)unused;
-    if (NNS_SndArcGetFileAddress(fileId) == mem) NNS_SndArcSetFileAddress(fileId, NULL);
+    SeqPlayer_ReleaseArchiveFile(fileId, mem, size);
 }
 
 static BOOL load_heap_file(u32 fileId, const char *magic, NNSSndHeapHandle heap) {
@@ -205,7 +212,7 @@ static BOOL load_heap_file(u32 fileId, const char *magic, NNSSndHeapHandle heap)
     return mem && NNS_SndArcGetFileAddress(fileId) == mem;
 }
 
-static BOOL load_bank(int bankNo, u32 flags, NNSSndHeapHandle heap) {
+BOOL SndArc_LoadBank(int bankNo, u32 flags, NNSSndHeapHandle heap) {
     const NNSSndArcBankInfo *bank = SndArc_GetBankInfo(bankNo);
     if (!bank) return FALSE;
     if ((flags & NNS_SND_ARC_LOAD_BANK) && !load_heap_file(bank->fileId, "SBNK", heap)) return FALSE;
@@ -220,7 +227,7 @@ static BOOL load_bank(int bankNo, u32 flags, NNSSndHeapHandle heap) {
 
 BOOL NNS_SndArcLoadSeqEx(int seqNo, u32 flags, NNSSndHeapHandle heap) {
     const NNSSndArcSeqInfo *seq = SndArc_GetSeqInfo(seqNo);
-    if (!seq || !load_bank(seq->param.bankNo, flags, heap)) return FALSE;
+    if (!seq || !SndArc_LoadBank(seq->param.bankNo, flags, heap)) return FALSE;
     return !(flags & NNS_SND_ARC_LOAD_SEQ) || load_heap_file(seq->fileId, "SSEQ", heap);
 }
 
@@ -243,7 +250,7 @@ BOOL NNS_SndArcLoadGroup(int groupNo, NNSSndHeapHandle heap) {
             if (!NNS_SndArcLoadSeqEx(item->index, item->loadFlag, heap)) return FALSE;
             break;
         case 1: /* instrument bank */
-            if (!load_bank(item->index, item->loadFlag, heap)) return FALSE;
+            if (!SndArc_LoadBank(item->index, item->loadFlag, heap)) return FALSE;
             break;
         case 2: /* wave archive */
             if ((item->loadFlag & NNS_SND_ARC_LOAD_WAVE) && !NNS_SndArcLoadWaveArc(item->index, heap)) return FALSE;
