@@ -5,6 +5,9 @@
 // (https://github.com/ds-pokemon-hacking/swan, GPL-3.0); the works' layouts, their field names and the constants are
 // our own. The code was first written by mariano54 on their parallel-decomp branch.
 #include "types.h"
+#ifdef PBW2_N3DS
+#include "pbw2_field_wild.h"
+#endif
 #include "app/c_gear/c_gear_sw.h"
 #include "app/ui/shortcut_menu.h"
 #include "communication/union/union_actor.h"
@@ -304,6 +307,14 @@ static GameEvent *FieldEventProvider_Grid_CheckForEvent(GameSystem *gsys, Field 
     if (event != NULL) {
         return event;
     }
+#ifdef PBW2_N3DS
+    if (wk.stepped) {
+        event = PbW2_WildCheckContact(field, TRUE, FALSE);
+        if (event != NULL) {
+            return event;
+        }
+    }
+#endif
     event = CheckCallRandomEncounter(&wk, gsys, field);
     if (event != NULL) {
         return event;
@@ -357,6 +368,12 @@ static GameEvent *FieldEventProvider_Grid_CheckForEvent(GameSystem *gsys, Field 
                 return EventScriptCall_Create(gsys, scrId, NULL, wk.heapId);
             }
         }
+#ifdef PBW2_N3DS
+        event = PbW2_WildCheckContact(field, FALSE, TRUE);
+        if (event != NULL) {
+            return event;
+        }
+#endif
     }
     if (wk.observeStatus == PLAYER_OBSERVE_END || wk.observeStatus == PLAYER_OBSERVE_NONE) {
         event = CheckSurfExitEvent(&wk, gsys, field);

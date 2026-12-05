@@ -91,9 +91,9 @@ LIB_GAME_OBJS := \
 	$(foreach o,$(LIB_GAME_GFD),../build/n3ds/$(GAME_SYM)/obj/lib/nnsys/src/gfd/$(o)) \
 	$(foreach o,$(LIB_GAME_G3D),../build/n3ds/$(GAME_SYM)/obj/lib/nnsys/src/g3d/$(o)) \
 	$(foreach o,$(LIB_GAME_SPL),../build/n3ds/$(GAME_SYM)/obj/lib/spl/src/$(o))
-CFLAGS += -DPBW2_LINK_GAME=1
+CFLAGS += -DPBW2_LINK_GAME=1 -iquote$(CURDIR)/../build/include/generated
 CFLAGS += $(shell for d in $(CURDIR)/../lib/*/include; do echo -I$$d; done)
-SHELL_SRC += source/game_thread.c source/follower.c source/follower_behaviour.c source/celebrate.c source/play_qol.c source/hunt.c source/companion.c nitro/mi_host.c nitro/ic_dc_host.c \
+SHELL_SRC += source/game_thread.c source/follower.c source/follower_behaviour.c source/celebrate.c source/play_qol.c source/hunt.c source/companion.c source/field_wild.c nitro/mi_host.c nitro/ic_dc_host.c \
 	nitro/os_more_host.c nitro/os_thread_host.c nitro/rom_header_host.c nitro/pm_host.c nitro/pxi_host.c \
 	nitro/pxi_service.c nitro/cp_div_host.c nitro/nvram_host.c nitro/dtcm_host.c nitro/link_syms.c nitro/overlay_host.c nitro/scene.c \
 	nitro/overlay_ids.c nitro/overlay_id_decode_gen.c nitro/nitro_stubs.c nitro/nns_title_stubs.c nitro/title_link_syms.c \
@@ -146,6 +146,18 @@ $(BUILD)/follower_native.elf: tests/follower_native.c source/follower.c
 	$(CC) $(CFLAGS) $(GAMEFLAGS) $< $(LDFLAGS) $(LIBPATHS) $(LIBS) -o $@
 
 $(BUILD)/follower_native.3dsx: $(BUILD)/follower_native.elf
+	3dsxtool $< $@
+
+# Visible wild Pokemon: contact, Repel, story partner, roamer/N flags and
+# the setting-off path. Uses the game's own map_attr.c tile predicates.
+.PHONY: test-field-wild
+test-field-wild: $(BUILD)/field_wild.3dsx
+
+FIELD_WILD_ATTR := ../build/n3ds/$(GAME_SYM)/obj/src/field/map/map_attr.o
+$(BUILD)/field_wild.elf: tests/field_wild.c source/field_wild.c $(FIELD_WILD_ATTR)
+	$(CC) $(CFLAGS) $(GAMEFLAGS) $< $(FIELD_WILD_ATTR) $(LDFLAGS) $(LIBPATHS) $(LIBS) -o $@
+
+$(BUILD)/field_wild.3dsx: $(BUILD)/field_wild.elf
 	3dsxtool $< $@
 endif
 else

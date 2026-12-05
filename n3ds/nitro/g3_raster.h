@@ -206,5 +206,6 @@ void PbW2_G3RasterBeforeLcdcWrite(u32 address, u32 bytes);
  * folded into the PICA cache key so a cached upload can never go
  * stale across a follower change. */
 #define PBW2_FOLLOWER_TEX_ADDR 0x7FFF8u
-void PbW2_G3FollowerSetTexture(const u8 *indices, const u16 *palNormal, const u16 *palShiny,
-                               unsigned frameSize, bool shiny, u32 generation);
+#define PBW2_FIELD_SPRITE_ADDRESS(slot) (PBW2_FOLLOWER_TEX_ADDR - (slot) * 8u)
+#define PBW2_FIELD_SPRITE_SLOTS 7
+void PbW2_G3SetFieldSprite(unsigned slot, const u8 *indices, const u16 *palette, unsigned frameSize);
