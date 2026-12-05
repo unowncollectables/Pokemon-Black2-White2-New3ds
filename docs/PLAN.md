@@ -81,10 +81,26 @@ Initial candidates:
 
 - Sharp text, both screens, using the frame's present flags.
 - Wide view.
-- Followers.
+- Followers. The target is the stock SoulSilver companion experience plus the
+  sister port's gameplay patches, adapted to Unova. In Play settings, Following
+  Pokémon defaults off and Follower slot defaults to the first healthy party
+  Pokémon. Finish species, form, sex and shiny coverage, field transitions,
+  indoor size limits, story-partner behavior, and context-sensitive
+  interactions such as item finds and reactions to locations, health and mood.
+- Living overworld Pokémon. Use B2W2's own habitat and encounter rules for
+  visible wilds in grass, caves and water, including rare encounters, roamers
+  and Repel. The Pokémon shown on the map must match the one that enters battle.
+  Cover collision with players and NPCs, approach and escape behavior, encounter
+  cleanup, ambient flyers, flocking, naps, weather reactions and interactions
+  with your follower. Use Unova locations and schedules for town residents.
+  Keep the new gameplay off by default in Play settings and keep the original
+  scripted encounters and cartridge save format.
 - Shiny tracker, in its own file, not in the `.sav`.
 - Mobile PC, opened by the player, never an automatic save and never a relaunch.
 - Bottom-screen apps that hide while the game is using the touch screen itself.
+
+The [SoulSilver settings reference](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds/blob/934db6c453bcb8f1882765b5f80ba51daef2d72f/soulsilver3ds/full/README_settings.txt)
+documents the patched follower options and visible Pokémon behaviors.
 
 ## Polish
 

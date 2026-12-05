@@ -69,6 +69,13 @@ int PbW2_VramResolveArm(const void *ptr, u32 *arm_out) {
 }
 void *PbW2_VramMap(const void *addr) { return (void *)addr; }
 void PbW2_VramNoteLoad(u32 bytes) { (void)bytes; }
+unsigned PbW2_VramFillRanges(u32 address, u32 bytes, u32 *starts, u32 *lengths) {
+    (void)address;
+    (void)bytes;
+    (void)starts;
+    (void)lengths;
+    return 0;
+}
 void PbW2_VramNoteLcdcWrite(u32 address, u32 bytes) {
     (void)address;
     (void)bytes;

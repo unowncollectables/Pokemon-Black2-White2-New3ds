@@ -11,3 +11,6 @@
  * party slot. Empty, egg, or fainted slots fall back to the lead.
  * Never writes the feed or the save. */
 unsigned PbW2_FollowerEffectiveSlot(const PbW2FollowerFeed *feed);
+
+unsigned PbW2_LoadFieldSprite(unsigned slot, u16 species, u8 form, u8 sex, BOOL shiny);
+void PbW2_DrawFieldSprite(unsigned slot, unsigned side, int frame, VecFx32 centre, fx32 half, fx32 yOffset);

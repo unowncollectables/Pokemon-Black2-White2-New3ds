@@ -171,6 +171,7 @@ static const char *const kBoolLabels[] = { "OFF", "ON" };
 static const char *const kGpuComposeLabels[] = { "OFF", "CENSUS", "DRAW" };
 static const char *const kG3ThreadLabels[] = { "OFF", "CHECK", "ON" };
 static const char *const kLoudnessLabels[] = { "ORIGINAL", "CLEAN", "LOUD", "MAX" };
+static const char *const kWildLabels[] = { "OFF", "WILD", "WILD + TOWNS" };
 static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
 static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
 static const char *const kStereoStrengthLabels[] = { "1X", "1.5X", "2X" };
@@ -224,6 +225,8 @@ static const RowDef s_playRows[] = {
     { "Fast text", "fast_text", kFastTextLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "Print more letters each frame than the in-game text-speed option. Off uses the game's own speed." },
     { "Hold B to skip text", "text_hold_b", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Holding B prints the current text box instantly and advances finished boxes. It does not pick yes/no or menu choices." },
     { "Auto-advance text", "text_auto", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Finished text boxes continue after a short pause, without a button. Off = unchanged." },
+    { "Overworld Pokémon", "wild_vis", kWildLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE,
+      "Wild Pokémon appear on the map; walk into one to battle. WILD + TOWNS also adds local residents. Off = unchanged." },
 };
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
@@ -382,7 +385,11 @@ static int row_value(const RowDef *row) {
         int fileMode = logger_file_mode();
         return fileMode >= 0 ? fileMode : logger_default_mode();
     }
-    if (row->key) return PbW2_ConfigGetInt(row->key, 0);
+    if (row->key) {
+        int value = PbW2_ConfigGetInt(row->key, 0);
+        if (row->labels == kBoolLabels) return value != 0;
+        return value >= 0 && value < row->nLabels ? value : 0;
+    }
     return 0;
 }
 

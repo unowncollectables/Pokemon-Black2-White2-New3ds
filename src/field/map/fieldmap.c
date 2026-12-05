@@ -57,6 +57,7 @@
 #include "upd_prof.h"
 #include "constants/directions.h"
 #include "constants/pokemon.h"
+#include "pbw2_field_wild.h"
 #include "pml/poke_party.h"
 #endif
 #include "gfl/billboard_actor.h"
@@ -544,6 +545,56 @@ u32 FieldRoutine_MapSpawnFinish(GameSystem *gsys, Field *field) {
 }
 
 #ifdef PBW2_N3DS
+u16 PbW2_FollowerTerrainClass(Field *field, const VecFx32 *pos) {
+    return GetTileClass(GetTileTypeAtPos(field->g3DMapper, pos));
+}
+
+BOOL PbW2_FollowerFindReturnTile(Field *field, VecFx32 *position) {
+    if (field->actorSystem == NULL) {
+        return FALSE;
+    }
+    FieldActor *player = FindPlayerFieldActor(field->actorSystem);
+    if (player == NULL) {
+        return FALSE;
+    }
+    u16 face = GetActorFaceDir(player);
+    if (face > DIR_RIGHT) {
+        return FALSE;
+    }
+
+    GridPos grid;
+    FldAct_GetGPos(player, &grid);
+    VecFx32 playerPos;
+    CopyActorPosAllAdd(player, &playerPos);
+    EventData *events = GameData_GetEventData(field->gameData);
+    // Try behind the player, then either side, then in front.
+    u16 side = (face == DIR_UP || face == DIR_DOWN) ? DIR_LEFT : DIR_UP;
+    u16 directions[] = { GetInverseDirection(face), side, GetInverseDirection(side), face };
+    for (unsigned i = 0; i < NELEMS(directions); i++) {
+        u16 direction = directions[i];
+        if (ActorRouteCollCheckOneTileInDir(player, direction) != 0) {
+            continue;
+        }
+        s16 x = grid.x + GetDirectionVectorCompX(direction);
+        s16 z = grid.z + GetDirectionVectorCompZ(direction);
+        VecFx32 candidate;
+        ConvGXZToVector(x, z, &candidate);
+        candidate.y = playerPos.y;
+        MapTerrainBuf terrain;
+        if (!GetTerrainAtPosByActor(player, &candidate, &terrain) || terrain.tileType == TILE_TYPE_NONE ||
+            (GetTileFlags(terrain.tileType) & TILE_FLAG_WATER) ||
+            MATH_ABS(terrain.height - playerPos.y) >= FX32_CONST(8)) {
+            continue;
+        }
+        candidate.y = terrain.height;
+        if (GetWarpAtPosition(events, &candidate) == 0xffff) {
+            *position = candidate;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 /* Followers Stage 1 publication feed (followers-design.md SS6.1 +
  * SS5B.2 feed v2). Runs once per field frame after the actor update:
  * publishes ONLY -- creates no actor, sets no flag, writes no work
@@ -580,25 +631,13 @@ static void PbW2_FollowerPublish(GameSystem *gsys, Field *field) {
         feed->stepProgress = frac;
     }
     feed->zoneId = field->zoneId;
-    /* Terrain class at the follower's tile: one tile behind the
-     * player, against the facing direction. Raw tile type -- the
-     * behaviour layer (Stage 6B) owns the class table. */
-    {
-        VecFx32 behind = feed->worldPos;
-        const fx32 tile = 16 * FX32_ONE;
-        if (feed->faceDir == DIR_UP) behind.z += tile;
-        else if (feed->faceDir == DIR_DOWN) behind.z -= tile;
-        else if (feed->faceDir == DIR_LEFT) behind.x += tile;
-        else if (feed->faceDir == DIR_RIGHT) behind.x -= tile;
-        feed->terrainAtFollower = GetTileTypeAtPos(field->g3DMapper, &behind);
-        feed->terrainClassAtFollower = GetTileClass(feed->terrainAtFollower);
-    }
     /* Behaviour Stage 2: pressed-this-frame pad keys for the port
      * layer's talk-to check (face the follower, press A). */
     feed->pressedKeys = GCTX_HIDGetPressedKeys();
     feed->weatherId = GetNowWeather(field->gameData);
     feed->dayPeriod = Field_GetDayPeriod(field);
     feed->exState = FieldPlayer_GetExState(field->player);
+    feed->storyPartner = GameData_CheckPairFlag(field->gameData);
     feed->scriptOwnsField = GSYS_GetEventRunningFlag(gsys) || GSYS_GetNowEvent(gsys) != NULL;
     if (partyCadence-- == 0) {
         partyCadence = 30;
@@ -706,6 +745,7 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
     PBW2_UPD_END(UPD_R_ACTOR);
     PBW2_UPD_BEGIN(UPD_R_PORT);
     PbW2_FollowerPublish(gsys, field);
+    PbW2_WildUpdate(field);
     /* Stereo parallax scene signal: one note per field update, at
      * the follower feed's publication point, so the rasterizer can
      * classify the frames this update produces as field frames. */
@@ -809,6 +849,11 @@ u32 FieldRoutine_RunAltFrame(GameSystem *gsys, Field *field) {
 u32 FieldRoutine_MapUnload(GameSystem *gsys, Field *field) {
     GameData *gameData;
 
+#ifdef PBW2_N3DS
+    g_PbW2FollowerFeed.valid = FALSE;
+    g_PbW2FollowerFeed.mapGeneration++;
+    PbW2_WildClear();
+#endif
     FesGimmick_DeleteSparkles(field->fesGimmick);
     EncEff_Free(field->encEff);
     Fld3DCi_Free(field->g3dCi);
@@ -1663,7 +1708,8 @@ void FieldRenderPhase2_Fieldmap(Field *field) {
      * right after the actor billboards, through the same G3 path
      * (followers-design.md SS6.1). It is not an actor: no collision,
      * no script visibility, no save state. */
-    PbW2_FollowerDraw();
+    PbW2_FollowerDraw(field);
+    PbW2_WildDraw();
 #endif
     BillboardActorSys_Draw(field->wildEffectBillboardActor, field->g3dCamera, field->g3dLights);
     if (field->unionEffect != NULL) {

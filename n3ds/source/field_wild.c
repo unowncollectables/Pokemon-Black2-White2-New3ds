@@ -1,0 +1,362 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "pbw2_field_wild.h"
+
+#include "config.h"
+#include "constants/directions.h"
+#include "constants/pokemon.h"
+#include "constants/species.h"
+#include "constants/zones.h"
+#include "field/actor/field_actor.h"
+#include "field/encounter/enc_pokeset.h"
+#include "field/encounter/event_wild_battle.h"
+#include "field/event/event_battle.h"
+#include "field/event/event_data.h"
+#include "field/field.h"
+#include "field/map/field_controller.h"
+#include "field/map/field_g3d_mapper.h"
+#include "field/map/fieldmap.h"
+#include "field/map/zone.h"
+#include "field/player/field_player.h"
+#include "follower.h"
+#include "g3_raster.h"
+#include "gfl/sound.h"
+#include "log.h"
+#include "pml/poke_party.h"
+#include "system/btl_setup.h"
+#include "system/field_event.h"
+#include "system/game_data.h"
+#include "system/rtc.h"
+#include "system/savedata/save_control.h"
+#include "system/zone_weather.h"
+
+#include <string.h>
+
+enum { WILD_COUNT = PBW2_FIELD_SPRITE_SLOTS - 1, STEP_FRAMES = 16, DESPAWN_TILES = 12 };
+enum { WANDER, CURIOUS, SHY };
+
+typedef struct {
+    PartyPkm pkm;
+    u16 species;
+    u8 form, side, dir, temperament;
+    BOOL resident;
+    u8 nIndex;
+    u32 battleFlags;
+    int habitat;
+    VecFx32 from, to;
+    s16 x, z, homeX, homeZ;
+    unsigned step, wait, age, nap;
+} FieldWild;
+
+static FieldWild s_wild[WILD_COUNT];
+static Field *s_field;
+static u16 s_zone;
+static u32 s_random = 1;
+static unsigned s_townWait;
+static BOOL s_draw, s_noticed;
+
+/* Ambient movement has its own RNG so an idle town never consumes battle rolls. */
+static unsigned wild_random(unsigned limit) {
+    s_random = s_random * 1664525u + 1013904223u;
+    return (s_random >> 8) % limit;
+}
+
+static int wild_mode(void) {
+    int mode = PbW2_ConfigGetInt("wild_vis", 0);
+    return mode == 1 || mode == 2 ? mode : 0;
+}
+
+void PbW2_WildClear(void) {
+    memset(s_wild, 0, sizeof s_wild);
+    s_field = NULL;
+    s_townWait = 0;
+    s_draw = s_noticed = FALSE;
+}
+
+static void enter_zone(Field *field) {
+    u16 zone = Field_GetPlayerStateZoneID(field);
+    if (s_field != field || s_zone != zone) {
+        PbW2_WildClear();
+        s_field = field;
+        s_zone = zone;
+        s_random ^= (u32)zone << 16;
+    }
+}
+
+static int distance(int x, int z) {
+    return (x < 0 ? -x : x) + (z < 0 ? -z : z);
+}
+
+static int tile_index(fx32 coordinate) {
+    return coordinate >> (FX32_SHIFT + 4);
+}
+
+static BOOL habitat_matches(int habitat, u32 tile) {
+    if (!MapTile_IsValid(tile) || MapTile_BlocksCollision(tile)) return FALSE;
+    u32 flags = GetTileFlags(tile);
+    u16 kind = GetTileClass(tile);
+    if (habitat == ENCTYPE_NONE) return !(flags & (TILE_FLAG_WATER | TILE_FLAG_ENCOUNT)) && kind == TILE_CLASS_NORMAL;
+    if (!(flags & TILE_FLAG_ENCOUNT)) return FALSE;
+    if (flags & TILE_FLAG_WATER) return habitat == ENCTYPE_SURF;
+    return habitat == (MapTile_IsTallGrassDoubleBtl(kind) ? ENCTYPE_GRASS_RARE : ENCTYPE_GRASS);
+}
+
+/* Check both ends of an interpolating wild's step. The game owns every NPC
+ * and warp, and its mapper supplies the height for each candidate. */
+static BOOL can_stand(EncountSystem *sys, int x, int z, fx32 height, int habitat, VecFx32 *pos) {
+    FieldActor *player = FieldPlayer_GetActor(Field_GetPlayer(sys->field));
+    if (player == NULL || (GetGPosX(player) == x && GetGPosZ(player) == z)) return FALSE;
+    ConvGXZToVector(x, z, pos);
+    pos->y = height;
+    FieldG3DMapper *mapper = Field_GetG3DMapper(sys->field);
+    if (FieldG3DMapper_IsPosOutOfBounds(mapper, pos)) return FALSE;
+    MapMatrix *matrix = GetMapMatrixSystem(sys->gameData);
+    if (matrix && RangeCheckChunkCoordinateWorld(matrix, pos->x, pos->z)) {
+        u16 zone = GetZoneIDAtMatrixXZWorld(matrix, pos->x, pos->z);
+        if (zone != MATRIX_ZONE_NONE && zone != s_zone) return FALSE;
+    }
+    MapTerrainBuf terrain;
+    if (!GetTerrainAtPosByActor(player, pos, &terrain) || !habitat_matches(habitat, terrain.tileType) ||
+        terrain.height - height >= FX32_CONST(8) || height - terrain.height >= FX32_CONST(8)) return FALSE;
+    pos->y = terrain.height;
+    if (CheckActorNewPosOtherActorCollision(player, x, (s16)((pos->y >> 4) / FX32_ONE), z) ||
+        GetWarpAtPosition(GameData_GetEventData(sys->gameData), pos) != 0xffff) return FALSE;
+    for (unsigned i = 0; i < WILD_COUNT; ++i) {
+        FieldWild *other = &s_wild[i];
+        if (other->species && ((other->x == x && other->z == z) ||
+            (other->step < STEP_FRAMES && tile_index(other->from.x) == x && tile_index(other->from.z) == z))) return FALSE;
+    }
+    return TRUE;
+}
+
+static FieldWild *place(EncountSystem *sys, u16 species, u8 form, u8 sex, BOOL shiny, int habitat) {
+    unsigned slot = 0;
+    while (slot < WILD_COUNT && s_wild[slot].species) ++slot;
+    if (slot == WILD_COUNT) return NULL;
+    FieldActor *player = FieldPlayer_GetActor(Field_GetPlayer(sys->field));
+    if (!player) return NULL;
+    int px = GetGPosX(player), pz = GetGPosZ(player);
+    unsigned first = wild_random(4);
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned dir = (first + i) % 4;
+        int dx = GetDirectionVectorCompX(dir), dz = GetDirectionVectorCompZ(dir);
+        VecFx32 next, pos;
+        if (!can_stand(sys, px + dx, pz + dz, GetActorPosY(player), habitat, &pos)) continue;
+        for (unsigned n = 2; n <= 3; ++n) {
+            if (!can_stand(sys, px + (int)n * dx, pz + (int)n * dz, pos.y, habitat, &next)) break;
+            pos = next;
+        }
+        unsigned side = PbW2_LoadFieldSprite(slot + 1, species, form, sex, shiny);
+        if (!side) return NULL;
+        FieldWild *wild = &s_wild[slot];
+        *wild = (FieldWild){ .species = species, .form = form, .side = side, .dir = GetInverseDirection(dir),
+            .habitat = habitat, .resident = habitat == ENCTYPE_NONE, .from = pos, .to = pos,
+            .step = STEP_FRAMES, .wait = 45 + wild_random(60), .temperament = wild_random(3) };
+        wild->homeX = wild->x = tile_index(pos.x);
+        wild->homeZ = wild->z = tile_index(pos.z);
+        Log_Line("WILD", "zone=%u species=%u slot=%u tile=(%d,%d) habitat=%d", s_zone, species, slot + 1, wild->x, wild->z, habitat);
+        return wild;
+    }
+    return NULL;
+}
+
+BOOL PbW2_WildPlaceEncounter(EncountSystem *sys, BtlSetup *setup, int encType, u8 nIndex) {
+    if (!wild_mode() || Field_GetResolvedControllerTypeID(sys->field) != FIELDMAP_CTRL_TYPE_GRID) return FALSE;
+    enter_zone(sys->field);
+    PartyPkm *pkm = PokeParty_GetPkm(BtlSetup_GetParty(setup, 1), 0);
+    u16 species = PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
+    u32 flags = BtlSetup_CheckFlag(setup, BTL_SETUP_FLAG_ROAMING | BTL_SETUP_FLAG_N_POKEMON | BTL_SETUP_FLAG_DARK_GRASS);
+    if (flags & (BTL_SETUP_FLAG_ROAMING | BTL_SETUP_FLAG_N_POKEMON)) {
+        for (unsigned i = 0; i < WILD_COUNT; ++i) {
+            if (s_wild[i].species == species && s_wild[i].battleFlags == flags && s_wild[i].nIndex == nIndex) return TRUE;
+        }
+    }
+    u8 form = PokeParty_GetParam(pkm, PKM_PARAM_FORM, NULL);
+    FieldWild *wild = place(sys, species, form, PokeParty_GetSex(pkm), PokeParty_IsRare(pkm), encType);
+    if (!wild) return FALSE;
+    wild->pkm = *pkm;
+    wild->battleFlags = flags;
+    wild->nIndex = nIndex;
+    return TRUE;
+}
+
+static const struct {
+    u16 zone, day, night;
+} s_residents[] = {
+    {ZONE_ASPERTIA_CITY, SPECIES_PIDOVE, SPECIES_PURRLOIN},
+    {ZONE_FLOCCESY_TOWN, SPECIES_LILLIPUP, SPECIES_MAREEP},
+    {ZONE_VIRBANK_CITY, SPECIES_KOFFING, SPECIES_MAGNEMITE},
+    {ZONE_CASTELIA_CITY, SPECIES_PIDOVE, SPECIES_TRUBBISH},
+    {ZONE_NIMBASA_CITY, SPECIES_EMOLGA, SPECIES_JOLTIK},
+    {ZONE_DRIFTVEIL_CITY, SPECIES_TIMBURR, SPECIES_DRILBUR},
+    {ZONE_MISTRALTON_CITY, SPECIES_DUCKLETT, SPECIES_WOOBAT},
+    {ZONE_LENTIMAS_TOWN, SPECIES_NUMEL, SPECIES_TRAPINCH},
+    {ZONE_UNDELLA_TOWN, SPECIES_WINGULL, SPECIES_FRILLISH},
+    {ZONE_LACUNOSA_TOWN, SPECIES_SWADLOON, SPECIES_ROSELIA},
+    {ZONE_OPELUCID_CITY, SPECIES_AXEW, SPECIES_FERROSEED},
+    {ZONE_HUMILAU_CITY, SPECIES_PELIPPER, SPECIES_CORSOLA},
+    {ZONE_ICIRRUS_CITY, SPECIES_CROAGUNK, SPECIES_STUNFISK},
+    {ZONE_STRIATON_CITY, SPECIES_PANSAGE, SPECIES_MUNNA},
+    {ZONE_NACRENE_CITY, SPECIES_TIMBURR, SPECIES_YAMASK},
+    {ZONE_ACCUMULA_TOWN, SPECIES_LILLIPUP, SPECIES_PURRLOIN},
+    {ZONE_NUVEMA_TOWN, SPECIES_PATRAT, SPECIES_WATCHOG},
+    {ZONE_ANVILLE_TOWN, SPECIES_PANSAGE, SPECIES_KLINK},
+};
+
+static void populate_town(EncountSystem *sys, BOOL night) {
+    for (unsigned i = 0; i < sizeof s_residents / sizeof s_residents[0]; ++i) {
+        if (s_residents[i].zone != s_zone) continue;
+        u16 species = night ? s_residents[i].night : s_residents[i].day;
+        for (unsigned j = 0; j < WILD_COUNT; ++j) {
+            if (!s_wild[j].resident) continue;
+            if (s_wild[j].species == species) return;
+            s_wild[j] = (FieldWild){0};
+        }
+        place(sys, species, 0, 0, FALSE, ENCTYPE_NONE);
+        return;
+    }
+}
+
+static void wander(EncountSystem *sys, FieldWild *wild, int px, int pz, BOOL quiet) {
+    int dx = px - wild->x, dz = pz - wild->z;
+    int range = distance(dx, dz);
+    unsigned dir = wild_random(4);
+    /* Nearby members of the same species occasionally regroup. The player's
+     * approach takes priority for shy and curious individuals. */
+    if (range > 4 || wild->temperament == WANDER) {
+        for (unsigned i = 0; i < WILD_COUNT; ++i) {
+            FieldWild *other = &s_wild[i];
+            int groupX = other->x - wild->x, groupZ = other->z - wild->z;
+            int gap = distance(groupX, groupZ);
+            if (other->species != wild->species || gap < 3 || gap > 6 || wild_random(3)) continue;
+            dir = distance(groupX, 0) > distance(0, groupZ) ?
+                (groupX < 0 ? DIR_LEFT : DIR_RIGHT) : (groupZ < 0 ? DIR_UP : DIR_DOWN);
+            break;
+        }
+    } else {
+        dir = distance(dx, 0) > distance(0, dz) ? (dx < 0 ? DIR_LEFT : DIR_RIGHT) : (dz < 0 ? DIR_UP : DIR_DOWN);
+        if (wild->temperament == SHY) dir = GetInverseDirection(dir);
+    }
+    wild->dir = dir;
+    wild->wait = (quiet ? 95 : 35) + wild_random(80);
+    int x = wild->x + GetDirectionVectorCompX(dir), z = wild->z + GetDirectionVectorCompZ(dir);
+    VecFx32 next;
+    if (distance(x - wild->homeX, z - wild->homeZ) > 4 ||
+        !can_stand(sys, x, z, wild->to.y, wild->habitat, &next)) return;
+    wild->from = wild->to;
+    wild->to = next;
+    wild->x = x;
+    wild->z = z;
+    wild->step = 0;
+}
+
+void PbW2_WildUpdate(Field *field) {
+    int mode = wild_mode();
+    if (!mode || Field_GetResolvedControllerTypeID(field) != FIELDMAP_CTRL_TYPE_GRID) {
+        if (s_field) PbW2_WildClear();
+        return;
+    }
+    enter_zone(field);
+    const PbW2FollowerFeed *feed = &g_PbW2FollowerFeed;
+    s_draw = feed->valid && !feed->scriptOwnsField;
+    s_noticed = FALSE;
+    if (!s_draw) return;
+    EncountSystem *sys = Field_GetEncountSystem(field);
+    if (!sys) return;
+    BOOL night = feed->dayPeriod == DAY_PERIOD_NIGHT || feed->dayPeriod == DAY_PERIOD_MIDNIGHT;
+    BOOL rain = feed->weatherId == WEATHER_RAIN || feed->weatherId == WEATHER_THUNDERSTORM ||
+                feed->weatherId == WEATHER_GUSTY_RAIN;
+    if (mode == 2 && s_townWait == 0) {
+        populate_town(sys, night);
+        s_townWait = 120;
+    }
+    if (s_townWait) --s_townWait;
+    for (unsigned i = 0; i < WILD_COUNT; ++i) {
+        FieldWild *wild = &s_wild[i];
+        if (!wild->species) continue;
+        int range = distance(feed->gridX - wild->x, feed->gridZ - wild->z);
+        if ((wild->resident && mode != 2) || range > DESPAWN_TILES) {
+            *wild = (FieldWild){0};
+            continue;
+        }
+        if (!wild->resident && range <= 4) s_noticed = TRUE;
+        ++wild->age;
+        if (wild->step < STEP_FRAMES) ++wild->step;
+        else if (wild->nap) {
+            if (range <= 2) wild->nap = 0;
+            else --wild->nap;
+        } else if (wild->wait) --wild->wait;
+        else if (range > 2 && (night || rain) && wild_random(5) == 0) wild->nap = 120 + wild_random(180);
+        else wander(sys, wild, feed->gridX, feed->gridZ, night || rain);
+    }
+}
+
+BOOL PbW2_WildPartnerNotices(void) {
+    return s_noticed && s_draw;
+}
+
+void PbW2_WildDraw(void) {
+    if (!s_draw || !g_PbW2FollowerFeed.valid) return;
+    static const int frames[4] = {0, 2, 6, 4};
+    for (unsigned i = 0; i < WILD_COUNT; ++i) {
+        FieldWild *wild = &s_wild[i];
+        if (!wild->species) continue;
+        VecFx32 pos = wild->from;
+        pos.x += (wild->to.x - pos.x) * (int)wild->step / STEP_FRAMES;
+        pos.y += (wild->to.y - pos.y) * (int)wild->step / STEP_FRAMES;
+        pos.z += (wild->to.z - pos.z) * (int)wild->step / STEP_FRAMES;
+        int frame = frames[wild->dir];
+        if (!wild->nap) frame += (wild->age >> (wild->step < STEP_FRAMES ? 3 : 5)) & 1;
+        fx32 half = (wild->side * 7 / 16) * FX32_ONE;
+        if (wild->age < 12) half = half * (int)(wild->age + 1) / 13;
+        PbW2_DrawFieldSprite(i + 1, wild->side, frame, pos, half, 0);
+    }
+}
+
+GameEvent *PbW2_WildCheckContact(Field *field, BOOL stepped, BOOL interact) {
+    int mode = wild_mode();
+    if (!mode || s_field != field || s_zone != Field_GetPlayerStateZoneID(field)) return NULL;
+    EncountSystem *sys = Field_GetEncountSystem(field);
+    FieldPlayer *player = Field_GetPlayer(field);
+    FieldActor *actor = FieldPlayer_GetActor(player);
+    if (!actor || !sys || GameData_CheckPairFlag(sys->gameData)) return NULL;
+    u16 dir = GetActorFaceDir(actor);
+    int x = GetGPosX(actor), z = GetGPosZ(actor);
+    if (interact && dir <= DIR_RIGHT) {
+        x += GetDirectionVectorCompX(dir);
+        z += GetDirectionVectorCompZ(dir);
+    }
+    for (unsigned i = 0; i < WILD_COUNT; ++i) {
+        FieldWild *wild = &s_wild[i];
+        if (!wild->species || wild->x != x || wild->z != z || wild->age < 12 ||
+            wild->step < STEP_FRAMES / 2 || distance(GetActorPosY(actor) - wild->to.y, 0) >= FX32_CONST(8)) continue;
+        if (wild->resident) {
+            if (mode == 2 && interact && dir <= DIR_RIGHT) {
+                wild->dir = GetInverseDirection(dir);
+                wild->wait = 90;
+                PokeVoice_Play(wild->species, wild->form, 64, 0, 0, 0, 0, NULL);
+            }
+            return NULL;
+        }
+        if (!stepped && !interact) return NULL;
+        PokeParty *party = GameData_GetParty(sys->gameData);
+        unsigned lead = PokeParty_GetFirstBattleReady(party);
+        if (lead >= (unsigned)PokeParty_GetPkmCount(party)) return NULL;
+        if (!EncountSave_IsRepelDepleted(SaveControl_GetEncountSave(GameData_GetSaveControl(sys->gameData))) &&
+            PokeParty_GetParam(PokeParty_GetPkm(party, lead), PKM_PARAM_LEVEL, NULL) >
+                PokeParty_GetParam(&wild->pkm, PKM_PARAM_LEVEL, NULL)) return NULL;
+        BtlFieldStatus status;
+        SaveBtlFieldStatus(&status, sys->gameData, field);
+        PokeParty *foes = PokeParty_Create(HEAPID_FIELDMAP);
+        PokeParty_AddPkm(foes, &wild->pkm);
+        BtlSetup *setup = BtlSetup_Create(4);
+        BtlSetup_SetWildNormal(setup, sys->gameData, foes, &status, FALSE, 4);
+        GFL_HeapFree(foes);
+        BtlSetup_SetFlag(setup, wild->battleFlags);
+        u8 nIndex = wild->nIndex;
+        Log_Line("WILD", "contact species=%u flags=%lu", wild->species, (unsigned long)wild->battleFlags);
+        *wild = (FieldWild){0};
+        FieldPlayer_ForceBrake(player);
+        return EventWildBattleCall_CreateCore(sys->gsys, field, setup, 0, ENCOUNT_MODE_NORMAL, nIndex);
+    }
+    return NULL;
+}
