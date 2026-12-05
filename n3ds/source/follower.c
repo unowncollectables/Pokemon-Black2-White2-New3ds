@@ -141,6 +141,7 @@ static enum PbW2FollowerTier PbW2_FollowerCoverage(u16 species, u8 form, u8 sex)
 static struct {
     int valid;          /* follower placed on the trail */
     u16 zone;           /* zone the trail belongs to */
+    u32 mapGeneration;
     s16 px, pz;         /* player tile at last update */
     VecFx32 ppos;       /* player position at last update */
     VecFx32 lpos;       /* player position when it last stood on (px,pz) */
@@ -172,13 +173,14 @@ static struct {
     u16 seenHp, seenMaxHp; /* last party snapshot's lead vitals */
     u32 seenStatus;
     u16 seenSpecies;
+    u8 seenSlot;
     int seenValid;
 } s_fol;
 
 static u8 s_stripIndices[512 * 64 / 2];
 static unsigned s_frameSize = 32;
 static u16 s_stripPalNormal[16], s_stripPalShiny[16];
-static u32 s_stripGen;
+static unsigned s_followerSide; /* frame side of the follower's own strip (slot 0) */
 /* Content height (texels) of the registered strip's down-facing
  * frames, measured at registration: how far the sprite actually
  * reaches up its frame. Drives the gap rule's big-sprite term in
@@ -714,73 +716,63 @@ unsigned PbW2_FollowerEffectiveSlot(const PbW2FollowerFeed *feed) {
     return lead;
 }
 
-/* Resolve the feed's lead identity to a registered strip, on change
+unsigned PbW2_LoadFieldSprite(unsigned slot, u16 species, u8 form, u8 sex, BOOL shiny) {
+    enum PbW2FollowerTier tier = PbW2_FollowerCoverage(species, form, sex);
+    if (tier == TIER_NONE || slot >= PBW2_FIELD_SPRITE_SLOTS) return 0;
+    if (!(tier == TIER_NATIVE_TPOKE && !shiny && PbW2_FollowerLoadNative(species, form, sex)) &&
+        !PbW2_FollowerLoadFan(species, form, shiny)) {
+        s_frameSize = 32;
+        if (!PbW2_FollowerLoadFloor(species, form, sex)) return 0;
+    }
+    PbW2_G3SetFieldSprite(slot, s_stripIndices, shiny ? s_stripPalShiny : s_stripPalNormal, s_frameSize);
+    return s_frameSize;
+}
+
+/* Resolve the selected Pokémon to a registered strip, on change
  * only. Returns 1 when a sprite is ready to draw. */
-static int follower_resolve_sprite(const PbW2FollowerFeed *feed) {
-    unsigned slot = PbW2_FollowerEffectiveSlot(feed);
-    if (slot >= PBW2_FOLLOWER_PARTY_SLOTS) {
-        s_fol.loaded = 0;
-        return 0;
-    }
-    const PbW2FollowerPartySlot *lead = &feed->party[slot];
-    if (!lead->present || lead->egg || lead->hp == 0) {
-        s_fol.loaded = 0;
-        return 0;
-    }
+static int follower_resolve_sprite(const PbW2FollowerPartySlot *lead) {
     if (s_fol.loaded && s_fol.species == lead->species && s_fol.form == lead->form &&
         s_fol.sex == lead->sex && s_fol.shiny == (lead->shiny != 0)) {
         return 1;
     }
-    if (s_fol.failedSpecies == (int)lead->species && s_fol.form == lead->form && s_fol.sex == lead->sex) {
+    if (s_fol.failedSpecies == (int)lead->species && s_fol.shiny == (lead->shiny != 0) && s_fol.form == lead->form && s_fol.sex == lead->sex) {
         return 0;
     }
-    enum PbW2FollowerTier tier = PbW2_FollowerCoverage(lead->species, lead->form, lead->sex);
-    int ok = 0;
-    if (tier == TIER_FLOOR) {
-        ok = PbW2_FollowerLoadFan(lead->species, lead->form, lead->shiny != 0);
-        if (ok) {
-            Log_Line("FOL", "species %u form %u shiny %d: credited fan-tier strip (followers_fan.bin)",
-                     lead->species, lead->form, lead->shiny != 0);
-        } else {
-            s_frameSize = 32;
-            ok = PbW2_FollowerLoadFloor(lead->species, lead->form, lead->sex);
-        }
-    } else if (tier == TIER_NATIVE_TPOKE) {
-        ok = PbW2_FollowerLoadNative(lead->species, lead->form, lead->sex);
-    }
+    s_followerSide = PbW2_LoadFieldSprite(0, lead->species, lead->form, lead->sex, lead->shiny);
     s_fol.species = lead->species;
     s_fol.form = lead->form;
     s_fol.sex = lead->sex;
     s_fol.shiny = lead->shiny != 0;
-    if (!ok) {
+    if (!s_followerSide) {
         s_fol.loaded = 0;
         s_fol.failedSpecies = (int)lead->species;
-        Log_Line("FOL", "species %u tier %d: no sprite loaded (stays in its Ball)", lead->species, (int)tier);
+        Log_Line("FOL", "species %u: no sprite loaded (stays in its Ball)", lead->species);
         return 0;
     }
     s_fol.failedSpecies = -1;
-    ++s_stripGen;
-    /* Measure the strip's content height once, here: the first row
-     * with a visible texel in either down-facing frame (frames 2-3),
-     * counted up from the frame's feet. Index 0 is transparent. */
+    /* Measure the strip's content height once, here, while the shared
+     * decode buffer still holds the follower's strip (wild sprites
+     * reuse it later): the first row with a visible texel in either
+     * down-facing frame (frames 2-3), counted up from the frame's
+     * feet. Index 0 is transparent. */
+    unsigned side = s_followerSide;
     s_stripContentH = 0;
     for (int frame = 2; frame < 4; ++frame) {
-        for (unsigned y = 0; y < s_frameSize; ++y) {
+        for (unsigned y = 0; y < side; ++y) {
             int any = 0;
-            for (unsigned x = 0; x < s_frameSize && !any; ++x) {
-                unsigned i = y * (8 * s_frameSize) + frame * s_frameSize + x;
+            for (unsigned x = 0; x < side && !any; ++x) {
+                unsigned i = y * (8 * side) + frame * side + x;
                 any = ((s_stripIndices[i / 2] >> (4 * (i & 1))) & 15) != 0;
             }
             if (any) {
-                if (s_frameSize - y > s_stripContentH) s_stripContentH = s_frameSize - y;
+                if (side - y > s_stripContentH) s_stripContentH = side - y;
                 break;
             }
         }
     }
-    PbW2_G3FollowerSetTexture(s_stripIndices, s_stripPalNormal, s_stripPalShiny, s_frameSize, s_fol.shiny != 0, s_stripGen);
     s_fol.loaded = 1;
-    Log_Line("FOL", "lead species %u form %u sex %u shiny %d -> strip registered (gen %lu)",
-             lead->species, lead->form, lead->sex, s_fol.shiny, (unsigned long)s_stripGen);
+    Log_Line("FOL", "follower species %u form %u sex %u shiny %d -> strip registered",
+             lead->species, lead->form, lead->sex, s_fol.shiny);
     return 1;
 }
 
@@ -836,7 +828,19 @@ static int fol_is_grass(u16 tileClass) {
 
 /* ------------------------- draw ------------------------- */
 
-void PbW2_FollowerDraw(void) {
+static void follower_reset_trail(const PbW2FollowerFeed *feed) {
+    s_fol.valid = 0;
+    s_fol.moving = 0;
+    s_fol.idleFrames = 0;
+    s_fol.hopKind = 0;
+    s_fol.px = feed->gridX;
+    s_fol.pz = feed->gridZ;
+    s_fol.ppos = feed->worldPos;
+    s_fol.lpos = feed->worldPos;
+    s_fol.lastPos = feed->worldPos;
+}
+
+void PbW2_FollowerDraw(Field *field) {
     /* The config store caches reads in RAM, so this is a cheap
      * per-frame check and an in-menu toggle lands the moment the
      * menu closes and writes the key through. */
@@ -847,36 +851,41 @@ void PbW2_FollowerDraw(void) {
         Log_Line("FOL", "follower=%d", s_cfg);
     }
     if (!s_cfg) {
-        s_fol.valid = 0;
+        follower_reset_trail(&g_PbW2FollowerFeed);
         s_fol.hiddenFrames = 0;
+        s_fol.seenValid = 0;
         return;
     }
     const PbW2FollowerFeed *feed = &g_PbW2FollowerFeed;
     if (!feed->valid) {
-        s_fol.valid = 0;
+        follower_reset_trail(feed);
         s_fol.hiddenFrames++;
         return;
     }
-    /* Stage 1 hide rules: non-walk avatar states and a script/task
-     * owning the field hide the follower and reset the trail. A zone
-     * change does the same for this frame (Stage 3 adds the respawn
-     * + ball pop; a clean hide is Stage 1's behaviour). */
-    if (feed->exState != EXSTATE_NONE || feed->scriptOwnsField || feed->zoneId != s_fol.zone) {
-        if (feed->zoneId != s_fol.zone) {
-            s_fol.zone = feed->zoneId;
-        }
-        s_fol.valid = 0;
-        s_fol.hiddenFrames++;
-        s_fol.px = feed->gridX;
-        s_fol.pz = feed->gridZ;
-        s_fol.ppos = feed->worldPos;
-        s_fol.lpos = feed->worldPos;
-        s_fol.lastPos = feed->worldPos;
-        s_fol.idleFrames = 0;
+    /* Reset the trail even when a reload keeps the same zone ID. */
+    if (feed->zoneId != s_fol.zone || feed->mapGeneration != s_fol.mapGeneration) {
+        s_fol.zone = feed->zoneId;
+        s_fol.mapGeneration = feed->mapGeneration;
+        follower_reset_trail(feed);
+        s_fol.hiddenFrames = 15;
         return;
     }
-    if (!follower_resolve_sprite(feed)) {
-        s_fol.valid = 0;
+    if (feed->exState != EXSTATE_NONE || feed->scriptOwnsField || feed->storyPartner) {
+        follower_reset_trail(feed);
+        s_fol.hiddenFrames++;
+        return;
+    }
+    unsigned slot = PbW2_FollowerEffectiveSlot(feed);
+    if (slot >= PBW2_FOLLOWER_PARTY_SLOTS || !feed->party[slot].present || feed->party[slot].egg ||
+        feed->party[slot].hp == 0) {
+        s_fol.seenValid = 0;
+        follower_reset_trail(feed);
+        s_fol.hiddenFrames++;
+        return;
+    }
+    const PbW2FollowerPartySlot *partner = &feed->party[slot];
+    if (!follower_resolve_sprite(partner)) {
+        follower_reset_trail(feed);
         s_fol.hiddenFrames++;
         return;
     }
@@ -896,41 +905,32 @@ void PbW2_FollowerDraw(void) {
      * snapshot and is now fully healed, with a real HP jump. The
      * next talk is the healed reaction, and the respawn below pops
      * with a happy emote -- the Pokemon Center moment. */
-    {
-        unsigned slot = PbW2_FollowerEffectiveSlot(feed);
-        const PbW2FollowerPartySlot *lead =
-            slot < PBW2_FOLLOWER_PARTY_SLOTS ? &feed->party[slot] : NULL;
-        if (lead && lead->present) {
-            if (s_fol.seenValid && lead->species == s_fol.seenSpecies &&
-                (s_fol.seenHp < s_fol.seenMaxHp || s_fol.seenStatus != 0) &&
-                lead->maxHp > 0 && lead->hp == lead->maxHp && lead->status == 0 &&
-                lead->hp - s_fol.seenHp >= lead->maxHp / 4) {
-                s_fol.healedPending = 1;
-                Log_Line("FOL", "heal transition seen (species %u) -- healed reaction armed", lead->species);
-            }
-            s_fol.seenHp = lead->hp;
-            s_fol.seenMaxHp = lead->maxHp;
-            s_fol.seenStatus = lead->status;
-            s_fol.seenSpecies = lead->species;
-            s_fol.seenValid = 1;
-        }
+    if (!s_fol.seenValid || s_fol.seenSlot != slot || s_fol.seenSpecies != partner->species) {
+        s_fol.healedPending = 0;
+        s_fol.findPending = 0;
+        s_fol.grassSteps = 0;
+        s_fol.emoteT = 0;
+        s_fol.talkCooldown = 0;
+    } else if ((s_fol.seenHp < s_fol.seenMaxHp || s_fol.seenStatus != 0) &&
+               partner->maxHp > 0 && partner->hp == partner->maxHp && partner->status == 0 &&
+               partner->hp - s_fol.seenHp >= partner->maxHp / 4) {
+        s_fol.healedPending = 1;
+        Log_Line("FOL", "heal transition seen (species %u) -- healed reaction armed", partner->species);
     }
-    /* Respawn correctness: after a warp / door / hide, Stage 1 left
-     * the follower absent until the player's NEXT step re-seeded
-     * the trail -- a player who stands still after arriving had no
-     * follower at all. HGSS pops it back in behind the player; so
-     * do we, once the player has stood still briefly in a stable
-     * zone (the hide rules above have had their frames, and the
-     * ball pop below marks the return). */
-    if (!s_fol.valid && s_fol.hiddenFrames >= 15 && s_fol.idleFrames >= 25) {
-        VecFx32 back = pos;
-        if (feed->faceDir == DIR_UP) back.z += TILE_FX;
-        else if (feed->faceDir == DIR_DOWN) back.z -= TILE_FX;
-        else if (feed->faceDir == DIR_LEFT) back.x += TILE_FX;
-        else if (feed->faceDir == DIR_RIGHT) back.x -= TILE_FX;
-        s_fol.cur = back;
-        s_fol.from = back;
-        s_fol.to = back;
+    s_fol.seenHp = partner->hp;
+    s_fol.seenMaxHp = partner->maxHp;
+    s_fol.seenStatus = partner->status;
+    s_fol.seenSpecies = partner->species;
+    s_fol.seenSlot = (u8)slot;
+    s_fol.seenValid = 1;
+    /* An idle player can get the follower back without leaving the tile.
+     * Retry periodically if the surrounding tiles are occupied. */
+    VecFx32 returnPos;
+    if (!s_fol.valid && s_fol.idleFrames >= 25 && (s_fol.idleFrames - 25) % 15 == 0 &&
+        PbW2_FollowerFindReturnTile(field, &returnPos)) {
+        s_fol.cur = returnPos;
+        s_fol.from = returnPos;
+        s_fol.to = returnPos;
         s_fol.steps = 1;
         s_fol.dir = feed->faceDir <= DIR_RIGHT ? (int)feed->faceDir : s_fol.dir;
         s_fol.valid = 1;
@@ -942,16 +942,16 @@ void PbW2_FollowerDraw(void) {
             s_fol.emoteKind = PBW2_FOL_EMOTE_HAPPY;
             s_fol.emoteT = fol_emote_duration(PBW2_FOL_EMOTE_HAPPY);
         }
-        Log_Line("FOL", "respawn behind idle player (hidden %u frames)", s_fol.hiddenFrames);
+        Log_Line("FOL", "respawn beside idle player (hidden %u frames)", s_fol.hiddenFrames);
     }
 
     if (x != s_fol.px || z != s_fol.pz) {
         int dx = x - s_fol.px, dz = z - s_fol.pz;
         int ad = (dx < 0 ? -dx : dx) + (dz < 0 ? -dz : dz);
         if (ad > 2 || (dx && dz)) {
-            /* Warp / jump / scripted slide: hide until the next
-             * normal step re-seeds the trail. */
-            s_fol.valid = 0;
+            follower_reset_trail(feed);
+            s_fol.hiddenFrames = 15;
+            return;
         } else {
             VecFx32 left = s_fol.ppos; /* where the player just stood */
             int wasMoving = s_fol.moving; /* previous step unfinished = it fell behind */
@@ -973,7 +973,7 @@ void PbW2_FollowerDraw(void) {
             /* Find arming (SS5B.1): a long walk through grass can
              * arm one find reaction, delivered on the next talk.
              * Reaction event only -- port RAM, never a bag write. */
-            if (fol_is_grass(feed->terrainClassAtFollower)) {
+            if (fol_is_grass(PbW2_FollowerTerrainClass(field, &left))) {
                 if (++s_fol.grassSteps >= 90) {
                     s_fol.findPending = 1;
                     s_fol.grassSteps = 0;
@@ -1019,7 +1019,8 @@ void PbW2_FollowerDraw(void) {
         else if (feed->faceDir == DIR_LEFT) fx -= 1;
         else if (feed->faceDir == DIR_RIGHT) fx += 1;
         if (fx == (int)(s_fol.cur.x / TILE_FX) && fz == (int)(s_fol.cur.z / TILE_FX)) {
-            int emote = PbW2_FollowerBehaviourTalk(feed, s_fol.healedPending, s_fol.findPending);
+            u16 terrain = PbW2_FollowerTerrainClass(field, &s_fol.cur);
+            int emote = PbW2_FollowerBehaviourTalk(feed, partner, terrain, s_fol.healedPending, s_fol.findPending);
             s_fol.healedPending = 0;
             s_fol.findPending = 0;
             s_fol.emoteKind = emote;
@@ -1072,7 +1073,7 @@ void PbW2_FollowerDraw(void) {
     static const int kFrameBase[4] = { 0, 2, 6, 4 }; /* DIR_UP, DOWN, LEFT, RIGHT */
     int dir = s_fol.dir & 3;
     int frame = kFrameBase[dir] + ((s_fol.anim >> (s_fol.moving ? 3 : 4)) & 1);
-    VecFx32 centre = s_fol.cur, view;
+    VecFx32 centre = s_fol.cur;
     /* Gap push-back (Platinum's follower_gap, adapted): a sprite drawn
      * at native size still reaches over the player when it stands one
      * tile behind, worst north of the player where it rises over the
@@ -1086,8 +1087,8 @@ void PbW2_FollowerDraw(void) {
     {
         fx32 ddx = s_fol.cur.x - pos.x, ddz = s_fol.cur.z - pos.z;
         int north = ddz < -2 * FX32_ONE && fol_abs(ddx) <= fol_abs(ddz);
-        int big = s_stripContentH * 4 >= s_frameSize * 3;
-        int g = (s_frameSize == 64 ? (north ? 12 : 8) : (north ? 8 : 4)) + (big ? 8 : 0);
+        int big = s_stripContentH * 4 >= s_followerSide * 3;
+        int g = (s_followerSide == 64 ? (north ? 12 : 8) : (north ? 8 : 4)) + (big ? 8 : 0);
         fx32 push = (fx32)(((s64)g * 7 * FX32_ONE) / 8);
         if (ddx > 2 * FX32_ONE) centre.x += push;
         else if (ddx < -2 * FX32_ONE) centre.x -= push;
@@ -1102,7 +1103,7 @@ void PbW2_FollowerDraw(void) {
      * frame — and floor-tier battle art is fitted edge-to-edge, so it
      * read larger still (Nate, Run 4: the Snivy towers over the
      * player). Half-extent = N * 7/16, exact for N = 32 and 64. */
-    fx32 half = (fx32)((s_frameSize * 7 / 16) * FX32_ONE);
+    fx32 half = (fx32)((s_followerSide * 7 / 16) * FX32_ONE);
     /* Ball pop: grow in from a quarter size over the pop clock.
      * Scaling `half` scales the quad and its centre height
      * together, so the feet stay planted while it grows. */
@@ -1111,6 +1112,12 @@ void PbW2_FollowerDraw(void) {
         half = (fx32)(((s64)half * scale) >> 12);
         s_fol.popT++;
     }
+    PbW2_DrawFieldSprite(0, s_followerSide, frame, centre, half, yOff);
+    s_fol.hiddenFrames = 0;
+}
+
+void PbW2_DrawFieldSprite(unsigned slot, unsigned side, int frame, VecFx32 centre, fx32 half, fx32 yOff) {
+    VecFx32 view, pos = g_PbW2FollowerFeed.worldPos, ground = centre;
     centre.y += half + yOff;
     MTX_MultVec43(&centre, &NNS_G3dGlb.cameraMtx, &view);
     view.y += 3 * FX32_ONE; /* field sprites sit ~3 px lower in their cell */
@@ -1119,8 +1126,9 @@ void PbW2_FollowerDraw(void) {
      * and its sprite then covers the player's legs. Within 1.5 tiles,
      * clamp the quad's view depth to just behind the player's own
      * sprite centre (feet + half its 28-unit drawn height), so the
-     * player always overlaps it, like HGSS. */
-    if (fol_abs(s_fol.cur.x - pos.x) < 24 * FX32_ONE && fol_abs(s_fol.cur.z - pos.z) < 24 * FX32_ONE) {
+     * player always overlaps it, like HGSS. Visible wild Pokémon share
+ * this draw and the same rule. */
+    if (fol_abs(ground.x - pos.x) < 24 * FX32_ONE && fol_abs(ground.z - pos.z) < 24 * FX32_ONE) {
         VecFx32 pcentre = pos, pview;
         pcentre.y += 14 * FX32_ONE;
         MTX_MultVec43(&pcentre, &NNS_G3dGlb.cameraMtx, &pview);
@@ -1134,13 +1142,13 @@ void PbW2_FollowerDraw(void) {
     G3_Translate(view.x, view.y, view.z);
     G3_Scale(half, half, half);
     G3_PolygonAttr(GX_LIGHTMASK_NONE, GX_POLYGONMODE_MODULATE, GX_CULL_NONE, 0, 31, GX_POLYGON_ATTR_MISC_FOG);
-    GXTexSizeS sizeS = s_frameSize == 64 ? GX_TEXSIZE_S512 : GX_TEXSIZE_S256;
-    GXTexSizeT sizeT = s_frameSize == 64 ? GX_TEXSIZE_T64 : GX_TEXSIZE_T32;
+    GXTexSizeS sizeS = side == 64 ? GX_TEXSIZE_S512 : GX_TEXSIZE_S256;
+    GXTexSizeT sizeT = side == 64 ? GX_TEXSIZE_T64 : GX_TEXSIZE_T32;
     G3_TexImageParam(GX_TEXFMT_PLTT16, GX_TEXGEN_NONE, sizeS, sizeT,
-                     GX_TEXREPEAT_NONE, GX_TEXFLIP_NONE, GX_TEXPLTTCOLOR0_TRNS, PBW2_FOLLOWER_TEX_ADDR);
+                     GX_TEXREPEAT_NONE, GX_TEXFLIP_NONE, GX_TEXPLTTCOLOR0_TRNS, PBW2_FIELD_SPRITE_ADDRESS(slot));
     G3_TexPlttBase(0, GX_TEXFMT_PLTT16);
     G3_Color(GX_RGB(31, 31, 31));
-    fx32 textureSide = s_frameSize * FX32_ONE;
+    fx32 textureSide = side * FX32_ONE;
     fx32 s0 = frame * textureSide, s1 = s0 + textureSide;
     fx16 hw = FX16_ONE;
     G3_Begin(GX_BEGIN_QUADS);
@@ -1150,5 +1158,4 @@ void PbW2_FollowerDraw(void) {
     G3_TexCoord(s1, 0); G3_Vtx(hw, hw, 0);
     G3_End();
     G3_PopMtx(1);
-    s_fol.hiddenFrames = 0; /* drawn this frame: the absence is over */
 }

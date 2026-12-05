@@ -2,6 +2,9 @@
 // static, fishing and trainers'. The name is the ROM's own, from GFL_HeapAllocate's file argument. Function names
 // from swan (https://github.com/ds-pokemon-hacking/swan, GPL-3.0)
 #include "types.h"
+#ifdef PBW2_N3DS
+#include "pbw2_field_wild.h"
+#endif
 #include "battle/trainer_data.h"
 #include "constants/battle.h"
 #include "constants/species.h"
@@ -162,6 +165,14 @@ GameEvent *EventWildBattleCall_CreateRandom(EncountSystem *system, u32 mode) {
         setup = BtlSetup_Create(4);
         FieldEncount_SetupNormal(system, &manager, setup, 4, params);
     }
+#ifdef PBW2_N3DS
+    if (mode == ENCOUNT_MODE_NORMAL && !manager.pairActive && PokeParty_GetPkmCount(BtlSetup_GetParty(setup, 1)) == 1 &&
+        PbW2_WildPlaceEncounter(system, setup, encType, roamingPkm ? N_POKE_NONE : nIndex)) {
+        EncountState_SyncToPlayer(state, player);
+        BtlSetup_Free(setup);
+        return NULL;
+    }
+#endif
     EncountState_SyncToPlayer(state, player);
     return EventWildBattleCall_CreateCore(system->gsys, system->field, setup, 0, mode, nIndex);
 }

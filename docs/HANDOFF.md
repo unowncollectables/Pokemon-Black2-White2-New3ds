@@ -4,6 +4,39 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Overworld Pokémon (visible wild encounters)
+
+Play → Overworld Pokémon (`wild_vis`): OFF (default), WILD, WILD + TOWNS.
+OFF returns before any game call, so encounter rates, the game RNG, scripts
+and timing are unchanged. Started by Codex; finished on `grok/visible-wild`.
+
+- `src/field/encounter/field_encount.c`: when a normal single grid encounter
+  passes the game's own rate, Repel and roamer/N rolls, `PbW2_WildPlaceEncounter`
+  puts that exact Pokémon on a free matching tile (grass, dark grass, water,
+  cave) 1-3 tiles from the player instead of starting the battle. If no tile
+  fits, the battle starts as before. Doubles, partner multis, fishing, Sweet
+  Scent and effect encounters are untouched.
+- `src/field/map/fieldmap_event.c`: stepping onto a wild, or pressing A at
+  one, starts the battle with the stored Pokémon and its original battle flags
+  (roamer, N's Pokémon, dark grass) and N index. Repel blocks contact with
+  weaker wilds. No contact while a story partner walks with you.
+- `n3ds/source/field_wild.c`: wandering, curious/shy temperaments, regrouping,
+  naps at night and in rain, despawn past 12 tiles, cleared on map unload.
+  Ambient movement has its own LCG and never draws game RNG. WILD + TOWNS adds
+  one day/night resident per Unova town; A turns it and plays its cry, no
+  battle. Sprites share the follower loader and draw path (slots 1-6 of the
+  field sprite table in `g3_raster.c`; slot 0 is the follower).
+- Follower changes in the same round: talk and grass-find reactions read the
+  tile the follower is actually on; it notices nearby wilds; it hides while a
+  story partner follows; a same-zone reload resets its trail; after a warp it
+  reappears behind, beside or in front of an idle player on a free tile.
+- Test: `make -C n3ds GAME=BLACK2 BUILD=build/wild-test test-field-wild`
+  writes `sdmc:/field-wild.txt`.
+
+Hardware checks: Route 19/20 grass, a cave, surfing, Repel on, dark grass,
+a town at day and night, a door warp with a wild on screen, and one battle
+started by stepping and one by pressing A.
+
 ## Map-load cache and threaded 3D queue
 
 NitroFS groups only the blocks the current read spans. Small requests no longer grow a speculative
