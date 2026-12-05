@@ -5,6 +5,7 @@
  * lines, reaction events instead of gameplay writes). */
 #include "follower_behaviour.h"
 #include "follower.h"
+#include "pbw2_field_wild.h"
 
 #include <3ds.h>
 #include <stdio.h>
@@ -58,14 +59,7 @@ static void stage_line(const char *text) {
 
 /* ------------------------- reaction selection ------------------------- */
 
-int PbW2_FollowerBehaviourTalk(const PbW2FollowerFeed *feed, int healedPending, int findPending) {
-    unsigned slot = PbW2_FollowerEffectiveSlot(feed);
-    if (slot >= PBW2_FOLLOWER_PARTY_SLOTS) {
-        stage_line("... ... ...?");
-        return PBW2_FOL_EMOTE_CALM;
-    }
-    const PbW2FollowerPartySlot *lead = &feed->party[slot];
-
+int PbW2_FollowerBehaviourTalk(const PbW2FollowerFeed *feed, const PbW2FollowerPartySlot *partner, u16 terrainClass, int healedPending, int findPending) {
     /* One-shot event reactions first (SS5B.1): the heal and the
      * find outrank every ambient read. */
     if (healedPending) {
@@ -77,22 +71,23 @@ int PbW2_FollowerBehaviourTalk(const PbW2FollowerFeed *feed, int healedPending, 
         return PBW2_FOL_EMOTE_FIND;
     }
     /* The mood model: the lead's real status and HP, read-only. */
-    if (lead->status != 0) {
+    if (partner->status != 0) {
         stage_line("...looks unwell. It needs care.");
         return PBW2_FOL_EMOTE_WORRIED;
     }
-    if (lead->maxHp > 0 && lead->hp * 4 <= lead->maxHp) {
+    if (partner->maxHp > 0 && partner->hp * 4 <= partner->maxHp) {
         stage_line("...looks worn out, but it's hanging in there.");
         return PBW2_FOL_EMOTE_WORRIED;
     }
-    if (lead->maxHp > 0 && lead->hp * 2 <= lead->maxHp) {
+    if (partner->maxHp > 0 && partner->hp * 2 <= partner->maxHp) {
         stage_line("...looks a little tired.");
         return PBW2_FOL_EMOTE_CALM;
     }
-    /* Species-specific moment #1 (SS5B.1): Riley's boy. The design's
-     * Castelia-alley refinement keys on a zone class the feed does
-     * not publish yet, so Trubbish's line is species-wide for now. */
-    if (lead->species == SPECIES_TRUBBISH) {
+    if (PbW2_WildPartnerNotices()) {
+        stage_line("...perks up and watches a nearby wild Pokémon.");
+        return PBW2_FOL_EMOTE_EXCITED;
+    }
+    if (partner->species == SPECIES_TRUBBISH) {
         stage_line("...looks right at home, rummaging happily!");
         return PBW2_FOL_EMOTE_HAPPY;
     }
@@ -116,7 +111,7 @@ int PbW2_FollowerBehaviourTalk(const PbW2FollowerFeed *feed, int healedPending, 
         break;
     }
     /* Terrain at the follower's own tile (feed v2's class). */
-    switch (feed->terrainClassAtFollower) {
+    switch (terrainClass) {
     case TCLASS_GRASS:
     case TCLASS_GRASS_B:
     case TCLASS_GRASS_DOUBLE:
@@ -146,19 +141,19 @@ int PbW2_FollowerBehaviourTalk(const PbW2FollowerFeed *feed, int healedPending, 
         break;
     }
     /* Happiness tiers: the bond the game itself built. */
-    if (lead->happiness >= 200) {
+    if (partner->happiness >= 200) {
         stage_line("...is beaming! It adores travelling with you.");
         return PBW2_FOL_EMOTE_EXCITED;
     }
-    if (lead->happiness >= 150) {
+    if (partner->happiness >= 150) {
         stage_line("...is smiling happily!");
         return PBW2_FOL_EMOTE_HAPPY;
     }
-    if (lead->happiness >= 70) {
+    if (partner->happiness >= 70) {
         stage_line("...looks content walking with you.");
         return PBW2_FOL_EMOTE_CALM;
     }
-    if (lead->happiness >= 35) {
+    if (partner->happiness >= 35) {
         stage_line("...is keeping pace, watching you.");
         return PBW2_FOL_EMOTE_CALM;
     }

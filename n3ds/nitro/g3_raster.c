@@ -1127,38 +1127,40 @@ static unsigned descriptor_address(unsigned block) {
  * the quad; read here on the same submission path (CPU raster) and at
  * swap time on the PICA upload path, still before any other follower
  * write can land. */
-static u8 s_folIndices[512 * 64 / 2];
-static unsigned s_folFrameSize;
-static u16 s_folPal[2][16];
-static bool s_folShiny, s_folSet;
-static u32 s_folGen;
+typedef struct {
+    u8 indices[512 * 64 / 2];
+    u16 palette[16];
+    unsigned side;
+    u32 generation;
+} FieldSpriteTexture;
 
-void PbW2_G3FollowerSetTexture(const u8 *indices, const u16 *palNormal, const u16 *palShiny,
-                               unsigned frameSize, bool shiny, u32 generation) {
-    if (frameSize != 32 && frameSize != 64) return;
-    s_folFrameSize = frameSize;
-    memcpy(s_folIndices, indices, 4 * frameSize * frameSize);
-    memcpy(s_folPal[0], palNormal, sizeof s_folPal[0]);
-    memcpy(s_folPal[1], palShiny, sizeof s_folPal[1]);
-    s_folShiny = shiny;
-    s_folGen = generation;
-    s_folSet = true;
+static FieldSpriteTexture s_fieldSprites[PBW2_FIELD_SPRITE_SLOTS];
+
+void PbW2_G3SetFieldSprite(unsigned slot, const u8 *indices, const u16 *palette, unsigned side) {
+    if (slot >= PBW2_FIELD_SPRITE_SLOTS || (side != 32 && side != 64)) return;
+    FieldSpriteTexture *sprite = &s_fieldSprites[slot];
+    memcpy(sprite->indices, indices, 4 * side * side);
+    memcpy(sprite->palette, palette, sizeof sprite->palette);
+    sprite->side = side;
+    sprite->generation++;
 }
 
-static bool follower_texture(const Texture *t) {
-    return s_folSet && t->format == GX_TEXFMT_PLTT16 && t->address == PBW2_FOLLOWER_TEX_ADDR &&
-           t->width == 8 * s_folFrameSize && t->height == s_folFrameSize;
+static const FieldSpriteTexture *field_sprite_texture(const Texture *t) {
+    unsigned offset = PBW2_FOLLOWER_TEX_ADDR - t->address;
+    if (offset >= 8 * PBW2_FIELD_SPRITE_SLOTS || (offset & 7) || t->format != GX_TEXFMT_PLTT16) return NULL;
+    const FieldSpriteTexture *sprite = &s_fieldSprites[offset / 8];
+    return sprite->side && t->width == 8 * sprite->side && t->height == sprite->side ? sprite : NULL;
 }
 
 static u16 texture_pixel(const Texture *t, unsigned x, unsigned y, unsigned *alpha) {
     *alpha = 31;
     if (!t->format) return 0x7fff;
-    if (follower_texture(t)) {
-        /* The follower strip and its palette live in port RAM. */
+    const FieldSpriteTexture *sprite = field_sprite_texture(t);
+    if (sprite) {
         unsigned i = y * t->width + x;
-        unsigned index = (s_folIndices[i / 2] >> (4 * (i & 1))) & 15;
+        unsigned index = (sprite->indices[i / 2] >> (4 * (i & 1))) & 15;
         if (index == 0 && (t->param & (1u << 29))) *alpha = 0;
-        return s_folPal[s_folShiny ? 1 : 0][index] & 0x7fff;
+        return sprite->palette[index] & 0x7fff;
     }
     unsigned i = y * t->width + x;
     unsigned index;
@@ -1671,7 +1673,7 @@ static bool gpu_bulk_convert(const void *source, u32 *tiles, unsigned *alphaOut,
     case GX_TEXFMT_DIRECT: spanBytes = 2 * count; paletteBytes = 0; break;
     default: return false;
     }
-    if (follower_texture(t)) return false;
+    if (field_sprite_texture(t)) return false;
     if (!bulk_span_tiles(t, t->address, spanBytes, span)) return false;
     u32 palRgba[256];
     if (paletteBytes) {
@@ -1933,13 +1935,13 @@ static PicaTextureKey texture_cache_key(const Texture *tex, unsigned material) {
     key.revision[5] = palette_range_hash(tex, palette, paletteBytes, 2166136261u);
     /* The follower texture's texels live in port RAM, not VRAM, so no
      * VRAM revision can see them change; its generation is the key. */
-    if (follower_texture(tex)) {
-        key.revision[3] = s_folGen;
+    const FieldSpriteTexture *sprite = field_sprite_texture(tex);
+    if (sprite) {
+        key.revision[3] = sprite->generation;
         /* Fold the strip's real bytes in as well, so the content slots
          * cover what sampling actually reads for this texture. */
-        texelHash = span_hash(texelHash, s_folIndices, 4 * s_folFrameSize * s_folFrameSize);
-        texelHash = span_hash(texelHash, (const u8 *)s_folPal[0], sizeof s_folPal[0]);
-        texelHash = span_hash(texelHash, (const u8 *)s_folPal[1], sizeof s_folPal[1]);
+        texelHash = span_hash(texelHash, sprite->indices, 4 * sprite->side * sprite->side);
+        texelHash = span_hash(texelHash, (const u8 *)sprite->palette, sizeof sprite->palette);
     }
     key.revision[4] = texelHash;
     return key;

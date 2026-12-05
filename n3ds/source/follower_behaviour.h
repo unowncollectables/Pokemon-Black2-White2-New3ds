@@ -28,7 +28,7 @@ enum PbW2FolEmote {
  * caller's port-RAM event flags (SS5B.1: the Center heal reaction
  * and the grass find are reaction events, never bag writes); the
  * caller clears them once consumed here. */
-int PbW2_FollowerBehaviourTalk(const PbW2FollowerFeed *feed, int healedPending, int findPending);
+int PbW2_FollowerBehaviourTalk(const PbW2FollowerFeed *feed, const PbW2FollowerPartySlot *partner, u16 terrainClass, int healedPending, int findPending);
 
 /* Present-side (host thread): draws the staged talk line at the
  * bottom of the top screen until its lifetime runs out. Called from
