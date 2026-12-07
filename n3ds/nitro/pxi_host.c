@@ -56,6 +56,12 @@ int PXI_SendWordByFifo(int fifoTag, u32 data, BOOL err) {
     return PXI_FIFO_SUCCESS;
 }
 
+/* Setting audio_driver = ORIGINAL: a word the ARM7 sound driver sends
+ * (a driver alarm went off), delivered like the DS FIFO interrupt. */
+void PbW2_PxiDeliverFromArm7(int fifoTag, u32 data) {
+    deliver(fifoTag, data, FALSE);
+}
+
 void PXIi_HandlerRecvFifoNotEmpty(void) {
 }
 

@@ -24,7 +24,8 @@ void SndDriver7_PxiFromArm9(uint32_t data);
 /* snd_driver7.c */
 void SndDrvHost_Lock(void);
 void SndDrvHost_Unlock(void);
-uint64_t SndDrvHost_DsTicks(void);
 uint8_t SndDrvHost_VolumeTable(int index);
 void SndDrvHost_Note(const char *what);
+/* A word the driver sends the ARM9 through the PXI FIFO (driver alarms). */
+void SndDrvHost_PxiToArm9(uint32_t data);
 #endif

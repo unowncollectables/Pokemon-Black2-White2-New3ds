@@ -71,7 +71,7 @@ SHELL_SRC := source/main.c source/log.c source/workers.c source/audio.c source/s
 
 # The ARM7 sound driver objects (nitro/snd7, setting audio_driver): the game
 # links them below; test-snd7 runs them alone.
-SND7_SRC := $(wildcard nitro/snd7/src/*.c) nitro/snd7/snd7_host.c
+SND7_SRC := $(wildcard nitro/snd7/src/*.c) nitro/snd7/snd7_host.c nitro/snd7/snd7_bios.c
 SND7_OBJS := $(patsubst nitro/snd7/%.c,$(BUILD)/snd7/%.o,$(SND7_SRC))
 SND7_CFLAGS := -g -O2 -Wall -Wno-unused-function -Wno-unused-but-set-variable -Wno-maybe-uninitialized \
 	-Wno-compare-distinct-pointer-types -mword-relocations -ffunction-sections -fdata-sections -fno-strict-aliasing \
@@ -123,7 +123,7 @@ GAME_LDFLAGS := @$(GAME_RSP)
 # global name. The decomp's own NitroSystem player objects link a second
 # time as OrigNNS_* (objcopy, nitro/snd7/orignns.syms) beside seq_player.c,
 # and ld --wrap sends the game's NNS calls to whichever the setting picks.
-ORIGNNS_OBJS := $(foreach o,snd_player snd_arc_player snd_fader snd_seqdata,$(BUILD)/orignns/$(o).o)
+ORIGNNS_OBJS := $(foreach o,snd_player snd_arc_player snd_fader snd_seqdata snd_arc_loader snd_waveout snd_resource_mgr,$(BUILD)/orignns/$(o).o)
 SND_DRIVER_OBJS := $(SND7_OBJS) $(ORIGNNS_OBJS) ../build/n3ds/$(GAME_SYM)/obj/lib/nitro/src/snd/snd_interface.o
 SND_DRIVER_WRAPPED := NNS_SndInit NNS_SndMain NNS_SndUpdateDriverInfo SeqPlayer_ReadTracks SeqPlayer_ReleaseArchiveFile \
 	NNS_SndArcPlayerSetup NNS_SndArcPlayerStartSeq NNS_SndArcPlayerStartSeqEx NNS_SndHandleInit NNS_SndHandleReleaseSeq \
@@ -132,7 +132,10 @@ SND_DRIVER_WRAPPED := NNS_SndInit NNS_SndMain NNS_SndUpdateDriverInfo SeqPlayer_
 	NNS_SndPlayerSetChannelPriority NNS_SndPlayerSetInitialVolume NNS_SndPlayerSetPlayableSeqCount \
 	NNS_SndPlayerSetPlayerVolume NNS_SndPlayerSetTempoRatio NNS_SndPlayerSetTrackModDepth NNS_SndPlayerSetTrackModSpeed \
 	NNS_SndPlayerSetTrackMute NNS_SndPlayerSetTrackMuteEx NNS_SndPlayerSetTrackPan NNS_SndPlayerSetTrackPitch \
-	NNS_SndPlayerSetTrackVolume NNS_SndPlayerSetVolume NNS_SndPlayerStopSeq
+	NNS_SndPlayerSetTrackVolume NNS_SndPlayerSetVolume NNS_SndPlayerStopSeq \
+	NNS_SndArcLoadGroup NNS_SndArcLoadSeq NNS_SndArcLoadSeqEx NNS_SndArcLoadWaveArc \
+	NNS_SndWaveOutAllocChannel NNS_SndWaveOutFreeChannel NNS_SndWaveOutStart NNS_SndWaveOutStop \
+	NNS_SndWaveOutIsPlaying NNS_SndWaveOutSetVolume NNS_SndWaveOutSetSpeed NNS_SndWaveOutWaitForChannelStop
 SND_DRIVER_WRAP := $(foreach f,$(SND_DRIVER_WRAPPED),-Wl,--wrap=$(f))
 SHELL_SRC += nitro/snd_driver7.c
 

@@ -16,8 +16,10 @@ void SND_SetupCapture(
 
     reg_SNDCAPxCNT(idx) = (u8)((format << 3) | ((loop ? SND_CAP_LOOP : SND_CAP_ONESHOT) << 2) |
                                (capCtrlSrc << 1) | capCtrlDst);
-    *(vu32 *)(0x4000510 + off) = (u32)captureData;
-    *(vu16 *)(0x4000514 + off) = (u16)size;
+    /* n3ds: through the register array (registers.h), not the DS address;
+     * a new setup restarts the capture at its address. */
+    reg_SNDCAPoffDAD_SETUP(off) = (u32)captureData;
+    SND7_REG(u16, 0x4000514 + off) = (u16)size;
 }
 
 BOOL SND_IsCaptureActive(int idx)
