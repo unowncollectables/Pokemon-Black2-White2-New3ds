@@ -675,6 +675,80 @@ static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bo
 }
 #endif
 
+
+#if defined(PBW2_LINK_GAME)
+/* The 3D slider, read once per present. Hardware readings near the bottom
+ * of the slider jitter by a few percent, so a bare "> 0" turned stereo on
+ * with the slider fully down. Stereo turns on only once the slider reads
+ * at or above STEREO_ON_AT for STEREO_ON_FRAMES presents in a row, turns
+ * off the moment it falls to STEREO_OFF_AT or below (hysteresis), and the
+ * strength is re-mapped so the deadzone does not make the picture jump.
+ * A present that carries no top screen (bottom-only) says nothing about
+ * the slider: the state is held, so gfxSet3D is not flipped off and back
+ * on for it. With the slider down, behaviour is the flat mono path.
+ * Returns the effective slider in [0, 1] (0 while stereo is off). */
+#define STEREO_ON_AT 0.08f
+#define STEREO_OFF_AT 0.03f
+#define STEREO_ON_FRAMES 3
+static float s_stereoSlider; /* effective, held across bottom-only presents */
+
+static void stereo_log(bool on, float raw) {
+    /* Rate limited: at most 8 transition lines per 10 s window; the rest
+     * are counted and reported on the next line that gets through. */
+    static u64 s_winStart;
+    static unsigned s_winLines, s_dropped;
+    u64 now = svcGetSystemTick();
+    if (s_winStart == 0 || now - s_winStart > 10ull * SYSCLOCK_ARM11) {
+        s_winStart = now;
+        s_winLines = 0;
+    }
+    if (s_winLines >= 8) {
+        ++s_dropped;
+        return;
+    }
+    ++s_winLines;
+    int milli = (int)(raw * 1000.0f + 0.5f);
+    if (s_dropped) {
+        Log_Line("STEREO", "%s slider=%d.%03d (%u earlier transitions not logged)", on ? "on" : "off", milli / 1000,
+                 milli % 1000, s_dropped);
+    } else {
+        Log_Line("STEREO", "%s slider=%d.%03d", on ? "on" : "off", milli / 1000, milli % 1000);
+    }
+    s_dropped = 0;
+}
+
+static float stereo_slider(bool haveTop) {
+    static int s_onRun;
+    if (!haveTop) return s_stereoSlider;
+    float raw = osGet3DSliderState();
+    if (!(raw >= 0.0f)) raw = 0.0f; /* also catches NaN */
+    if (raw > 1.0f) raw = 1.0f;
+    bool want = s_stereoOn;
+    if (s_stereoOn) {
+        if (raw <= STEREO_OFF_AT) want = false;
+        s_onRun = 0;
+    } else if (raw >= STEREO_ON_AT) {
+        if (++s_onRun >= STEREO_ON_FRAMES) want = true;
+    } else {
+        s_onRun = 0;
+    }
+    if (want != s_stereoOn) {
+        gfxSet3D(want);
+        s_stereoOn = want;
+        PbW2_G3RasterSetDepthPublish(want);
+        /* Arm the GX recorder with the same gate: while the slider is up
+         * it retains each frame's command stream so the rasterizer can
+         * replay it into a true right-eye geometry frame (g3_replay.c).
+         * Slider down disarms it and the flat path is exactly as before. */
+        PbW2_G3ReplaySetArmed(want);
+        stereo_log(want, raw);
+    }
+    s_stereoSlider = s_stereoOn ? (raw - STEREO_OFF_AT) / (1.0f - STEREO_OFF_AT) : 0.0f;
+    if (s_stereoSlider < 0.0f) s_stereoSlider = 0.0f;
+    return s_stereoSlider;
+}
+#endif
+
 void GxShim_Present(uint32_t flags) {
 #if defined(PBW2_LINK_GAME)
     static u16 s_top[256 * 192];
@@ -709,20 +783,7 @@ void GxShim_Present(uint32_t flags) {
              * flat path runs exactly as before. Per-eye disparity
              * tops out at 6 DS pixels at full slider, SoulSilver's
              * scale. */
-            float slider = top ? osGet3DSliderState() : 0.0f;
-            bool wantStereo = slider > 0.0f;
-            if (wantStereo != s_stereoOn) {
-                gfxSet3D(wantStereo);
-                s_stereoOn = wantStereo;
-                PbW2_G3RasterSetDepthPublish(wantStereo);
-                /* Arm the GX recorder with the same gate: while the
-                 * slider is up it retains each frame's command stream
-                 * so the rasterizer can replay it into a true
-                 * right-eye geometry frame (g3_replay.c). Slider down
-                 * disarms it and the flat path is exactly as before. */
-                PbW2_G3ReplaySetArmed(wantStereo);
-                Log_Line("GX", "stereo %s", wantStereo ? "on" : "off");
-            }
+            float slider = stereo_slider(top != NULL);
             /* stereo_strength: 0=1X (unchanged), 1=1.5X, 2=2X. Off/0
              * keeps the historical 6-pixel shift. */
             int strength = PbW2_ConfigGetInt("stereo_strength", 0);
@@ -972,7 +1033,7 @@ void GxShim_Present(uint32_t flags) {
             s_phRightJoin += phRightJoin - phBottomDraw;
             s_phRightDraw += phEnd - phRightJoin;
             ++s_phSamples;
-            if (s_stereoOn) ++s_phStereo;
+            if (s_stereoOn && top) ++s_phStereo;
             pbw2_game_notify_present();
         }
     }
