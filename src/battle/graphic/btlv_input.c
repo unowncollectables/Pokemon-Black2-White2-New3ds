@@ -50,6 +50,9 @@
 
 #ifdef PBW2_N3DS
 #include "log.h"
+#ifdef PBW2_N3DS
+#include "hang_watch.h"
+#endif
 #endif
 
 // Slots of the input task registry; when full it replaces its first task.
@@ -687,6 +690,7 @@ static void BtlvInput_EndAllTasks(BtlvInput *work);
 #ifdef PBW2_N3DS
 static BOOL BtlvInput_N3dsNoTask(BtlvInput *work, TCB *tcb, const char *what, BOOL vblank);
 static void BtlvInput_N3dsStallProbe(BtlvInput *work);
+static void BtlvInput_N3dsDeafProbe(BtlvInput *work);
 #endif
 static BOOL BtlvInput_IsCancelButton(BtlvInput *work, const BtlvInputButtonSet *set, u32 index);
 static void BtlvInput_RestoreKeyCursor(BtlvInput *work);
@@ -829,8 +833,16 @@ static void BtlvInput_CoreTask(TCB *tcb, void *data) {
             }
         }
         s_frames++;
+        // Hang watchdog breadcrumbs (hang_watch.c): the gate as of this frame
+        g_PbW2HangGame.screen = tuple[0];
+        g_PbW2HangGame.busy = tuple[1];
+        g_PbW2HangGame.subTasks = tuple[2];
+        g_PbW2HangGame.fade = tuple[3];
+        g_PbW2HangGame.locked = tuple[4];
+        g_PbW2HangGame.frames = s_frames;
     }
     BtlvInput_N3dsStallProbe(work);
+    BtlvInput_N3dsDeafProbe(work);
 #endif
     GFL_TCBMgrUpdate(work->tcbMgr);
     InfoWin_Update();
@@ -1333,6 +1345,9 @@ static s32 BtlvInput_CheckRecorderCancel(BtlvInput *work, const BtlvInputButtonS
 }
 
 s32 BtlvInput_CheckInput(BtlvInput *work, const BtlvInputButtonSet *set, const BtlvInputKeyStop *stops) {
+#ifdef PBW2_N3DS
+    g_PbW2HangGame.checks++;
+#endif
     s32 button;
     s32 touched;
     u32 keys;
@@ -1457,6 +1472,9 @@ BOOL BtlvInput_MoveScreenMain(BtlvInput *work, u8 *outSlot, s32 *outButton) {
     u32 held;
     s32 result;
 
+#ifdef PBW2_N3DS
+    g_PbW2HangGame.checks++;
+#endif
     if (work->busy || PaletteFade_GetActiveMask(work->paletteFade) != 0 || work->inputLocked) {
         return FALSE;
     }
@@ -4095,5 +4113,55 @@ static void BtlvInput_N3dsStallProbe(BtlvInput *work) {
         work->subTaskCount = live;
     }
     BtlvInput_N3dsDumpTasks(work, "stall recovered");
+}
+
+/* Deaf-screen probe (Build 96 report: the move list froze the moment it
+ * appeared). Command select, the move list and target select take input
+ * once their gate is open: no screen change running, no fade, no input
+ * lock. A gate that stays open while presses arrive and nothing answers
+ * is a soft-lock the stall guard above cannot see (it only watches a
+ * closed gate). Log it once per screen with what the battle is doing:
+ * whether it still polls the screen at all, what it last pressed, and
+ * the touch point. Logging only. */
+#define INPUT_DEAF_PRESSES 6
+
+static void BtlvInput_N3dsDeafProbe(BtlvInput *work) {
+    static u32 s_screen = 0xffffffff;
+    static u32 s_presses, s_frames, s_checksAt, s_lastKeys;
+    static BOOL s_reported;
+    BOOL inputScreen = work->screen == BTLV_INPUT_SCREEN_COMMAND || work->screen == BTLV_INPUT_SCREEN_MOVES ||
+                       work->screen == BTLV_INPUT_SCREEN_TARGET;
+    BOOL open = !work->busy && PaletteFade_GetActiveMask(work->paletteFade) == 0 && !work->inputLocked;
+    u32 keys;
+    u32 x = 0;
+    u32 y = 0;
+    BOOL touched;
+
+    if (!inputScreen || !open || work->screen != s_screen || work->pressedButton != -1) {
+        s_screen = work->screen;
+        s_presses = 0;
+        s_frames = 0;
+        s_checksAt = g_PbW2HangGame.checks;
+        s_reported = FALSE;
+        return;
+    }
+    s_frames++;
+    // A, B and touches always answer (a press flash, a screen change, or a beep on a move with no PP left)
+    keys = GCTX_HIDGetPressedKeys() & (PAD_BUTTON_A | PAD_BUTTON_B);
+    touched = GFL_HIDGetTouchPressedPoint(&x, &y);
+    if (keys == 0 && !touched) {
+        return;
+    }
+    s_presses++;
+    s_lastKeys = keys;
+    if (s_reported || s_presses < INPUT_DEAF_PRESSES) {
+        return;
+    }
+    s_reported = TRUE;
+    Log_Line("BTL",
+             "input deaf: screen=%u open for %u frames, %u presses and no answer (last keys=0x%x touch=%u:%u,%u); "
+             "polls since open=%u (0 = the battle is not reading this screen) selLocked=%u cursor=%d",
+             work->screen, s_frames, s_presses, s_lastKeys, touched ? 1 : 0, x, y,
+             g_PbW2HangGame.checks - s_checksAt, work->selectionLocked, (int)work->cursor);
 }
 #endif

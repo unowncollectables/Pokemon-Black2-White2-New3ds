@@ -4,6 +4,51 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Battle move list hard hang (build 96 Yanma report) + hang/crash watchdog
+
+Hardware log (build 96, Overworld Pokémon Yanma, touched into battle):
+FIGHT opened the move list, `[BTL] input screen=2` reached `busy=0
+subTasks=0`, one PERF block followed, then log.txt just ends (no apt, no
+exit). The #93 stall guard never fired (it only watches a closed gate).
+Root cause NOT found yet:
+- Emulator: the same path (a contact-started wild battle from this save,
+  FIGHT, move list, pick a move, second turn's move list) works.
+- `field_wild.c` contact setup matches the normal encounter path
+  (`BtlSetup_SetWildNormal`, same heap, flags copied, PartyPkm copied by
+  value). #93's new code only runs when the gate is closed or a TCB is
+  missing; nothing in it loops.
+- The log can't tell a game-thread wedge, a crash, a GPU/system hang, or
+  a soft-lock where the user powered off within ~10 s (the io drip
+  interval) apart. Hence this round is diagnostics.
+
+Added (`n3ds/source/hang_watch.c`, logging only; game logic, RNG, timing
+and save untouched):
+- io worker (core 2) watchdog: no finished game frame for 6 s →
+  `[HANG] game thread: ...` (Log_Error, flushed at once) with the game
+  phase, the present loop's phase, the battle lower-screen gate, battle
+  input polls, and the innermost/last TCB task address (resolve with
+  `arm-none-eabi-addr2line -f -e black2_3ds.elf 0x...` from the same
+  commit's build). Present loop stuck 6 s → `[HANG] present loop ...`.
+  `HANG over` if it resumes. Paused in HOME/sleep, stopped at exit and
+  soft reset.
+- libctru exception handler on the main, game and io threads (main's is
+  the default for the rest): a data/prefetch abort or undefined
+  instruction logs `[CRASH] <thread>: <type> at pc= lr= sp= far= ...` plus
+  8 stack words, instead of a silent freeze.
+- `tcb.c`: breadcrumb of the running task; a task list that never
+  returns to its head (cycle) logs `[HANG] TCB task list ...` and ends that
+  update instead of spinning forever (only reachable on a corrupt list).
+- `btlv_input.c`: `[BTL] input deaf: ...` once per screen when command /
+  move / target select has its gate open and 6 A/B/touch presses get no
+  answer; `polls since open=0` means the battle stopped reading the screen.
+
+Verified in Azahar with a local-only forced spin (not committed): the
+`[HANG]` line was written and flushed 6 s after the freeze.
+
+To check on hardware: battles as usual (overworld wild and normal grass).
+If it freezes, wait 15 s before powering off, then send log.txt: look for
+`[HANG]`, `[CRASH]` or `input deaf`.
+
 ## Battle command select stall in weather (build 95 Audino report)
 
 Hardware log (build 95, shaking-grass Audino): command select took no input.
