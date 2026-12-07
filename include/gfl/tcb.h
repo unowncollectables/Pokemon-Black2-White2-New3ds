@@ -28,5 +28,10 @@ u32 GFL_TCBMgrCalcAllocSize(u32 count);
 TCBManager *GFL_TCBMgrCreate(u32 count, void *buffer);
 void GFL_TCBMgrUpdate(TCBManager *manager);
 void GFL_TCBMgrDelete(TCBManager *manager);
+#ifdef PBW2_N3DS
+// Port diagnostics: tasks taken and the pool's size
+u32 GFL_TCBMgrGetUsedCount(const TCBManager *manager);
+u32 GFL_TCBMgrGetCapacity(const TCBManager *manager);
+#endif
 
 #endif // POKEBW2_GFL_TCB_H
