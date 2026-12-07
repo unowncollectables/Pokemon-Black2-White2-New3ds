@@ -14,6 +14,8 @@
 #include "seq_player.h"
 #include "strm_pcm.h"
 #include "wave_out.h"
+#include "snd_driver7.h"
+#include "snd7/snd7_host.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -40,6 +42,10 @@ static bool s_ndsp;
 static s16 *s_pcm;
 static s16 *s_mixPcm;
 static bool s_mixer;
+/* Setting audio_driver = ORIGINAL (snd_driver7.c): the NitroSDK ARM7
+ * driver ticks and its 16 channels are mixed on the MIX_CHANNEL path
+ * below, whether or not the port's CPU mixer (audio_mixer) is on. */
+static bool s_origDriver;
 static unsigned s_mixLead = MIX_LEAD_DEFAULT;
 /* NNS_SndSetMonoFlag / NNS_SndSetMasterVolume (were link stubs that did
  * nothing): the game's Options "Sound: Mono" and its mute/unmute calls
@@ -147,8 +153,16 @@ static void mix_pump(void) {
         unsigned frames = 170 + (ticks++ & 1);
         s16 *samples = s_mixPcm + next * MIX_FRAMES_MAX * 2;
         u64 begin = svcGetSystemTick();
-        SeqPlayer_TickDriver();
-        WaveOut_SoftMixRender(samples, frames);
+        if (s_origDriver) {
+            /* Cries and other wave voices: on the port's CPU mixer when
+             * it is on, else on their own NDSP channels. */
+            if (s_mixer) WaveOut_SoftMixRender(samples, frames);
+            SndDriver7_Tick();
+            SndDriver7_Render(samples, frames, s_mixer);
+        } else {
+            SeqPlayer_TickDriver();
+            WaveOut_SoftMixRender(samples, frames);
+        }
         u64 spent = svcGetSystemTick() - begin;
         if (spent > mixTicksMax) mixTicksMax = spent;
         memset(buf, 0, sizeof *buf);
@@ -171,6 +185,12 @@ static void mix_pump(void) {
                  "limiter min %d%%, voices max %u, underruns %u, blocks %u, slowest block %llu us",
                  stats.peak, stats.outPeak, stats.clipped, kLoudness[stats.loudness & 3], stats.limiterMinPercent,
                  stats.voicesMax, underruns, blocks, (unsigned long long)(mixTicksMax * 1000000ull / SYSCLOCK_ARM11));
+        if (s_origDriver) {
+            Snd7Stats d;
+            SndDriver7_Stats(&d);
+            Log_Line("AUDIO", "original driver 10s: ticks %lu, channels max %lu, peak %ld, clamped %lu",
+                     (unsigned long)d.ticks, (unsigned long)d.voicesMax, (long)d.peak, (unsigned long)d.clipped);
+        }
         windowStart = now;
         underruns = blocks = 0;
         mixTicksMax = 0;
@@ -277,7 +297,7 @@ static void Audio_Thread(void *arg) {
         LightLock_Lock(&s_request.lock);
         if (s_request.command == STREAM_IDLE) s_request.positionMs = pos;
         LightLock_Unlock(&s_request.lock);
-        if (s_mixer) mix_pump();
+        if (s_mixer || s_origDriver) mix_pump();
         else SeqPlayer_Tick();
         /* Keep the worker on a 5 ms clock even when refilling takes time. */
         u64 tick = svcGetSystemTick();
@@ -291,7 +311,7 @@ static void Audio_Thread(void *arg) {
     }
 
     ndspChnWaveBufClear(STREAM_CHANNEL);
-    if (s_mixer) ndspChnWaveBufClear(MIX_CHANNEL);
+    if (s_mixer || s_origDriver) ndspChnWaveBufClear(MIX_CHANNEL);
     StrmPcm_Close(stream);
 }
 
@@ -322,14 +342,17 @@ void Audio_Start(void) {
     }
     /* Setting audio_mixer (SYSTEM, default off), read once here. */
     s_mixer = PbW2_ConfigGetBool("audio_mixer", false);
-    if (s_mixer) {
+    /* Setting audio_driver (SYSTEM, default 0 = PORT), read once here. */
+    s_origDriver = PbW2_ConfigGetInt("audio_driver", 0) == 1;
+    if (s_mixer || s_origDriver) {
         s_mixPcm = linearAlloc(MIX_BUFFERS * MIX_FRAMES_MAX * 2 * sizeof *s_mixPcm);
         if (!s_mixPcm) {
-            Log_Error("AUDIO", "could not allocate mixer buffers; one NDSP channel per voice");
+            Log_Error("AUDIO", "could not allocate mixer buffers; one NDSP channel per voice, port sound driver");
             s_mixer = false;
+            s_origDriver = false;
         }
     }
-    if (s_mixer) {
+    if (s_mixer || s_origDriver) {
         int lead = PbW2_ConfigGetInt("audio_mix_lead", MIX_LEAD_DEFAULT);
         s_mixLead = lead < 2 ? 2 : lead > MIX_BUFFERS - 2 ? MIX_BUFFERS - 2 : (unsigned)lead;
         ndspChnReset(MIX_CHANNEL);
@@ -338,9 +361,13 @@ void Audio_Start(void) {
         ndspChnSetRate(MIX_CHANNEL, 33513982.0f / 1024.0f);
         float mix[12] = {1.0f, 1.0f};
         ndspChnSetMix(MIX_CHANNEL, mix);
-        Log_Line("AUDIO", "CPU mixer on: DS sound chip math at 32728 Hz, sequencer on the driver tick, "
-                 "%u ticks queued (setting audio_mixer)", s_mixLead);
+        if (s_mixer)
+            Log_Line("AUDIO", "CPU mixer on: DS sound chip math at 32728 Hz, sequencer on the driver tick, "
+                     "%u ticks queued (setting audio_mixer)", s_mixLead);
     }
+    /* The ARM7 driver must be up before the worker ticks it and before
+     * the game thread's NNS_SndInit sends it the first command packet. */
+    if (s_origDriver) SndDriver_EnableOriginal();
     WaveOut_SetSoftMix(s_mixer);
     WaveOut_Init();
     ndspSetOutputMode(s_mono ? NDSP_OUTPUT_MONO : NDSP_OUTPUT_STEREO);
@@ -349,6 +376,11 @@ void Audio_Start(void) {
     ndspSetMasterVol((float)s_masterVolume / 127.0f);
     LightLock_Init(&s_request.lock);
     s_request.ready = Workers_Start("audio", Audio_Thread, 0x20, 2, NULL);
+    if (!s_request.ready && s_origDriver) {
+        Log_Error("AUDIO", "audio worker did not start; original sound driver off, port driver used");
+        s_origDriver = false;
+        SndDriver_DisableOriginal();
+    }
     if (s_request.ready) SeqPlayer_SetAudioThreadTick(true);
     else if (s_mixer) {
         /* Nothing would pump the mixer, so voices would never finish
