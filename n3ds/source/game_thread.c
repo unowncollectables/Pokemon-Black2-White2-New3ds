@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "game_thread.h"
+#include "hang_watch.h"
 #include "log.h"
 
 #include <3ds/thread.h>
@@ -13,6 +14,7 @@ static volatile int s_failed;
 
 static void GameThread(void *arg) {
     (void)arg;
+    HangWatch_InstallCrashHandler("game");
     Log_Line("game", "Pbw2_GameMain enter");
     printf("\n[game] Pbw2_GameMain enter\n");
     fflush(stdout);

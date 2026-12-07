@@ -59,6 +59,10 @@ static void pace_publish(void) {
     if (__atomic_load_n(&s_paceReady, __ATOMIC_ACQUIRE)) LightEvent_Signal(&s_paceEvent);
 }
 
+unsigned Pbw2_FramePaceDoneCount(void) {
+    return __atomic_load_n(&s_paceDone, __ATOMIC_ACQUIRE);
+}
+
 void Pbw2_FramePaceWaitBegin(void) {
     __atomic_store_n(&s_pacePending, 1, __ATOMIC_RELEASE);
 }

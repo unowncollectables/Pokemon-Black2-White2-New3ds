@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "io_thread.h"
 
+#include "hang_watch.h"
 #include "log.h"
 #include "save_backup.h"
 #include "workers.h"
@@ -12,8 +13,11 @@
  * game has finished writing (see save_backup.c). */
 static void Io_Thread(void *arg) {
     Worker *worker = arg;
+    HangWatch_InstallCrashHandler("io");
     while (Worker_Run(worker)) {
         SaveBackup_Poll();
+        /* Hang / crash watchdog (hang_watch.c): logging only. */
+        HangWatch_Poll();
         /* The log's SD writes live here, off the present loop and
          * off every logging thread (grok/log-flush-offthread). */
         Log_WorkerDrip();
