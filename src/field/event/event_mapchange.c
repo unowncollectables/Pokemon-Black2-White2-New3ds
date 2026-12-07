@@ -63,6 +63,10 @@
 #include "system/savedata/save_control.h"
 #include "system/season.h"
 #include "system/zone_weather.h"
+#ifdef PBW2_N3DS
+#include "hang_watch.h"
+#include "log.h"
+#endif
 
 struct EventGameOpening {
     GameSystem *gsys;
@@ -572,6 +576,11 @@ GameEventReturnCode EventMapChangeCore_Callback(GameEvent *event, u32 *state, vo
             ShayminForm_CheckNight(gameData, party, &adventureTime->time, season);
         }
         DSPROT_CHECKED_CALL(DSProt_CallRunChecks4, EventMapChange_DSProtNop, EventMapChange_DSProtTamper2, wk, gsys);
+#ifdef PBW2_N3DS
+        /* Zone marker (build 100 cave freeze), kept in quiet mode; logging only. */
+        g_PbW2HangGame.zone = wk->spawn.zoneId;
+        Log_Line("3DS", "map change: zone %u -> %u", (unsigned)wk->zoneId, (unsigned)wk->spawn.zoneId);
+#endif
         FieldMapControl_LoadZone(gsys, wk->spawn.zoneId);
         GameData_UpdateZoneChangeFlag(gameData, wk->spawn.zoneId, wk->zoneId);
         FieldMapControl_InitSpawn(gsys, &wk->spawn);

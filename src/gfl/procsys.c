@@ -4,6 +4,15 @@
 #include "gfl/proc.h"
 #include "nitro/os.h"
 
+#ifdef PBW2_N3DS
+#include "hang_watch.h"
+/* [HANG] breadcrumb: the proc step about to run (plain store). */
+#define PBW2_HANG_PROC(fn) (g_PbW2HangGame.procFunc = (uint32_t)(uintptr_t)(fn))
+#else
+#define PBW2_HANG_PROC(fn) ((void)0)
+#endif
+
+
 // A process loads its overlay, then runs its init, main and exit functions in turn, each until it returns TRUE
 enum {
     PROC_STATE_LOAD,
@@ -218,18 +227,21 @@ static BOOL GFL_ProcUpdate(GameProc *proc) {
         proc->state = PROC_STATE_INIT;
         // fallthrough
     case PROC_STATE_INIT:
+        PBW2_HANG_PROC(proc->functions->init);
         if (proc->functions->init(proc, &proc->subState, proc->param, proc->work) == TRUE) {
             proc->state = PROC_STATE_MAIN;
             proc->subState = 0;
         }
         break;
     case PROC_STATE_MAIN:
+        PBW2_HANG_PROC(proc->functions->main);
         if (proc->functions->main(proc, &proc->subState, proc->param, proc->work) == TRUE) {
             proc->state = PROC_STATE_EXIT;
             proc->subState = 0;
         }
         break;
     case PROC_STATE_EXIT:
+        PBW2_HANG_PROC(proc->functions->exit);
         if (proc->functions->exit(proc, &proc->subState, proc->param, proc->work) == TRUE) {
             if (proc->overlayId != OVERLAY_NONE) {
                 GFL_OvlUnload(proc->overlayId);

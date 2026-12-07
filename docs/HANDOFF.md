@@ -4,6 +4,43 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Cave freeze (build 100): logging round, cause not pinned (grok/cave-freeze)
+
+Report: walked into a cave, screen went black (not Flash darkness), game
+froze. `[HANG] ... last seen in update; present loop alive (in
+gspWaitForVBlank) ... TCB running=00000000 last=005771c8`, no `[PRES]`
+lines, LCD fps 16 just before, and on exit the game side never parked.
+- `005771c8` = `get_mt` (src/system/game_system.c) in a box build of main
+  4ec899eeb9 (devkitARM gcc 16.1.0; may not match the patch-builder
+  toolchain). It is a priority-0x7f vblank TCB, so it runs last in every
+  vblank, and "last" only means vblank tasks ran. The DS Protect stubs
+  can't pass their code checksum on this port, so the game's own tamper
+  branch adds one at boot and two per battle (each skips 2 MT randoms per
+  vblank). Each map change also leaks 2x4 KiB from the GAMEEVENT heap tail.
+  That is retail behaviour. It is not fixed here because it changes
+  RNG/heap logic; it needs the user's call. The vblank TCB pool is 16.
+- "update" phase means no card read started since the loop top (FS_READ
+  is only reset at the next loop top) and not in the vblank wait.
+- #97 is not a likely regression: the two LightLocks are non-recursive,
+  as the old spins were (re-entry would have hung both). Neither section
+  takes the other lock. Neither is used from an interrupt (vblank tasks
+  run on the game thread outside them). No section waits on a worker.
+- Best suspects: a stop-in-place (`OS_Terminate` after a heap allocation
+  failure, or `OS_ResetSystem`). Its `[OS]`/`[heap]` lines were
+  quiet-dropped, and its sleep loop never parked, which matches "never
+  parked in 2 s". Or a game-thread host wait / loop in the zone load.
+
+Added (logging only; game logic, RNG, timing, save untouched):
+- `os_stop_here`: Log_Error with the caller address, phase "stopped in
+  place", and park-aware (exit parks).
+- Heap allocation-failure lines are Log_Error.
+- A second `[HANG] game thread detail:` line: the current/last GameEvent
+  callback + state, the GameProc step, the zone, the host wait the game
+  thread is in (g3 display lock, text tile lock, g3 queue drain, texture
+  upload helper, readback split helper), and both LightLocks' value
+  (1 free, -1 held, < -1 waiters) with the last owner's caller address.
+- `[3DS] map change: zone A -> B` on every zone load.
+
 ## Move list freeze root cause: spinlocks on core 2 (build 98, grok/compose-hang)
 
 The #95 watchdog caught the freeze on hardware. The game thread was stuck in

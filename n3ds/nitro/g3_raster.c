@@ -272,7 +272,10 @@ void PbW2_G3RasterSetDepthPublish(bool enabled) {
 typedef int32_t PbW2LightLock; /* libctru LightLock (s32); <3ds.h> is not included here */
 extern void LightLock_Lock(PbW2LightLock *lock);
 extern void LightLock_Unlock(PbW2LightLock *lock);
+extern int LightLock_TryLock(PbW2LightLock *lock); /* 0 = taken */
+extern void HangWatch_GameWait(const char *site);
 static PbW2LightLock s_displayLock = 1;
+static volatile uint32_t s_displayLockOwner; /* [HANG] diagnostics: caller that took it last */
 static int s_frameStarted;
 static unsigned s_primitive, s_count;
 static int s_inPrimitive;
@@ -525,8 +528,19 @@ static void report_geometry_rate(bool gpu, bool reused) {
  * worker held could spin forever: the present loop then waited on the
  * compose job and the game thread on the g3 queue. LightLock waiters
  * sleep in the kernel, so the holder always gets the core back. */
-static void lock_display(void) {
-    LightLock_Lock(&s_displayLock);
+__attribute__((noinline)) static void lock_display(void) {
+    if (LightLock_TryLock(&s_displayLock)) {
+        /* Contended (slow path only): name the wait for the watchdog. */
+        HangWatch_GameWait("g3 display lock");
+        LightLock_Lock(&s_displayLock);
+        HangWatch_GameWait(NULL);
+    }
+    s_displayLockOwner = (uint32_t)(uintptr_t)__builtin_return_address(0);
+}
+
+int32_t PbW2_G3DisplayLockInfo(uint32_t *owner) {
+    *owner = s_displayLockOwner;
+    return __atomic_load_n(&s_displayLock, __ATOMIC_RELAXED);
 }
 
 static void unlock_display(void) {

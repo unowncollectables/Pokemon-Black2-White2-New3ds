@@ -51,7 +51,8 @@ enum Pbw2GamePhase {
     PBW2_PHASE_VBLANK,  /* inside OS_WaitIrq's gspWaitForVBlank */
     PBW2_PHASE_RENDER,  /* post-wait render: the C3D frame fences */
     PBW2_PHASE_FS_READ, /* card read (FS_ReadFile head) */
-    PBW2_PHASE_PARKED
+    PBW2_PHASE_PARKED,
+    PBW2_PHASE_STOPPED  /* OS_Terminate / OS_ResetSystem: stopped in place */
 };
 /* Frame pacing marks (game_present.c): OS_WaitIrq's vblank wait
  * begins / its handler ran; the main loop defers "done" past its
