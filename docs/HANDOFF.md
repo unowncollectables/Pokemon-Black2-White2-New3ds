@@ -4,6 +4,46 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Move list freeze root cause: spinlocks on core 2 (build 98, grok/compose-hang)
+
+The #95 watchdog caught the freeze on hardware. The game thread was stuck in
+the vblank phase with TCB `0x005354b0`. A box build of main 43e9645b47
+(devkitARM gcc 16.1.0) resolves that to `BtlvEffect_VBlankTask`
+(btlv_effect.c). The box toolchain may not match the patch-builder exactly,
+but the TCB table entry fits. Its OAM/palette DMA goes `GXi_DmaCopy ->
+PbW2_TryDmaCopy32 -> PbW2_G3RasterBeforeLcdcWrite -> PbW2_G3DeferDrain`, which
+waits for the g3 worker (core 2, prio 0x31) to empty its queue. The present
+loop was stuck inside GxShim_Present.
+
+Root cause: two locks were bare `__atomic_test_and_set` spins shared by
+threads on the same core:
+- `game_text.c` `s_vramLock` (sharp-text tile rows): taken by the compose
+  worker (core 2, 0x30, sub screen = move list text) and the row-split
+  helper (core 2, 0x2C, top screen bands), plus the game thread and gc_atlas.
+- `g3_raster.c` `s_displayLock` (published 3D frame): taken by the g3
+  worker (core 2, 0x31) in publish and by the compose worker for the
+  stereo right eye (`PbW2_G3RasterCompositeStereo`).
+
+The 3DS kernel never runs a lower-priority thread while a higher one on the
+same core can run. So a higher-priority core-2 thread spinning on a lock
+that a lower one held spun forever. Then the present loop waited forever on
+the job/band (`U64_MAX`), and the game thread waited forever on the starved
+g3 queue. The move list opening means a burst of new sharp text on the
+sub screen while the top screen is split, which is the s_vramLock window.
+Stereo on (including the slider-down "3D turns on by itself" report,
+investigated separately) adds the s_displayLock window: right eye on the
+worker vs g3 worker publish. `gfxSet3D` itself takes no lock, so a stereo
+flip mid-frame is not a deadlock by itself.
+
+Fix: both locks are libctru `LightLock`s (waiters sleep in the kernel, so the
+holder gets its core back). No other bare spin-waits remain in n3ds/ or src/.
+Guard: `ComposeJob_Join` and `RowSplit_Run` now wait at most 150 ms + 2 s /
+2 s. On expiry they log `[PRES] ... stuck for 2 s` (Log_Error, kept in quiet
+mode), present what is there and go serial for the rest of the session.
+Game logic, timing, RNG and save are untouched, and no GPU command-list
+hand-off changed. Verified by building b2 and w2 only (no emulator runs, per
+the user's rule).
+
 ## 3D turning on with the slider down (build 98 report)
 
 Owner report: "the 3D kept turning on when the slider was down". The build 98 log has no stereo evidence either way: hardware builds log in quiet mode, which dropped the `[GX] stereo on/off` line, and `[PRES2]` is verbose-only. So this is a code review, not a log finding.

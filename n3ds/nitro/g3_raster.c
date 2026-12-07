@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "g3_raster.h"
+#include <stdint.h>
 #include "btl_prof.h"
 #include "g3_fast.h"
 #include "fps60.h"
@@ -266,8 +267,12 @@ void PbW2_G3RasterSetDepthPublish(bool enabled) {
     s_publishDepth = enabled;
     if (!enabled) s_stereoLogMode = s_stereoLogMag = -1;
 }
-/* The game publishes a complete frame. Only the presentation thread reads it. */
-static unsigned char s_displayLock;
+/* The game publishes a complete frame. Only the presentation thread reads it.
+ * 1 is LightLock_Init's unlocked value. */
+typedef int32_t PbW2LightLock; /* libctru LightLock (s32); <3ds.h> is not included here */
+extern void LightLock_Lock(PbW2LightLock *lock);
+extern void LightLock_Unlock(PbW2LightLock *lock);
+static PbW2LightLock s_displayLock = 1;
 static int s_frameStarted;
 static unsigned s_primitive, s_count;
 static int s_inPrimitive;
@@ -512,12 +517,20 @@ static void report_geometry_rate(bool gpu, bool reused) {
 }
 #endif
 
+/* A sleeping lock, not a spin (build 98 hang): the published frame is
+ * locked by the g3 worker (core 2, priority 0x31) and by the compose
+ * worker (core 2, 0x30) for the stereo right eye. The 3DS scheduler
+ * never runs a lower-priority thread while a higher one on the same
+ * core is runnable, so a compose worker spinning on a lock the g3
+ * worker held could spin forever: the present loop then waited on the
+ * compose job and the game thread on the g3 queue. LightLock waiters
+ * sleep in the kernel, so the holder always gets the core back. */
 static void lock_display(void) {
-    while (__atomic_test_and_set(&s_displayLock, __ATOMIC_ACQUIRE)) {}
+    LightLock_Lock(&s_displayLock);
 }
 
 static void unlock_display(void) {
-    __atomic_clear(&s_displayLock, __ATOMIC_RELEASE);
+    LightLock_Unlock(&s_displayLock);
 }
 
 void PbW2_G3RasterSetWBuffer(bool enabled) {
