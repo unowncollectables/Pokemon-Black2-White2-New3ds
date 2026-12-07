@@ -18,6 +18,8 @@
 #include <3ds.h>
 #include <stdlib.h>
 #include <string.h>
+/* [HANG] breadcrumb for game-thread waits (hang_watch.c). */
+extern void HangWatch_GameWait(const char *site);
 
 /* Packed commands are consumed in FIFO order, including commands split across writes. */
 static const u8 s_arguments[0x73] = {
@@ -474,6 +476,7 @@ static u64 defer_wait_empty(void) {
     u64 start = svcGetSystemTick();
     bool warned = false;
     unsigned spins = 0;
+    HangWatch_GameWait("g3 queue drain");
     while (defer_pending(head)) {
         if (s_deferDone) {
             /* If the worker already finished, the exchange acquires
@@ -500,6 +503,7 @@ static u64 defer_wait_empty(void) {
         }
     }
     if (s_deferDone) __atomic_store_n(&s_deferWaiting, 0, __ATOMIC_RELAXED);
+    HangWatch_GameWait(NULL);
     return svcGetSystemTick() - start;
 }
 

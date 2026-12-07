@@ -38,6 +38,11 @@ typedef struct {
     volatile uint32_t checks;                               /* battle input polls (CheckInput/MoveScreenMain) */
     volatile uint32_t tcbFunc;                              /* the TCB task running now, 0 = none */
     volatile uint32_t tcbLastFunc;                          /* the last TCB task started */
+    /* Build 100 cave freeze ("last seen in update"): where in the update. */
+    volatile uint32_t eventFunc, eventState; /* GameEvent callback running/last run, and its state */
+    volatile uint32_t procFunc;              /* GameProc init/main/exit running/last run */
+    volatile uint32_t zone;                  /* zone of the last map change */
+    const char *volatile hostWait;           /* host wait the game thread is in now, NULL = none */
 } PbW2HangGame;
 extern PbW2HangGame g_PbW2HangGame;
 
@@ -51,5 +56,9 @@ void HangWatch_Stop(void);
 void HangWatch_Poll(void);
 /* The game thread's TCB loop found a task list that never returns to its head. */
 void HangWatch_TcbLoop(uint32_t func, uint32_t count, uint32_t used);
+/* Slow paths of host waits: names the wait in g_PbW2HangGame.hostWait
+ * when the caller is the game thread (site), clears it (NULL). Other
+ * threads are ignored. Cost: one svcGetThreadId, slow paths only. */
+void HangWatch_GameWait(const char *site);
 
 #endif

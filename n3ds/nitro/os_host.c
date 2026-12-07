@@ -281,6 +281,7 @@ const char *Pbw2_HostGamePhaseName(int phase) {
     case PBW2_PHASE_RENDER: return "render (C3D frame fence)";
     case PBW2_PHASE_FS_READ: return "fs read (card)";
     case PBW2_PHASE_PARKED: return "parked";
+    case PBW2_PHASE_STOPPED: return "stopped in place (OS_Terminate/OS_ResetSystem)";
     default: return "none";
     }
 }
@@ -402,15 +403,26 @@ void OS_Init(void) {
 /* A DS stop in place. It used to busy-spin, which kept one core at
  * 100% with nothing logged; now it says why and sleeps, so the log and
  * the other threads (audio, present, HOME) keep running. */
-static void os_stop_here(const char *why) {
+static void os_stop_here(const char *why, const void *caller) {
     extern void svcSleepThread(s64 ns);
 #if defined(PBW2_LINK_GAME)
-    extern void Log_Line(const char *tag, const char *fmt, ...);
-    Log_Line("OS", "%s: game stopped in place (DS behaviour)", why);
+    /* Log_Error, not Log_Line (build 100 cave freeze): the OS tag is
+     * dropped in quiet mode, so a stop here left a log that looked like
+     * a hang in "update". Error lines are kept and flushed at once. */
+    extern void Log_Error(const char *tag, const char *fmt, ...);
+    Log_Error("OS", "%s called from %08lx (.elf address): game stopped in place (DS behaviour)", why,
+              (unsigned long)(uintptr_t)caller);
 #else
     (void)why;
+    (void)caller;
 #endif
-    for (;;) svcSleepThread(100000000LL);
+    Pbw2_HostGamePhaseSet(PBW2_PHASE_STOPPED);
+    /* Park-aware: an exit while stopped parks within 100 ms instead of
+     * timing out the 2 s shutdown wait. */
+    for (;;) {
+        Pbw2_HostParkPoint();
+        svcSleepThread(100000000LL);
+    }
 }
 
 /* Soft reset: when the Settings toggle is on, the game's
@@ -427,11 +439,11 @@ void OS_ResetSystem(u32 parameter) {
     }
 #endif
     (void)parameter;
-    os_stop_here("OS_ResetSystem");
+    os_stop_here("OS_ResetSystem", __builtin_return_address(0));
 }
 
-void OS_Terminate(void) {
-    os_stop_here("OS_Terminate");
+__attribute__((noinline)) void OS_Terminate(void) {
+    os_stop_here("OS_Terminate", __builtin_return_address(0));
 }
 
 void DC_FlushRange(const void *addr, u32 size) {

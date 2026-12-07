@@ -48,7 +48,16 @@ GameEvent *GameEvent_Create(GameSystem *gsys, GameEvent *parent, GameEventCallba
     return event;
 }
 
+#ifdef PBW2_N3DS
+#include "hang_watch.h"
+#endif
+
 static GameEventReturnCode GameEvent_RunCallback(GameEvent *event) {
+#ifdef PBW2_N3DS
+    /* [HANG] breadcrumb (plain stores, logic untouched). */
+    g_PbW2HangGame.eventFunc = (uint32_t)(uintptr_t)event->callback;
+    g_PbW2HangGame.eventState = (uint32_t)event->state;
+#endif
     return event->callback(event, &event->state, event->data);
 }
 

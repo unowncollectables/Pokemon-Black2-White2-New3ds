@@ -12,6 +12,8 @@
 #include <citro3d.h>
 #include <stdlib.h>
 #include <string.h>
+/* [HANG] breadcrumb for game-thread waits (hang_watch.c). */
+extern void HangWatch_GameWait(const char *site);
 
 enum { WIDTH = 256, HEIGHT = 192, LCD_WIDTH = 400, LCD_HEIGHT = 240, VERTICES = 24576, BATCHES = 1024 };
 /* A stereo GPU-composed eye: the wide field's DS-resolution render. */
@@ -744,7 +746,9 @@ static void finish_uploads(void) {
     for (unsigned i = 0; i < UPLOAD_HELPERS; ++i) {
         /* Not yet taken: withdraw it, every texture is already claimed. */
         if (!posted[i] || __atomic_exchange_n(&s_uploadPosted[i], 0, __ATOMIC_ACQUIRE)) continue;
+        HangWatch_GameWait("texture upload helper");
         svcWaitSynchronization(s_uploadDone[i], U64_MAX);
+        HangWatch_GameWait(NULL);
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (unsigned i = 0; i < count; ++i) {
@@ -1166,7 +1170,9 @@ static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
         convert_rows(&job, mid, height);
         return;
     }
+    HangWatch_GameWait("readback split helper");
     svcWaitSynchronization(s_splitDone, U64_MAX);
+    HangWatch_GameWait(NULL);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     ++s_splitFrames;
 }
