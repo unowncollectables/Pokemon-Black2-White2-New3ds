@@ -17,6 +17,7 @@
 #include "field/map/fieldmap.h"
 #include "field/map/zone.h"
 #include "field/player/field_player.h"
+#include "field/player/player_state.h"
 #include "follower.h"
 #include "g3_raster.h"
 #include "gfl/sound.h"
@@ -33,6 +34,9 @@
 
 enum { WILD_COUNT = PBW2_FIELD_SPRITE_SLOTS - 1, STEP_FRAMES = 16, DESPAWN_TILES = 12 };
 enum { WANDER, CURIOUS, SHY };
+/* Quirks give each spawn its own pace (SoulSilver3ds hook 0283). */
+enum { QUIRK_STEADY, QUIRK_LAZY, QUIRK_ENERGETIC, QUIRK_WATCHFUL };
+enum { NOTICE_TILES = 3, BANG_FRAMES = 36, CALL_COOLDOWN = 900 };
 
 typedef struct {
     PartyPkm pkm;
@@ -45,6 +49,9 @@ typedef struct {
     VecFx32 from, to;
     s16 x, z, homeX, homeZ;
     unsigned step, wait, age, nap;
+    /* Reactions (port RAM only; none of it reaches the game or the save). */
+    u8 noticed, quirk, grass, shiny, level, backOff, bold;
+    u8 hop, hopLen, bang;
 } FieldWild;
 
 static FieldWild s_wild[WILD_COUNT];
@@ -53,6 +60,13 @@ static u16 s_zone;
 static u32 s_random = 1;
 static unsigned s_townWait;
 static BOOL s_draw, s_noticed;
+/* How the player is moving, read from the published position (walk, run or
+ * bike, standing still). Running is noticed from further away. */
+static VecFx32 s_lastPos;
+static unsigned s_stillFrames, s_fastFrames = 99, s_callCool;
+static BOOL s_loud, s_standGrass;
+
+extern unsigned long long svcGetSystemTick(void);
 
 /* Ambient movement has its own RNG so an idle town never consumes battle rolls. */
 static unsigned wild_random(unsigned limit) {
@@ -70,6 +84,9 @@ void PbW2_WildClear(void) {
     s_field = NULL;
     s_townWait = 0;
     s_draw = s_noticed = FALSE;
+    s_stillFrames = 0;
+    s_fastFrames = 99;
+    s_callCool = 0;
 }
 
 static void enter_zone(Field *field) {
@@ -79,6 +96,10 @@ static void enter_zone(Field *field) {
         s_field = field;
         s_zone = zone;
         s_random ^= (u32)zone << 16;
+        /* The console clock, so reloading a save and walking the same way
+         * does not replay the same spawns and moods. Wild movement has its
+         * own generator; this never reads or seeds the game's RNG. */
+        s_random ^= (u32)svcGetSystemTick();
     }
 }
 
@@ -125,6 +146,7 @@ static BOOL can_stand(EncountSystem *sys, int x, int z, fx32 height, int habitat
         if (other->species && ((other->x == x && other->z == z) ||
             (other->step < STEP_FRAMES && tile_index(other->from.x) == x && tile_index(other->from.z) == z))) return FALSE;
     }
+    s_standGrass = MapTile_IsTallGrass(GetTileClass(terrain.tileType));
     return TRUE;
 }
 
@@ -150,7 +172,15 @@ static FieldWild *place(EncountSystem *sys, u16 species, u8 form, u8 sex, BOOL s
         FieldWild *wild = &s_wild[slot];
         *wild = (FieldWild){ .species = species, .form = form, .side = side, .dir = GetInverseDirection(dir),
             .habitat = habitat, .resident = habitat == ENCTYPE_NONE, .from = pos, .to = pos,
-            .step = STEP_FRAMES, .wait = 45 + wild_random(60), .temperament = wild_random(3) };
+            .step = STEP_FRAMES, .wait = 45 + wild_random(60), .temperament = wild_random(3),
+            .quirk = wild_random(4), .grass = s_standGrass, .shiny = shiny };
+        if (shiny) {
+            /* A shiny pops in with a hop and a "!" and its sparkle; the
+             * follower hops with joy (SoulSilver3ds wild_vis_shiny cue). */
+            wild->hop = wild->hopLen = 12;
+            wild->bang = BANG_FRAMES * 2;
+            PbW2_FollowerCheer();
+        }
         wild->homeX = wild->x = tile_index(pos.x);
         wild->homeZ = wild->z = tile_index(pos.z);
         Log_Line("WILD", "zone=%u species=%u slot=%u tile=(%d,%d) habitat=%d", s_zone, species, slot + 1, wild->x, wild->z, habitat);
@@ -174,6 +204,7 @@ BOOL PbW2_WildPlaceEncounter(EncountSystem *sys, BtlSetup *setup, int encType, u
     FieldWild *wild = place(sys, species, form, PokeParty_GetSex(pkm), PokeParty_IsRare(pkm), encType);
     if (!wild) return FALSE;
     wild->pkm = *pkm;
+    wild->level = (u8)PokeParty_GetParam(pkm, PKM_PARAM_LEVEL, NULL);
     wild->battleFlags = flags;
     wild->nIndex = nIndex;
     return TRUE;
@@ -216,37 +247,134 @@ static void populate_town(EncountSystem *sys, BOOL night) {
     }
 }
 
+static unsigned dir_toward(int dx, int dz) {
+    return distance(dx, 0) > distance(0, dz) ? (dx < 0 ? DIR_LEFT : DIR_RIGHT) : (dz < 0 ? DIR_UP : DIR_DOWN);
+}
+
+static void start_hop(FieldWild *wild, unsigned length) {
+    wild->hop = wild->hopLen = (u8)length;
+}
+
+/* The first time a wild one notices the player (SoulSilver3ds hooks 0111,
+ * 0218 and 0301): it looks over, hops with a "!", and may call. It also sizes
+ * up the lead: far stronger scares it off, much weaker invites a closer look,
+ * the lead's own species comes over curious. Movement and cries only; the
+ * encounter, its level and the game's RNG are already decided. */
+static void notice(FieldWild *wild, const PbW2FollowerFeed *feed, BOOL startled) {
+    wild->noticed = TRUE;
+    wild->dir = dir_toward(feed->gridX - wild->x, feed->gridZ - wild->z);
+    start_hop(wild, 12);
+    wild->bang = BANG_FRAMES;
+    wild->wait = startled ? 6 : 10;
+    const PbW2FollowerPartySlot *lead = feed->leadSlot < PBW2_FOLLOWER_PARTY_SLOTS ? &feed->party[feed->leadSlot] : NULL;
+    if (lead && lead->level && wild->level) {
+        int gap = (int)lead->level - (int)wild->level;
+        if (!wild->shiny && (gap >= 25 || (gap >= 15 && wild_random(2) == 0))) {
+            wild->backOff = TRUE;
+            wild->temperament = SHY;
+        } else if (gap <= -5 && wild->habitat != ENCTYPE_SURF) {
+            wild->bold = TRUE;
+            wild->temperament = CURIOUS;
+        } else if (lead->species == wild->species) {
+            wild->temperament = CURIOUS;
+        }
+    }
+    if (startled && wild->temperament == CURIOUS && !wild->bold) wild->temperament = SHY;
+    /* A cry, with a shared cooldown so a busy meadow is not a chorus. */
+    if (!s_callCool && !PokeVoice_IsPlayingAny()) {
+        PokeVoice_Play(wild->species, wild->form, 64, 0, 0, 0, 0, NULL);
+        s_callCool = CALL_COOLDOWN / 3;
+    }
+    const PbW2FollowerPartySlot *own = &feed->party[PbW2_FollowerEffectiveSlot(feed) % PBW2_FOLLOWER_PARTY_SLOTS];
+    if (own->present && own->species == wild->species) PbW2_FollowerCheer();
+    Log_Line("WILD", "species=%u noticed you%s temperament=%u%s%s", wild->species, startled ? " (startled)" : "",
+             wild->temperament, wild->backOff ? " backs off" : "", wild->bold ? " bold" : "");
+}
+
 static void wander(EncountSystem *sys, FieldWild *wild, int px, int pz, BOOL quiet) {
     int dx = px - wild->x, dz = pz - wild->z;
     int range = distance(dx, dz);
     unsigned dir = wild_random(4);
+    /* Pace: lazy ones linger, energetic ones keep moving (hook 0283). */
+    unsigned pace = wild->quirk == QUIRK_LAZY ? 3 : wild->quirk == QUIRK_ENERGETIC ? 1 : 2;
+    BOOL reacting = wild->resident ? range <= 4 : wild->noticed;
     /* Nearby members of the same species occasionally regroup. The player's
      * approach takes priority for shy and curious individuals. */
-    if (range > 4 || wild->temperament == WANDER) {
+    if (!reacting || wild->temperament == WANDER) {
         for (unsigned i = 0; i < WILD_COUNT; ++i) {
             FieldWild *other = &s_wild[i];
             int groupX = other->x - wild->x, groupZ = other->z - wild->z;
             int gap = distance(groupX, groupZ);
             if (other->species != wild->species || gap < 3 || gap > 6 || wild_random(3)) continue;
-            dir = distance(groupX, 0) > distance(0, groupZ) ?
-                (groupX < 0 ? DIR_LEFT : DIR_RIGHT) : (groupZ < 0 ? DIR_UP : DIR_DOWN);
+            dir = dir_toward(groupX, groupZ);
             break;
         }
+        /* Unbothered ones often stop to turn and look around. */
+        if (!reacting && wild_random(6) == 0) {
+            wild->dir = dir;
+            wild->wait = 20 + wild_random(40) * pace / 2;
+            return;
+        }
     } else {
-        dir = distance(dx, 0) > distance(0, dz) ? (dx < 0 ? DIR_LEFT : DIR_RIGHT) : (dz < 0 ? DIR_UP : DIR_DOWN);
+        dir = dir_toward(dx, dz);
         if (wild->temperament == SHY) dir = GetInverseDirection(dir);
     }
     wild->dir = dir;
-    wild->wait = (quiet ? 95 : 35) + wild_random(80);
+    wild->wait = ((quiet ? 95 : 35) + wild_random(80)) * pace / 2;
+    if (wild->bold && reacting) wild->wait = 8 + wild_random(10);
+    if (wild->backOff && reacting) wild->wait = 10 + wild_random(8);
     int x = wild->x + GetDirectionVectorCompX(dir), z = wild->z + GetDirectionVectorCompZ(dir);
     VecFx32 next;
-    if (distance(x - wild->homeX, z - wild->homeZ) > 4 ||
+    if ((!(wild->backOff && reacting) && distance(x - wild->homeX, z - wild->homeZ) > 4) ||
         !can_stand(sys, x, z, wild->to.y, wild->habitat, &next)) return;
     wild->from = wild->to;
     wild->to = next;
     wild->x = x;
     wild->z = z;
     wild->step = 0;
+    wild->grass = s_standGrass;
+}
+
+/* An NPC walked onto this wild one's tile: it steps to a free neighbour, or
+ * slips away if boxed in, instead of being drawn through the NPC
+ * (SoulSilver3ds 0281). */
+static void step_aside(EncountSystem *sys, FieldWild *wild) {
+    FieldActor *player = FieldPlayer_GetActor(Field_GetPlayer(sys->field));
+    if (!player) return;
+    s16 height = (s16)((wild->to.y >> 4) / FX32_ONE);
+    if (!CheckActorNewPosOtherActorCollision(player, wild->x, height, wild->z)) return;
+    unsigned first = wild_random(4);
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned dir = (first + i) % 4;
+        int x = wild->x + GetDirectionVectorCompX(dir), z = wild->z + GetDirectionVectorCompZ(dir);
+        VecFx32 next;
+        if (!can_stand(sys, x, z, wild->to.y, wild->habitat, &next)) continue;
+        wild->from = wild->to;
+        wild->to = next;
+        wild->x = x;
+        wild->z = z;
+        wild->dir = dir;
+        wild->step = 0;
+        wild->grass = s_standGrass;
+        Log_Line("WILD", "species=%u steps aside for an NPC", wild->species);
+        return;
+    }
+    Log_Line("WILD", "species=%u slips away from an NPC", wild->species);
+    *wild = (FieldWild){0};
+}
+
+static void track_player(const PbW2FollowerFeed *feed) {
+    fx32 moved = distance(feed->worldPos.x - s_lastPos.x, 0) + distance(0, feed->worldPos.z - s_lastPos.z);
+    s_lastPos = feed->worldPos;
+    if (moved == 0) {
+        if (s_stillFrames < 1000) ++s_stillFrames;
+    } else {
+        s_stillFrames = 0;
+    }
+    /* Dash and the bike cross a tile in a few frames; a warp is a big jump. */
+    if (moved >= 3 * FX32_ONE && moved < 12 * FX32_ONE) s_fastFrames = 0;
+    else if (s_fastFrames < 1000) ++s_fastFrames;
+    s_loud = feed->exState == FLD_PLAYER_EXSTATE_CYCLING || (s_stillFrames < 30 && s_fastFrames < 30);
 }
 
 void PbW2_WildUpdate(Field *field) {
@@ -265,11 +393,14 @@ void PbW2_WildUpdate(Field *field) {
     BOOL night = feed->dayPeriod == DAY_PERIOD_NIGHT || feed->dayPeriod == DAY_PERIOD_MIDNIGHT;
     BOOL rain = feed->weatherId == WEATHER_RAIN || feed->weatherId == WEATHER_THUNDERSTORM ||
                 feed->weatherId == WEATHER_GUSTY_RAIN;
+    track_player(feed);
+    if (s_callCool) --s_callCool;
     if (mode == 2 && s_townWait == 0) {
         populate_town(sys, night);
         s_townWait = 120;
     }
     if (s_townWait) --s_townWait;
+    BOOL moving = s_stillFrames < 30;
     for (unsigned i = 0; i < WILD_COUNT; ++i) {
         FieldWild *wild = &s_wild[i];
         if (!wild->species) continue;
@@ -280,18 +411,68 @@ void PbW2_WildUpdate(Field *field) {
         }
         if (!wild->resident && range <= 4) s_noticed = TRUE;
         ++wild->age;
+        if (wild->hop) --wild->hop;
+        if (wild->bang) --wild->bang;
         if (wild->step < STEP_FRAMES) ++wild->step;
-        else if (wild->nap) {
-            if (range <= 2) wild->nap = 0;
+        else if ((wild->age & 7) == 0) {
+            step_aside(sys, wild);
+            if (!wild->species) continue;
+        }
+        if (!wild->resident) {
+            /* Notice range: 3 tiles, further when the player runs or rides,
+             * closer when standing still; watchful and bold ones see further. */
+            int seeRange = NOTICE_TILES + (s_loud ? 2 : !moving ? -1 : 0) + (wild->quirk == QUIRK_WATCHFUL ? 1 : 0) +
+                           (wild->bold ? 2 : 0);
+            if (wild->nap) {
+                /* Napping: a loud player close by, or one right next to it, wakes it. */
+                if (range <= 2 || (s_loud && range <= seeRange)) {
+                    wild->nap = 0;
+                    notice(wild, feed, s_loud);
+                }
+            } else if (!wild->noticed && range <= seeRange) {
+                notice(wild, feed, s_loud && range > 1);
+            } else if (wild->noticed && range > seeRange + 4) {
+                wild->noticed = FALSE;
+                wild->backOff = wild->bold = FALSE;
+            }
+            if (!wild->species) continue;
+        }
+        if (wild->step < STEP_FRAMES) continue;
+        if (wild->nap) {
+            if (wild->resident && range <= 2) wild->nap = 0;
             else --wild->nap;
-        } else if (wild->wait) --wild->wait;
-        else if (range > 2 && (night || rain) && wild_random(5) == 0) wild->nap = 120 + wild_random(180);
+        } else if (!wild->resident && !wild->noticed && !wild->hop) {
+            /* Idle life: water ones jump now and then (Magikarp a lot), land
+             * ones hop; unaware ones nearby call out now and then. */
+            if (wild->habitat == ENCTYPE_SURF) {
+                if (wild_random(wild->species == SPECIES_MAGIKARP ? 90 : 300) == 0) start_hop(wild, 12);
+            } else if (wild_random(600) == 0) {
+                start_hop(wild, 8);
+            } else if (range <= 7 && !s_callCool && wild_random(1500) == 0 && !PokeVoice_IsPlayingAny()) {
+                PokeVoice_Play(wild->species, wild->form, 64, 0, 0, 0, 0, NULL);
+                start_hop(wild, 8);
+                s_callCool = CALL_COOLDOWN;
+            }
+        }
+        if (wild->nap) continue;
+        if (wild->wait) --wild->wait;
+        else if (range > 2 && (night || rain) && wild_random(5) == 0) {
+            wild->nap = 120 + wild_random(180);
+            wild->noticed = FALSE;
+            wild->bang = 0;
+        }
         else wander(sys, wild, feed->gridX, feed->gridZ, night || rain);
     }
 }
 
 BOOL PbW2_WildPartnerNotices(void) {
     return s_noticed && s_draw;
+}
+
+static fx32 hop_height(const FieldWild *wild) {
+    if (!wild->hop || !wild->hopLen) return 0;
+    unsigned p = wild->hopLen - wild->hop, len = wild->hopLen;
+    return (fx32)(((s64)4 * p * (len - p) * (3 * FX32_ONE)) / ((s64)len * len));
 }
 
 void PbW2_WildDraw(void) {
@@ -305,10 +486,18 @@ void PbW2_WildDraw(void) {
         pos.y += (wild->to.y - pos.y) * (int)wild->step / STEP_FRAMES;
         pos.z += (wild->to.z - pos.z) * (int)wild->step / STEP_FRAMES;
         int frame = frames[wild->dir];
-        if (!wild->nap) frame += (wild->age >> (wild->step < STEP_FRAMES ? 3 : 5)) & 1;
+        BOOL walking = wild->step < STEP_FRAMES;
+        if (!wild->nap) frame += (wild->age >> (walking ? 3 : 5)) & 1;
         fx32 half = (wild->side * 7 / 16) * FX32_ONE;
         if (wild->age < 12) half = half * (int)(wild->age + 1) / 13;
-        PbW2_DrawFieldSprite(i + 1, wild->side, frame, pos, half, 0);
+        unsigned flags = 0;
+        BOOL inGrass = wild->grass && !walking;
+        if (wild->habitat != ENCTYPE_SURF && !wild->grass) flags |= PBW2_FSPR_SHADOW;
+        if (inGrass) flags |= PBW2_FSPR_GRASS;
+        if (wild->bang) flags |= PBW2_FSPR_BANG;
+        if (wild->nap) flags |= PBW2_FSPR_ZZ;
+        if (wild->shiny) flags |= PBW2_FSPR_SPARKLE;
+        PbW2_DrawFieldSpriteFx(i + 1, wild->side, frame, pos, half, hop_height(wild), flags, wild->age);
     }
 }
 

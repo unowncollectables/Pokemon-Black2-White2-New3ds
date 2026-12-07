@@ -36,3 +36,15 @@ marker and does not add SELECT=reset.
 ([unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds),
 GPL-3.0-or-later). Counts are stored in `hunt.txt` in the game SD directory,
 never in the `.sav`. Encounter odds are not changed.
+
+
+## Overworld Pokémon reactions (B2W2 New 3DS port)
+
+The ground shadow, "!" mark, Zz marks, shiny twinkle, tall-grass crop and the
+notice, nap, lead-sizing, pace and NPC-step-aside behaviours in
+`n3ds/source/field_wild.c` and `n3ds/source/follower.c` are adapted from the
+visible wild Pokémon code (hooks 0110, 0111, 0218, 0281, 0283, 0301) in the
+SoulSilver New 3DS port
+([unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds),
+GPL-3.0-or-later). All shapes are drawn as untextured polygons; no art is
+shipped. Nothing is saved and the game's RNG is not touched.

@@ -22,6 +22,58 @@ Fix (n3ds/source/settings.c only): decode UTF-8 to Unicode, cache ASCII,
 the Latin-1 supplement (é, ñ, …) and a few extras (—, –, …, ♂, ♀) on
 the game thread, and wrap descriptions on whole characters.
 
+## Overworld Pokémon closer to SoulSilver (grok/follower-ss)
+
+The user: the overworld Pokémon "are not quite as matching soulsilver as i would
+like". The SoulSilver New 3DS port (hooks 0110-0304) is the reference. Setting
+unchanged: SETTINGS "Overworld Pokémon" (`wild_vis`: OFF / WILD / WILD + TOWNS).
+OFF returns before any of this runs. Port RAM only: no game call changes, no
+game RNG draw, no save write. The ambient generator is still its own LCG, now
+also mixed with the console clock on every zone entry (was a fixed seed, so a
+reloaded save replayed the same spawns and moods).
+
+Gap list, SoulSilver vs this port, and what this PR does:
+
+| SoulSilver behaviour | Here before | Now |
+| --- | --- | --- |
+| Soft ground shadow on land, none in grass or water (0111) | none | done (`PBW2_FSPR_SHADOW`) |
+| Lower 30% hidden in tall grass (0110) | full sprite on top | done, when standing still (`PBW2_FSPR_GRASS`) |
+| "!" and a hop when one notices you, cry (0111, 0218) | no signal | done; one shared cry cooldown |
+| Notice range 3 tiles, +2 running or biking, -1 standing still (0218) | fixed 4 tiles on each wander roll | done (position-derived, no feed change for speed) |
+| Naps wake for a loud player or when you are right there, startled hop, Zz (0218) | woke at 2 tiles, no mark | done |
+| Sizes up your lead on notice: 25+ levels higher scares it off, 15+ half the time, 5+ weaker may come bold, same species comes curious (0301) | random temperament | done (movement only; needs the lead level, added to the feed) |
+| Per-spawn pace quirks, unbothered ones stop and look around (0283) | one pace | done (steady, lazy, energetic, watchful) |
+| Idle hops, water ones jump (Magikarp a lot), ambient calls (0218, 0282) | none | done (hops and calls; no ripples) |
+| NPC walks onto a wild one: it steps aside or slips away (0281) | drawn through the NPC | done |
+| Shiny sparkle and a cue (wild_vis_shiny) | none | sparkle, "!", hop and the follower hops; no chime, no extra shiny roll |
+| Follower hops when a wild of its own species comes over or a shiny appears (0302) | none | done (`PbW2_FollowerCheer`) |
+| Ones you ran from stay after the battle, others scatter (0111, 0281) | field unload clears all | left: the field is torn down for a battle and the sprite slots would need rebuilding; not testable without hardware |
+| Solid wilds, A/bump/charge battle (0217) | step into one or press A | left: contact already works; charge would start a battle from the update path |
+| Herds, young with a parent, tag-along, parades, rain shelter, dusk and dawn swaps, species lore (Abra, Diglett, Sudowoodo...), shooting stars, flyers, bug flyers, rustles, ripples, town schedules (0217-0304) | none | left: each is a separate feature; SoulSilver's tables are its own species and maps |
+| Dark caves hide them until Flash (0220) | n/a | left: no Flash gate in B2W2 |
+
+Followers (the "Following Pokémon" row): the render-only trail already follows
+the same Platinum model SoulSilver uses (breadcrumb trail, ball pop, idle
+respawn, ledge hops, talk reactions, gap push-back, draw-behind-player). The
+real gaps are the sprite source (SoulSilver reads HGSS's own overworld sprites
+from its ROM; B2W2 has native TPoke art plus the converted floor tier) and the
+emote bubble art (SoulSilver `fuki_*`; here the hop language stands in).
+`follower_items` (bag writes) is not ported on purpose.
+
+Code: `n3ds/source/field_wild.c` (notice, quirks, step aside, track_player),
+`n3ds/source/follower.c` (`PbW2_DrawFieldSpriteFx`, shadow, "!", Zz, sparkle,
+grass crop, `PbW2_FollowerCheer`), `include/pbw2_follower_feed.h` +
+`src/field/map/fieldmap.c` (`level` in the party snapshot).
+Test: `make -C n3ds GAME=BLACK2 BUILD=build/wild-test test-field-wild` now also
+checks facing, the hop arc and the walk/run/bike reading. Built only; not run.
+
+Hardware checks: (1) a shadow under wilds on dirt, none in grass or water, and
+no flicker or z-fighting with the ground; (2) wilds standing in tall grass look
+sunk; (3) walking toward one: "!" and a hop at about 3 tiles, running notices
+from 5; (4) a night nap shows Zz, tiptoe up vs run at it; (5) a much higher
+level lead scares them off; (6) a wild never overlaps an NPC; (7) no stutter
+when a cry plays; (8) `[WILD] ... noticed you` and `steps aside` lines.
+
 ## DS Protect answers like a genuine cart (grok/dsprot-genuine)
 
 Before: `DSProt_CallRunChecks1-4` were void link stubs. Every call site

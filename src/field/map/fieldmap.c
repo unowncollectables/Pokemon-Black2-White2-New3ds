@@ -683,6 +683,7 @@ static void PbW2_FollowerPublish(GameSystem *gsys, Field *field) {
             slot->hp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_HP, NULL);
             slot->maxHp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_MAX_HP, NULL);
             slot->happiness = (u8)PokeParty_GetParam(pkm, PKM_PARAM_HAPPINESS, NULL);
+            slot->level = (u8)PokeParty_GetParam(pkm, PKM_PARAM_LEVEL, NULL);
             if (feed->leadSlot == 0xff && !slot->egg && slot->hp > 0) feed->leadSlot = (u8)i;
         }
     }

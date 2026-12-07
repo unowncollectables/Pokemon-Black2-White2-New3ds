@@ -819,6 +819,12 @@ static fx32 fol_emote_offset(void) {
     }
 }
 
+void PbW2_FollowerCheer(void) {
+    if (!s_fol.valid || s_fol.emoteT) return;
+    s_fol.emoteKind = PBW2_FOL_EMOTE_HAPPY;
+    s_fol.emoteT = fol_emote_duration(PBW2_FOL_EMOTE_HAPPY);
+}
+
 /* Grass tile classes (field/map/fieldmap.h), for find arming. */
 static int fol_is_grass(u16 tileClass) {
     return tileClass == 0x04 || tileClass == 0x05 || tileClass == 0x06 || tileClass == 0x07 ||
@@ -1116,7 +1122,122 @@ void PbW2_FollowerDraw(Field *field) {
     s_fol.hiddenFrames = 0;
 }
 
+/* Visible-wild extras for the shared field-sprite draw. The shapes follow
+ * SoulSilver3ds's wild draw (GPL-3.0, unowncollectables/Pokemon-HeartGold-
+ * SoulSilver-New3ds, hook 0110/0111/0218: SS3DS_WildShadow, SS3DS_WildBang,
+ * SS3DS_WildZz, the tall-grass crop and the shiny twinkle). Port-drawn
+ * polygons only: no texture, no asset. */
+static void fol_draw_shadow(const VecFx32 *ground, fx32 half) {
+    static const fx32 kCos[9] = { 4096, 2896, 0, -2896, -4096, -2896, 0, 2896, 4096 };
+    static const fx32 kSin[9] = { 0, 2896, 4096, 2896, 0, -2896, -4096, -2896, 0 };
+    const MtxFx43 *cm = (const MtxFx43 *)&NNS_G3dGlb.cameraMtx;
+    VecFx32 c;
+    MTX_MultVec43(ground, cm, &c);
+    fx32 r = (fx32)(((s64)half * 3) / 7); /* ~6 world units for a 32 px sprite */
+    fx16 px[9], py[9], pz[9];
+    for (int k = 0; k < 9; k++) {
+        fx32 dx = FX_Mul(r, kCos[k]), dz = FX_Mul(r, kSin[k]) * 2 / 3;
+        px[k] = (fx16)((FX_Mul(dx, cm->m[0][0]) + FX_Mul(dz, cm->m[2][0])) / 16);
+        py[k] = (fx16)((FX_Mul(dx, cm->m[0][1]) + FX_Mul(dz, cm->m[2][1])) / 16);
+        pz[k] = (fx16)((FX_Mul(dx, cm->m[0][2]) + FX_Mul(dz, cm->m[2][2])) / 16);
+    }
+    G3_PushMtx();
+    G3_Identity();
+    G3_Translate(c.x, c.y, c.z);
+    G3_Scale(16 * FX32_ONE, 16 * FX32_ONE, 16 * FX32_ONE);
+    G3_PolygonAttr(GX_LIGHTMASK_NONE, GX_POLYGONMODE_MODULATE, GX_CULL_NONE, 2, 12, 0);
+    G3_TexImageParam(GX_TEXFMT_NONE, GX_TEXGEN_NONE, GX_TEXSIZE_S8, GX_TEXSIZE_T8, GX_TEXREPEAT_NONE, GX_TEXFLIP_NONE,
+                     GX_TEXPLTTCOLOR0_USE, 0);
+    G3_Color(GX_RGB(0, 0, 0));
+    G3_Begin(GX_BEGIN_TRIANGLES);
+    for (int k = 0; k < 8; k++) {
+        G3_Vtx(0, 0, 0);
+        G3_Vtx(px[k], py[k], pz[k]);
+        G3_Vtx(px[k + 1], py[k + 1], pz[k + 1]);
+    }
+    G3_End();
+    G3_PopMtx(1);
+}
+
+/* White "!" with a dark edge above the head; the unit is half the sprite. */
+static void fol_draw_bang(void) {
+    const fx16 u = FX16_ONE / 16, y0 = FX16_ONE + u * 2;
+    G3_TexImageParam(GX_TEXFMT_NONE, GX_TEXGEN_NONE, GX_TEXSIZE_S8, GX_TEXSIZE_T8, GX_TEXREPEAT_NONE, GX_TEXFLIP_NONE,
+                     GX_TEXPLTTCOLOR0_USE, 0);
+    for (int pass = 0; pass < 2; pass++) {
+        fx16 e = pass ? 0 : u / 2, z = pass ? FX16_ONE / 8 : FX16_ONE / 16;
+        G3_Color(pass ? GX_RGB(31, 31, 31) : GX_RGB(4, 4, 6));
+        G3_Begin(GX_BEGIN_QUADS);
+        G3_Vtx(-u - e, y0 + u * 9 + e, z); /* bar */
+        G3_Vtx(-u - e, y0 + u * 3 - e, z);
+        G3_Vtx(u + e, y0 + u * 3 - e, z);
+        G3_Vtx(u + e, y0 + u * 9 + e, z);
+        G3_Vtx(-u - e, y0 + u * 2 + e, z); /* dot */
+        G3_Vtx(-u - e, y0 - e, z);
+        G3_Vtx(u + e, y0 - e, z);
+        G3_Vtx(u + e, y0 + u * 2 + e, z);
+        G3_End();
+    }
+    G3_Color(GX_RGB(31, 31, 31));
+}
+
+/* Two small "z" marks drifting up beside a napping Pokemon's head. */
+static void fol_draw_zz(unsigned anim) {
+    const fx16 u = FX16_ONE / 16, z = FX16_ONE / 8;
+    G3_TexImageParam(GX_TEXFMT_NONE, GX_TEXGEN_NONE, GX_TEXSIZE_S8, GX_TEXSIZE_T8, GX_TEXREPEAT_NONE, GX_TEXFLIP_NONE,
+                     GX_TEXPLTTCOLOR0_USE, 0);
+    G3_Color(GX_RGB(31, 31, 31));
+    for (int k = 0; k < 2; k++) {
+        int ph = (int)((anim >> 2) + (unsigned)k * 8) % 16;
+        fx16 s = (fx16)(u * (k ? 3 : 2)), x0 = (fx16)(FX16_ONE / 2 + u * (2 + k * 3) + u * ph / 8),
+             y0 = (fx16)(FX16_ONE / 2 + u * (ph + k * 4));
+        G3_Begin(GX_BEGIN_QUADS);
+        G3_Vtx(x0, y0 + s * 2, z); /* top bar */
+        G3_Vtx(x0, y0 + s * 2 - u / 2, z);
+        G3_Vtx(x0 + s * 2, y0 + s * 2 - u / 2, z);
+        G3_Vtx(x0 + s * 2, y0 + s * 2, z);
+        G3_Vtx(x0 + s * 2 - u / 2, y0 + s * 2, z); /* diagonal */
+        G3_Vtx(x0, y0 + u / 2, z);
+        G3_Vtx(x0 + u / 2, y0 + u / 2, z);
+        G3_Vtx(x0 + s * 2, y0 + s * 2, z);
+        G3_Vtx(x0, y0 + u / 2, z); /* bottom bar */
+        G3_Vtx(x0, y0, z);
+        G3_Vtx(x0 + s * 2, y0, z);
+        G3_Vtx(x0 + s * 2, y0 + u / 2, z);
+        G3_End();
+    }
+}
+
+/* Two twinkling stars beside a shiny Pokemon. */
+static void fol_draw_sparkle(unsigned anim) {
+    if (((anim >> 2) & 3) == 3) return;
+    const fx16 u = FX16_ONE / 16, z = FX16_ONE / 8;
+    G3_TexImageParam(GX_TEXFMT_NONE, GX_TEXGEN_NONE, GX_TEXSIZE_S8, GX_TEXSIZE_T8, GX_TEXREPEAT_NONE, GX_TEXFLIP_NONE,
+                     GX_TEXPLTTCOLOR0_USE, 0);
+    G3_Color(GX_RGB(31, 31, 20));
+    for (int k = 0; k < 2; k++) {
+        fx16 cx = (fx16)(k ? -FX16_ONE * 3 / 4 : FX16_ONE * 3 / 4), cy = (fx16)(k ? FX16_ONE / 5 : FX16_ONE * 4 / 5);
+        fx16 l = (fx16)(u * (((anim >> 3) + (unsigned)k) & 1 ? 3 : 2)), w = u / 2;
+        G3_Begin(GX_BEGIN_QUADS);
+        G3_Vtx(cx - l, cy + w, z); /* horizontal arm */
+        G3_Vtx(cx - l, cy - w, z);
+        G3_Vtx(cx + l, cy - w, z);
+        G3_Vtx(cx + l, cy + w, z);
+        G3_Vtx(cx - w, cy + l, z); /* vertical arm */
+        G3_Vtx(cx - w, cy - l, z);
+        G3_Vtx(cx + w, cy - l, z);
+        G3_Vtx(cx + w, cy + l, z);
+        G3_End();
+    }
+    G3_Color(GX_RGB(31, 31, 31));
+}
+
 void PbW2_DrawFieldSprite(unsigned slot, unsigned side, int frame, VecFx32 centre, fx32 half, fx32 yOff) {
+    PbW2_DrawFieldSpriteFx(slot, side, frame, centre, half, yOff, 0, 0);
+}
+
+void PbW2_DrawFieldSpriteFx(unsigned slot, unsigned side, int frame, VecFx32 centre, fx32 half, fx32 yOff,
+                            unsigned flags, unsigned anim) {
     VecFx32 view, pos = g_PbW2FollowerFeed.worldPos, ground = centre;
     centre.y += half + yOff;
     MTX_MultVec43(&centre, &NNS_G3dGlb.cameraMtx, &view);
@@ -1137,6 +1258,11 @@ void PbW2_DrawFieldSprite(unsigned slot, unsigned side, int frame, VecFx32 centr
 
     NNS_G3dGeFlushBuffer();
     G3_MtxMode(GX_MTXMODE_POSITION_VECTOR);
+    if (flags & PBW2_FSPR_SHADOW) {
+        VecFx32 flat = ground;
+        flat.y += FX32_ONE / 2;
+        fol_draw_shadow(&flat, half);
+    }
     G3_PushMtx();
     G3_Identity();
     G3_Translate(view.x, view.y, view.z);
@@ -1151,11 +1277,18 @@ void PbW2_DrawFieldSprite(unsigned slot, unsigned side, int frame, VecFx32 centr
     fx32 textureSide = side * FX32_ONE;
     fx32 s0 = frame * textureSide, s1 = s0 + textureSide;
     fx16 hw = FX16_ONE;
+    /* Standing in tall grass: the lower 30% is not drawn, so it stands in
+     * the grass instead of on top of it (SoulSilver3ds hook 0110). */
+    fx16 by = (flags & PBW2_FSPR_GRASS) ? (fx16)(-hw + hw * 3 / 5) : (fx16)-hw;
+    fx32 bt = (flags & PBW2_FSPR_GRASS) ? textureSide * 7 / 10 : textureSide;
     G3_Begin(GX_BEGIN_QUADS);
     G3_TexCoord(s0, 0); G3_Vtx(-hw, hw, 0);
-    G3_TexCoord(s0, textureSide); G3_Vtx(-hw, -hw, 0);
-    G3_TexCoord(s1, textureSide); G3_Vtx(hw, -hw, 0);
+    G3_TexCoord(s0, bt); G3_Vtx(-hw, by, 0);
+    G3_TexCoord(s1, bt); G3_Vtx(hw, by, 0);
     G3_TexCoord(s1, 0); G3_Vtx(hw, hw, 0);
     G3_End();
+    if (flags & PBW2_FSPR_BANG) fol_draw_bang();
+    if (flags & PBW2_FSPR_ZZ) fol_draw_zz(anim);
+    if (flags & PBW2_FSPR_SPARKLE) fol_draw_sparkle(anim);
     G3_PopMtx(1);
 }
