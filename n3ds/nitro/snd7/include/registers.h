@@ -29,6 +29,10 @@ volatile u32 *SND7_HostSetupReg(int off);
 #define reg_SOUNDoffPNT(off) SND7_REG(u16, 0x400040A + (int)(off))
 #define reg_SOUNDxLEN(x) SND7_REG(u32, 0x400040C + ((int)(x)) * 0x10)
 #define reg_SOUNDoffLEN(off) SND7_REG(u32, 0x400040C + (int)(off))
+/* SND_SetupCapture's address write: a new capture setup, which restarts the
+ * capture unit at its address even if it was already running. */
+volatile u32 *SND7_HostCaptureSetupReg(int off);
+#define reg_SNDCAPoffDAD_SETUP(off) (*SND7_HostCaptureSetupReg((int)(off)))
 #define reg_SNDCAPxCNT(x) SND7_REG(u8, 0x4000508 + ((int)(x)))
 #define reg_SNDCAP0DAD SND7_REG(u32, 0x4000510)
 #define reg_SNDCAP0LEN SND7_REG(u16, 0x4000514)

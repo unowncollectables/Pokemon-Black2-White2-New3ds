@@ -39,6 +39,9 @@ typedef void (*PXIFifoCallback)(PXIFifoTag tag, u32 data, BOOL err);
 #else
 #define HW_MAIN_MEM 0x02000000
 #endif
+/* SND_command.c masks a PCM channel's address to the DS's 27 address bits;
+ * 3DS heap addresses need all 32 (local change in that file). */
+#define SND7_ADDR_MASK 0xFFFFFFFFu
 #define OS_SYSTEM_CLOCK 33513982
 #define OS_MilliSecondsToTicks(msec) ((OSTick)(((OS_SYSTEM_CLOCK / 1000) * (u64)(msec)) / 64))
 #endif

@@ -46,12 +46,8 @@ void SndDriver_DisableOriginal(void) { s_original = false; }
 void SndDrvHost_Lock(void) { LightLock_Lock(&s_lock); }
 void SndDrvHost_Unlock(void) { LightLock_Unlock(&s_lock); }
 
-uint64_t SndDrvHost_DsTicks(void) {
-    /* DS OS ticks: 33513982 Hz / 64. */
-    const u64 rate = 33513982u / 64u;
-    u64 t = svcGetSystemTick();
-    return (t / SYSCLOCK_ARM11) * rate + (t % SYSCLOCK_ARM11) * rate / SYSCLOCK_ARM11;
-}
+void PbW2_PxiDeliverFromArm7(int fifoTag, u32 data);
+void SndDrvHost_PxiToArm9(uint32_t data) { PbW2_PxiDeliverFromArm7(PXI_FIFO_TAG_SOUND, data); }
 
 /* The ARM7 BIOS volume table is the same table the ARM9 library carries
  * (snd_util.c VolumeTable, 724 entries, read through SND_CalcChannelVolume). */
@@ -107,51 +103,81 @@ void OrigNNS_SndPlayerSetTrackVolume(NNSSndHandle *handle, u16 trackBitMask, int
 void OrigNNS_SndPlayerSetVolume(NNSSndHandle *handle, int volume);
 void OrigNNS_SndPlayerStopSeq(NNSSndHandle *handle, int fadeFrame);
 
-/* What the renamed player needs from the archive side. The port's own
- * archive reader (snd_arc.c) does the loading; this adds what the real
- * NitroSystem loader does on top (snd_arc_loader.c NNSi_SndArcLoadBank):
- * link each loaded wave archive into the bank for the ARM7. */
-NNSSndArc *OrigNNS_SndArcGetCurrent(void) { return NULL; }
-/* NULL for a missing sequence, as the real archive does (the port's
- * NNS_SndArcGetSeqInfo returns a dummy record for its own player). */
+/* What the decomp's NitroSystem player and loader (snd_arc_loader.c, all
+ * renamed OrigNNS_*) need from the archive: the port's own SDAT reader
+ * (snd_arc.c) answers, with the records as stored (NULL when missing, the
+ * wave-archive flags kept), and quietly (snd_silent.c's versions log every
+ * call and clear the flags for the port's cry path). The file address
+ * table is the port's (NNS_SndArcGet/SetFileAddress), so both players see
+ * the same loaded files; the loader's dispose callbacks clear it. */
+static NNSSndArc s_currentArc; /* stands for "the current archive" (never read) */
+NNSSndArc *OrigNNS_SndArcGetCurrent(void) { return &s_currentArc; }
+NNSSndArc *OrigNNS_SndArcSetCurrent(NNSSndArc *arc) {
+    (void)arc;
+    return &s_currentArc;
+}
 const NNSSndArcSeqInfo *OrigNNS_SndArcGetSeqInfo(int seqNo) { return SndArc_GetSeqInfo(seqNo); }
 const NNSSndArcPlayerInfo *OrigNNS_SndArcGetPlayerInfo(int playerNo) { return SndArc_GetPlayerInfo(playerNo); }
-/* Sequence archives are not played through NNS_SndArcPlayerStartSeqArc by this game. */
-const NNSSndArcSeqArcInfo *OrigNNS_SndArcGetSeqArcInfo(int seqArcNo) {
-    (void)seqArcNo;
-    return NULL;
+const NNSSndArcBankInfo *OrigNNS_SndArcGetBankInfo(int bankNo) { return SndArc_GetBankInfo(bankNo); }
+const NNSSndArcWaveArcInfo *OrigNNS_SndArcGetWaveArcInfo(int waveArcNo) { return SndArc_GetWaveArcInfo(waveArcNo); }
+const NNSSndArcSeqArcInfo *OrigNNS_SndArcGetSeqArcInfo(int seqArcNo) { return SndArc_GetSeqArcInfo(seqArcNo); }
+u32 OrigNNS_SndArcGetFileSize(u32 fileId) { return SndArc_GetFileSize(fileId); }
+s32 OrigNNS_SndArcReadFile(u32 fileId, void *buffer, s32 size, s32 offset) {
+    return SndArc_ReadFile(fileId, buffer, size, offset);
 }
 
-OrigLoadResult OrigNNSi_SndArcLoadBank(int bankNo, u32 loadFlag, NNSSndHeapHandle heap, BOOL bSetAddr,
-                                       SNDBankData **pData) {
-    (void)bSetAddr;
+BOOL OrigNNS_SndArcLoadGroup(int groupNo, NNSSndHeapHandle heap);
+BOOL OrigNNS_SndArcLoadSeq(int seqNo, NNSSndHeapHandle heap);
+BOOL OrigNNS_SndArcLoadWaveArc(int waveArcNo, NNSSndHeapHandle heap);
+BOOL OrigNNS_SndArcLoadSeqEx(int seqNo, u32 loadFlag, NNSSndHeapHandle heap);
+void OrigNNSi_SndInitResourceMgr(void);
+NNSSndWaveOutHandle OrigNNS_SndWaveOutAllocChannel(int channel);
+void OrigNNS_SndWaveOutFreeChannel(NNSSndWaveOutHandle handle);
+BOOL OrigNNS_SndWaveOutStart(NNSSndWaveOutHandle handle, NNSSndWaveFormat format, const void *data, BOOL loop,
+                             int loopStartSample, int samples, int sampleRate, int volume, int speed, int pan);
+void OrigNNS_SndWaveOutStop(NNSSndWaveOutHandle handle);
+BOOL OrigNNS_SndWaveOutIsPlaying(NNSSndWaveOutHandle handle);
+void OrigNNS_SndWaveOutSetVolume(NNSSndWaveOutHandle handle, int volume);
+void OrigNNS_SndWaveOutSetSpeed(NNSSndWaveOutHandle handle, int speed);
+void OrigNNS_SndWaveOutWaitForChannelStop(NNSSndWaveOutHandle handle);
+
+/* After a load with waves: every wave archive the bank names must be
+ * linked into it, and every wave its instruments use must resolve (a wave
+ * archive loaded wave by wave holds only the waves its banks use). A miss
+ * means silent notes, so it is logged (bank and wave archive). */
+static void check_bank_waves(int bankNo) {
     const NNSSndArcBankInfo *info = SndArc_GetBankInfo(bankNo);
-    if (!info) return LOAD_INVALID_BANK;
-    if (!SndArc_LoadBank(bankNo, loadFlag, heap)) return LOAD_FAILED_BANK;
-    SNDBankData *bank = NNS_SndArcGetFileAddress(info->fileId);
+    if (!info) return;
+    const SNDBankData *bank = NNS_SndArcGetFileAddress(info->fileId);
+    if (!bank) return;
     for (int i = 0; i < NNS_SND_ARC_BANK_TO_WAVEARC_NUM; ++i) {
         if (info->waveArcNo[i] == NNS_SND_ARC_INVALID_WAVEARC_NO) continue;
-        u32 fileId = SndArc_GetWaveArcFileId(info->waveArcNo[i]);
-        SNDWaveArc *waveArc = fileId == 0xFFFFFFFFu ? NULL : NNS_SndArcGetFileAddress(fileId);
-        if (bank && waveArc) SND_AssignWaveArc(bank, i, waveArc);
-        else if (bank && (loadFlag & NNS_SND_ARC_LOAD_WAVE)) SndDrvHost_Note("a bank's wave archive is not loaded");
+        if (!bank->waveArcLink[i].waveArc) {
+            static int logged;
+            if (logged++ < 16)
+                Log_Line("AUDIO", "original driver: bank %d wave archive %u not linked (its notes are silent)", bankNo,
+                         (unsigned)info->waveArcNo[i]);
+        }
     }
-    if (pData) *pData = bank;
-    return LOAD_OK;
+    SNDInstPos pos = SND_GetFirstInstDataPos(bank);
+    SNDInstData inst;
+    while (SND_GetNextInstData(bank, &inst, &pos)) {
+        if (inst.type != SND_INST_PCM) continue;
+        int arcIndex = inst.param.wave[1], wave = inst.param.wave[0];
+        if (arcIndex >= NNS_SND_ARC_BANK_TO_WAVEARC_NUM) continue;
+        const SNDWaveArc *arc = bank->waveArcLink[arcIndex].waveArc;
+        if (arc && wave < (int)SND_GetWaveDataCount(arc) && !SND_GetWaveDataAddress(arc, wave)) {
+            static int logged;
+            if (logged++ < 16)
+                Log_Line("AUDIO", "original driver: bank %d wave %d of wave archive %u not loaded (silent instrument)",
+                         bankNo, wave, (unsigned)info->waveArcNo[arcIndex]);
+        }
+    }
 }
 
-OrigLoadResult OrigNNSi_SndArcLoadSeq(int seqNo, u32 loadFlag, NNSSndHeapHandle heap, BOOL bSetAddr,
-                                      const SNDSequenceData **pData) {
-    const NNSSndArcSeqInfo *info = SndArc_GetSeqInfo(seqNo);
-    if (!info) return LOAD_INVALID_SEQ;
-    OrigLoadResult result = OrigNNSi_SndArcLoadBank(info->param.bankNo, loadFlag, heap, bSetAddr, NULL);
-    if (result != LOAD_OK) return result;
-    if ((loadFlag & NNS_SND_ARC_LOAD_SEQ) && !NNS_SndArcLoadSeqEx(seqNo, NNS_SND_ARC_LOAD_SEQ, heap))
-        return LOAD_FAILED_SEQ;
-    const SNDSequenceData *seq = NNS_SndArcGetFileAddress(info->fileId);
-    if ((loadFlag & NNS_SND_ARC_LOAD_SEQ) && !seq) return LOAD_FAILED_SEQ;
-    if (pData) *pData = seq;
-    return LOAD_OK;
+static void check_seq_waves(int seqNo, u32 loadFlag) {
+    const NNSSndArcSeqInfo *seq = SndArc_GetSeqInfo(seqNo);
+    if (seq && (loadFlag & NNS_SND_ARC_LOAD_WAVE)) check_bank_waves(seq->param.bankNo);
 }
 
 /* NNS_SndInit / NNS_SndMain / NNS_SndUpdateDriverInfo /
@@ -167,6 +193,7 @@ static void orig_init(void) {
     if (initialized) return;
     initialized = TRUE;
     SND_Init();
+    OrigNNSi_SndInitResourceMgr();
     OrigNNSi_SndPlayerInit();
     s_curDriverInfo = -1;
     s_driverInfoFirst = TRUE;
@@ -301,3 +328,38 @@ FORWARD_VOID(NNS_SndPlayerSetTrackPitch, (NNSSndHandle * handle, u16 trackBitMas
 FORWARD_VOID(NNS_SndPlayerSetTrackVolume, (NNSSndHandle * handle, u16 trackBitMask, int volume), (handle, trackBitMask, volume))
 FORWARD_VOID(NNS_SndPlayerSetVolume, (NNSSndHandle * handle, int volume), (handle, volume))
 FORWARD_VOID(NNS_SndPlayerStopSeq, (NNSSndHandle * handle, int fadeFrame), (handle, fadeFrame))
+
+/* Archive loading (ORIGINAL: NitroSystem's loader, so wave archives loaded
+ * wave by wave and the dispose callbacks work as on the DS). */
+FORWARD_RET(BOOL, NNS_SndArcLoadGroup, (int groupNo, NNSSndHeapHandle heap), (groupNo, heap))
+FORWARD_RET(BOOL, NNS_SndArcLoadWaveArc, (int waveArcNo, NNSSndHeapHandle heap), (waveArcNo, heap))
+BOOL REAL(NNS_SndArcLoadSeq)(int seqNo, NNSSndHeapHandle heap);
+BOOL WRAP(NNS_SndArcLoadSeq)(int seqNo, NNSSndHeapHandle heap) {
+    if (!s_original) return REAL(NNS_SndArcLoadSeq)(seqNo, heap);
+    BOOL ok = OrigNNS_SndArcLoadSeq(seqNo, heap);
+    if (ok) check_seq_waves(seqNo, 0xFF);
+    return ok;
+}
+BOOL REAL(NNS_SndArcLoadSeqEx)(int seqNo, u32 loadFlag, NNSSndHeapHandle heap);
+BOOL WRAP(NNS_SndArcLoadSeqEx)(int seqNo, u32 loadFlag, NNSSndHeapHandle heap) {
+    if (!s_original) return REAL(NNS_SndArcLoadSeqEx)(seqNo, loadFlag, heap);
+    BOOL ok = OrigNNS_SndArcLoadSeqEx(seqNo, loadFlag, heap);
+    if (ok) check_seq_waves(seqNo, loadFlag);
+    return ok;
+}
+
+/* Wave out (cries, the Xtransceiver mic): ORIGINAL plays them as the DS
+ * does, through NitroSystem's snd_waveout.c: the channel is locked in the
+ * driver (NNS_SndLockChannel -> SND_LockChannel), so sequences cannot take
+ * it, and the driver's PCM channel plays the wave. */
+FORWARD_RET(NNSSndWaveOutHandle, NNS_SndWaveOutAllocChannel, (int channel), (channel))
+FORWARD_VOID(NNS_SndWaveOutFreeChannel, (NNSSndWaveOutHandle handle), (handle))
+FORWARD_RET(BOOL, NNS_SndWaveOutStart,
+            (NNSSndWaveOutHandle handle, NNSSndWaveFormat format, const void *data, BOOL loop, int loopStartSample,
+             int samples, int sampleRate, int volume, int speed, int pan),
+            (handle, format, data, loop, loopStartSample, samples, sampleRate, volume, speed, pan))
+FORWARD_VOID(NNS_SndWaveOutStop, (NNSSndWaveOutHandle handle), (handle))
+FORWARD_RET(BOOL, NNS_SndWaveOutIsPlaying, (NNSSndWaveOutHandle handle), (handle))
+FORWARD_VOID(NNS_SndWaveOutSetVolume, (NNSSndWaveOutHandle handle, int volume), (handle, volume))
+FORWARD_VOID(NNS_SndWaveOutSetSpeed, (NNSSndWaveOutHandle handle, int speed), (handle, speed))
+FORWARD_VOID(NNS_SndWaveOutWaitForChannelStop, (NNSSndWaveOutHandle handle), (handle))

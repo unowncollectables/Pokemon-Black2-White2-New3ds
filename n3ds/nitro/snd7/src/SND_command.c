@@ -130,7 +130,7 @@ void SND_CommandProc(void)
                     break;
                 case SND_CMD_SETUP_CHANNEL_PCM:
                     SND_SetupChannelPcm((int)cmd.arg[0] & 0xFFFF,
-                        (void *)(cmd.arg[1] & 0x7FFFFFFu),
+                        (void *)(cmd.arg[1] & SND7_ADDR_MASK), /* n3ds: DS mask 0x7FFFFFF */
                         (int)(cmd.arg[3] >> 24u) & 0x3,
                         (int)(cmd.arg[3] >> 26u) & 0x3,
                         (int)cmd.arg[3] & 0xFFFF,
