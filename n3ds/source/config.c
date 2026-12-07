@@ -39,6 +39,7 @@ static const struct {
     { "audio_ds_clock", 1 },
     { "audio_dsp_limiter", 0 },
     { "audio_mixer", 0 },
+    { "audio_driver", 0 },
     { "audio_loudness", 0 },
     { "audio_ds_voices", 0 },
     { "readback_split", 1 },

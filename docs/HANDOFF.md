@@ -38,6 +38,27 @@ To check: start a battle in rain or sandstorm (or anywhere with field
 weather). Commands should work. If a stall line shows up, send log.txt: the
 task list names which animation hung.
 
+## Original sound driver: setting audio_driver (branch grok/original-sound-driver)
+
+**What it is.** SYSTEM "Sound driver (exp.)": PORT (default, unchanged) or ORIGINAL. ORIGINAL plays sequences (music and sound effects) with the real Nitro sound code instead of seq_player.c. It is read once at audio start, so it takes effect at next launch. The save format is not touched; game logic and frame timing do not change (the driver runs on the audio worker, and the game only posts commands and reads status, as on the DS).
+
+**What the decomp has.** pokebw2 has the ARM9 side only: NitroSDK `lib/nitro/src/snd` (commands, shared work, bank and wave-arc linking) and NitroSystem `lib/nnsys/src/snd` (NNS player, archive player, fader, seq data). The ARM7 driver is only machine code in this game. The same NitroSDK ARM7 driver is decompiled to C by pret/pokediamond (`arm7/lib/src/SND_*.c`), so that is vendored in `n3ds/nitro/snd7/` (see its README and THIRD_PARTY.md). No code from any other port of this game was looked at.
+
+**Path in ORIGINAL.** game -> ld `--wrap` dispatchers in `nitro/snd_driver7.c` -> the decomp's own NNS player objects linked a second time as `OrigNNS_*` (objcopy `--redefine-syms=nitro/snd7/orignns.syms`) -> the decomp's ARM9 SND command library -> `pxi_host.c` sound tag -> ARM7 driver message queue -> audio worker, once per 5.21 ms tick: `SND_UpdateExChannel, SND_CommandProc, SND_SeqMain, SND_ExChannelMain, SND_UpdateSharedWork, SND_CalcRandom` (the decomp's SndThread order) -> 16 channels of DS register state -> software DS mixer (`snd7_host.c`: PCM8/PCM16/IMA-ADPCM, PSG duty on 8-13, noise on 14-15, timer stepping, volume, shift, pan, master volume, 16-bit clamp) at 32728.5 Hz -> NDSP channel 23 (the CPU mixer's channel). With `audio_mixer` on, cries go through the port's CPU mixer into the same buffer; off, cries keep their own NDSP channels. Streams keep the port's path in both modes.
+
+**Build notes.** The ARM7 code builds with its own headers plus shims (`nitro/snd7/include`: OS, PXI, registers as an array, BIOS calls) and `-include snd7_rename.h`, which prefixes every ARM7 global with `Snd7_` so it links beside the ARM9 library. `OSTick` is 4-byte aligned so `SNDWork` (0x1180) and `SNDDriverInfo` (0x11E0) keep their DS sizes for the ARM9 reader (static asserts). `SND_command.c` builds with `HW_MAIN_MEM` = 0x00100000, because the ARM9 command lists live in the 3DS .bss below the DS main-RAM base; wave offsets keep the DS rule. The ARM7 BIOS pitch table is computed; the volume table is the ARM9 copy.
+
+**Tests.** `make -C n3ds test-snd7` (Azahar, writes `sdmc:/snd7-driver-test.txt`): command lists through the PXI hook, a PCM8 note at the wave's timer, a PSG note with its duty on 8-13, both audible in the mix, the sequence end, release, and silence. test-seq-voices and test-wave still pass. Azahar b2 run (with a dummy `dspfirm.cdc`, HLE DSP): ORIGINAL plays the intro (`original driver 10s` lines: channels max 16, DS-level peaks 35-39k with 45 and 322 clamped samples in two windows; the port's CPU mixer on the same scenes: peaks 43-45k, 46 and 277 clamped), slowest mixer block about 3 ms.
+
+**Not done yet / known differences.**
+- Single-load wave archives (wave data loaded per wave) are not loaded by the port's archive reader; such notes are silent (`original driver: a bank's wave archive is not loaded` logs once).
+- Driver alarms and capture (reverb/surround effects) are not wired; their use logs once. This game does not use alarms for sequences.
+- On the DS, a cry locks its channel in the driver; here cries are outside the driver, so a cry and a note can share a channel number (no audible effect: separate voices).
+- No DS output filtering or 10-bit DAC step. Fades in NNS count game frames as on the DS.
+- `NNS_SndArcGetSeqInfo` and friends use the port's archive reader (`snd_arc.c`), not the SDAT loader.
+
+**Hardware A/B.** SYSTEM -> Sound driver (exp.) = ORIGINAL, relaunch; play the title, a route and a battle; then PORT, relaunch, same scenes. Optionally with CPU sound mixer on and off. The log has `sound driver ORIGINAL` at start and `original driver 10s: ticks, channels max, peak, clamped` every 10 s (ticks should be about 1920).
+
 ## Overworld Pokémon (visible wild encounters)
 
 Play → Overworld Pokémon (`wild_vis`): OFF (default), WILD, WILD + TOWNS.

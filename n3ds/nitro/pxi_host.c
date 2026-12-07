@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "nitro/pxi.h"
 #include "stub_log.h"
+#include "snd_driver7.h"
+#include "snd7/snd7_host.h"
 
 #include <string.h>
 
@@ -40,6 +42,11 @@ void PXI_SetFifoRecvCallback(int fifoTag, PXIFifoCallback callback) {
 int PXI_SendWordByFifo(int fifoTag, u32 data, BOOL err) {
     if (fifoTag == PXI_FIFO_TAG_FS) {
         s_pending_fs_cmd = (int)data;
+    }
+    /* Setting audio_driver = ORIGINAL: the ARM9 sound library's command
+     * packets go to the NitroSDK ARM7 driver (snd_driver7.c). */
+    if (fifoTag == PXI_FIFO_TAG_SOUND && !err && SndDriver_IsOriginal()) {
+        SndDriver7_PxiFromArm9(data);
     }
     if (err) {
         u32 cmd = (fifoTag == PXI_FIFO_TAG_FS && s_pending_fs_cmd >= 0) ? (u32)s_pending_fs_cmd : data;
