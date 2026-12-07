@@ -925,11 +925,19 @@ uint32_t Settings_DisplayFlags(void) {
 /* ------------------------- drawing ------------------------- */
 #if defined(PBW2_LINK_GAME)
 static u16 s_canvas[CANVAS_W * CANVAS_H];
-enum { FIRST_CHAR = 32, LAST_CHAR = 126, CELL_SIZE = 16, MENU_LABELS = 32 };
+/* Game fonts are Unicode (res/fonts/font/<id>/font.json): 'A' is U+0041
+ * and é is U+00E9. Labels are UTF-8 C strings, so "Pokémon" is the
+ * bytes 50 6F 6B C3 A9 6D 6F 6E. The cache used to hold only ASCII
+ * 32-126 and glyph_index() mapped every other byte to '?', so é
+ * (and the em dash '—' in a few descriptions) drew as "??". Cache
+ * every charcode the menu can ask for, and walk strings as UTF-8. */
+enum { CELL_SIZE = 16, MENU_LABELS = 32, GLYPH_CACHE = 256 };
 static struct {
+    u16 code;
     GlyphInfo info;
     u8 pixels[CELL_SIZE * CELL_SIZE / 2];
-} s_glyphs[LAST_CHAR - FIRST_CHAR + 1];
+} s_glyphs[GLYPH_CACHE];
+static unsigned s_glyphCount;
 static bool s_fontReady, s_nativeText;
 static u8 s_letterIndex, s_shadowIndex;
 
@@ -941,23 +949,79 @@ typedef struct {
 static MenuLabel s_labels[MENU_LABELS];
 static unsigned s_labelCount;
 
+static void cache_glyph(Font *font, u16 c) {
+    if (s_glyphCount >= GLYPH_CACHE) return;
+    for (unsigned i = 0; i < s_glyphCount; ++i)
+        if (s_glyphs[i].code == c) return;
+    unsigned i = s_glyphCount++;
+    s_glyphs[i].code = c;
+    GFL_FontGetGlyph(font, c, s_glyphs[i].pixels, &s_glyphs[i].info);
+}
+
 void Settings_CacheGameFont(Font *font) {
     if (!font || __atomic_load_n(&s_fontReady, __ATOMIC_ACQUIRE)) return;
 
     u8 background;
     GFL_TextRndGetGlobalColors(&s_letterIndex, &s_shadowIndex, &background);
     if (s_letterIndex == background) return;
-    for (unsigned c = FIRST_CHAR; c <= LAST_CHAR; ++c) {
-        unsigned index = c - FIRST_CHAR;
-        GFL_FontGetGlyph(font, c, s_glyphs[index].pixels, &s_glyphs[index].info);
-    }
+    s_glyphCount = 0;
+    for (unsigned c = 32; c <= 126; ++c) cache_glyph(font, (u16)c);
+    /* Latin-1 supplement: é, ñ, and the other Western European letters
+     * the font already has. Cached here (game thread) so the present
+     * thread never calls GFL_FontGetGlyph. */
+    for (unsigned c = 0xA0; c <= 0xFF; ++c) cache_glyph(font, (u16)c);
+    static const u16 extras[] = {
+        0x2013, /* – en dash */
+        0x2014, /* — em dash (a few descriptions use it) */
+        0x2026, /* … */
+        0x2640, /* ♀ */
+        0x2642, /* ♂ */
+    };
+    for (unsigned i = 0; i < sizeof extras / sizeof extras[0]; ++i) cache_glyph(font, extras[i]);
     __atomic_store_n(&s_fontReady, true, __ATOMIC_RELEASE);
     Log_Line("CFG", "settings use native game glyphs");
 }
 
+/* Next Unicode scalar in a UTF-8 string; returns the byte advance.
+ * Overlong or invalid sequences become '?' and consume one byte. */
+static unsigned next_code(const char *s, unsigned *code) {
+    unsigned char b = (unsigned char)*s;
+    if (b == 0) {
+        *code = 0;
+        return 0;
+    }
+    if (b < 0x80) {
+        *code = b;
+        return 1;
+    }
+    if ((b & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+        unsigned c = ((unsigned)(b & 0x1F) << 6) | (unsigned)(s[1] & 0x3F);
+        if (c >= 0x80) {
+            *code = c;
+            return 2;
+        }
+    } else if ((b & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        unsigned c = ((unsigned)(b & 0x0F) << 12) | ((unsigned)(s[1] & 0x3F) << 6) | (unsigned)(s[2] & 0x3F);
+        if (c >= 0x800) {
+            *code = c;
+            return 3;
+        }
+    } else if ((b & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        /* 4-byte: outside the font's 16-bit charcodes. */
+        *code = '?';
+        return 4;
+    }
+    *code = '?';
+    return 1;
+}
+
 static unsigned glyph_index(unsigned c) {
-    if (c < FIRST_CHAR || c > LAST_CHAR) c = '?';
-    return c - FIRST_CHAR;
+    if (c > 0xFFFF) c = '?';
+    for (unsigned i = 0; i < s_glyphCount; ++i)
+        if (s_glyphs[i].code == (u16)c) return i;
+    for (unsigned i = 0; i < s_glyphCount; ++i)
+        if (s_glyphs[i].code == '?') return i;
+    return 0;
 }
 
 static void draw_labels(u16 *fb, unsigned stride, unsigned width, int offset) {
@@ -965,8 +1029,10 @@ static void draw_labels(u16 *fb, unsigned stride, unsigned width, int offset) {
         const MenuLabel *label = &s_labels[i];
         int x = offset + 5 * label->x / 4;
         int y = 5 * label->y / 4;
-        for (const char *c = label->text; *c; ++c) {
-            unsigned index = glyph_index((unsigned char)*c);
+        for (const char *c = label->text; *c; ) {
+            unsigned code, step = next_code(c, &code);
+            c += step ? step : 1;
+            unsigned index = glyph_index(code);
             const GlyphInfo *info = &s_glyphs[index].info;
             const u8 *glyph = s_glyphs[index].pixels;
             for (unsigned gy = 0; gy < info->height && gy < CELL_SIZE; ++gy) {
@@ -1043,7 +1109,11 @@ static void cv_text(int x, int y, const char *text, u16 color) {
 static int text_w(const char *text) {
     if (!s_nativeText) return (int)strlen(text) * 8;
     int width = 0;
-    for (; *text; ++text) width += s_glyphs[glyph_index((unsigned char)*text)].info.advance;
+    for (; *text; ) {
+        unsigned code, step = next_code(text, &code);
+        text += step ? step : 1;
+        width += s_glyphs[glyph_index(code)].info.advance;
+    }
     return (width * 4 + 4) / 5;
 }
 
@@ -1167,11 +1237,17 @@ static void describe_row(int x, int y, const char *description) {
         unsigned split = 0;
         length = 0;
         while (description[length] && length < sizeof line - 1) {
+            unsigned code, step = next_code(description + length, &code);
+            if (!step || length + step >= sizeof line) break;
             if (description[length] == ' ') split = length;
-            line[length] = description[length];
-            line[length + 1] = 0;
-            if (text_w(line) > 206) break;
-            ++length;
+            memcpy(line + length, description + length, step);
+            length += step;
+            line[length] = 0;
+            if (text_w(line) > 206) {
+                length -= step;
+                line[length] = 0;
+                break;
+            }
         }
         if (description[length] && split) length = split;
         line[length] = 0;

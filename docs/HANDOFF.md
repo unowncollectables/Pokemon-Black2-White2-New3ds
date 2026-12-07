@@ -4,6 +4,24 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Settings menu "??" for é (grok/menu-e-acute)
+
+The Settings card (L+R+Y) draws labels with native game glyphs when
+`sharp_menu_text` is on (the default). Game fonts are Unicode (é is
+U+00E9) but the card walked each label as raw UTF-8 bytes and only
+cached ASCII 32-126, mapping every other byte to '?'. "Pokémon" is
+`… 6B C3 A9 6D …`, so the PLAY / LOOK rows showed "Pok??mon". The same
+would have happened for any non-ASCII label; the current strings also
+use the em dash '—'. In-game menus, battle and overworld text were
+never this bug: they already pass 16-bit charcodes to GFL_FontGetGlyph.
+`sharp_text` (game text sharpness) is untouched, including the off path.
+`sharp_menu_text` off is also unchanged (8x8 console font, still
+byte-wise).
+
+Fix (n3ds/source/settings.c only): decode UTF-8 to Unicode, cache ASCII,
+the Latin-1 supplement (é, ñ, …) and a few extras (—, –, …, ♂, ♀) on
+the game thread, and wrap descriptions on whole characters.
+
 ## DS Protect answers like a genuine cart (grok/dsprot-genuine)
 
 Before: `DSProt_CallRunChecks1-4` were void link stubs. Every call site
