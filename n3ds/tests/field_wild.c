@@ -60,6 +60,11 @@ GameEvent *EventWildBattleCall_CreateCore(GameSystem *gs, Field *f, BtlSetup *s,
 u32 PokeVoice_Play(u32 species, u32 form, u32 pan, u32 chorus, u32 volume, u32 speed, u32 reverse,
                    const PokeVoiceChatterInfo *info) { ++cries; return 0; }
 
+BOOL PokeVoice_IsPlayingAny(void) { return FALSE; }
+static unsigned s_cheers;
+void PbW2_FollowerCheer(void) { ++s_cheers; }
+unsigned PbW2_FollowerEffectiveSlot(const PbW2FollowerFeed *feed) { return 0; }
+
 /* Placement and movement queries. Each one counts, so the setting-off
  * checks can prove the feature asks the game nothing. */
 static unsigned s_gameCalls;
@@ -92,6 +97,29 @@ static void run_checks(void) {
     assert(!habitat_matches(ENCTYPE_NONE, TILE_FLAG_COLLISION << 16));
     assert(!habitat_matches(ENCTYPE_NONE, TILE_TYPE_NONE));
     assert(habitat_matches(ENCTYPE_NONE, TILE_CLASS_NORMAL));
+
+    /* Reactions: facing, the hop arc, and how the player's movement reads. */
+    assert(dir_toward(-3, 1) == DIR_LEFT && dir_toward(0, -2) == DIR_UP && dir_toward(1, 4) == DIR_DOWN);
+    FieldWild hopper = { .hop = 6, .hopLen = 12 };
+    assert(hop_height(&hopper) == 3 * FX32_ONE);
+    hopper.hop = 0;
+    assert(hop_height(&hopper) == 0);
+    PbW2FollowerFeed feed = { .valid = TRUE };
+    s_lastPos = feed.worldPos;
+    track_player(&feed);
+    assert(s_stillFrames == 1 && !s_loud);
+    feed.worldPos.x = 4 * FX32_ONE; /* a dash covers four pixels a frame */
+    track_player(&feed);
+    assert(s_stillFrames == 0 && s_fastFrames == 0 && s_loud);
+    feed.worldPos.x += 2 * FX32_ONE; /* a walk does not */
+    for (unsigned i = 0; i < 40; ++i) {
+        track_player(&feed);
+        feed.worldPos.x += 2 * FX32_ONE;
+    }
+    assert(!s_loud);
+    feed.exState = FLD_PLAYER_EXSTATE_CYCLING;
+    track_player(&feed);
+    assert(s_loud);
 
     enter_zone(&field);
     memset(&original, 0xa5, sizeof original);
