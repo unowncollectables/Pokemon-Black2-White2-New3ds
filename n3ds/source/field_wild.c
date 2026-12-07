@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "pbw2_field_wild.h"
+#include <stdarg.h>
+#include <stdio.h>
 
 #include "config.h"
 #include "constants/directions.h"
@@ -150,10 +152,27 @@ static BOOL can_stand(EncountSystem *sys, int x, int z, fx32 height, int habitat
     return TRUE;
 }
 
+/* Why an encounter was not put on the map (it becomes a normal battle).
+ * Capped so a long walk cannot fill the log. */
+static void wild_why(const char *fmt, ...) {
+    static unsigned s_count;
+    if (s_count >= 24) return;
+    ++s_count;
+    char text[128];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof text, fmt, args);
+    va_end(args);
+    Log_Line("WILD", "not placed: %s", text);
+}
+
 static FieldWild *place(EncountSystem *sys, u16 species, u8 form, u8 sex, BOOL shiny, int habitat) {
     unsigned slot = 0;
     while (slot < WILD_COUNT && s_wild[slot].species) ++slot;
-    if (slot == WILD_COUNT) return NULL;
+    if (slot == WILD_COUNT) {
+        wild_why("all %d slots are in use", WILD_COUNT);
+        return NULL;
+    }
     FieldActor *player = FieldPlayer_GetActor(Field_GetPlayer(sys->field));
     if (!player) return NULL;
     int px = GetGPosX(player), pz = GetGPosZ(player);
@@ -168,7 +187,10 @@ static FieldWild *place(EncountSystem *sys, u16 species, u8 form, u8 sex, BOOL s
             pos = next;
         }
         unsigned side = PbW2_LoadFieldSprite(slot + 1, species, form, sex, shiny);
-        if (!side) return NULL;
+        if (!side) {
+            wild_why("species=%u form=%u has no field sprite; the battle starts instead", species, form);
+            return NULL;
+        }
         FieldWild *wild = &s_wild[slot];
         *wild = (FieldWild){ .species = species, .form = form, .side = side, .dir = GetInverseDirection(dir),
             .habitat = habitat, .resident = habitat == ENCTYPE_NONE, .from = pos, .to = pos,
@@ -186,11 +208,20 @@ static FieldWild *place(EncountSystem *sys, u16 species, u8 form, u8 sex, BOOL s
         Log_Line("WILD", "zone=%u species=%u slot=%u tile=(%d,%d) habitat=%d", s_zone, species, slot + 1, wild->x, wild->z, habitat);
         return wild;
     }
+    wild_why("species=%u habitat=%d: no free matching tile next to the player; the battle starts instead", species, habitat);
     return NULL;
 }
 
 BOOL PbW2_WildPlaceEncounter(EncountSystem *sys, BtlSetup *setup, int encType, u8 nIndex) {
-    if (!wild_mode() || Field_GetResolvedControllerTypeID(sys->field) != FIELDMAP_CTRL_TYPE_GRID) return FALSE;
+    if (!wild_mode() || Field_GetResolvedControllerTypeID(sys->field) != FIELDMAP_CTRL_TYPE_GRID) {
+        static BOOL s_told;
+        if (!s_told) {
+            s_told = TRUE;
+            Log_Line("WILD", "encounter passed; Overworld Pokémon mode=%d (0 = OFF) controller=%d", wild_mode(),
+                     (int)Field_GetResolvedControllerTypeID(sys->field));
+        }
+        return FALSE;
+    }
     enter_zone(sys->field);
     PartyPkm *pkm = PokeParty_GetPkm(BtlSetup_GetParty(setup, 1), 0);
     u16 species = PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
