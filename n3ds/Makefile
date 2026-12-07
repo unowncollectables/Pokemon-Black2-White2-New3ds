@@ -69,6 +69,21 @@ SHELL_SRC := source/main.c source/log.c source/workers.c source/audio.c source/s
 	nitro/os_host.c nitro/rtc_host.c nitro/fs_host.c nitro/gx_host.c nitro/host.c \
 	nitro/title_pic.c $(SHIM)
 
+# The ARM7 sound driver objects (nitro/snd7, setting audio_driver): the game
+# links them below; test-snd7 runs them alone.
+SND7_SRC := $(wildcard nitro/snd7/src/*.c) nitro/snd7/snd7_host.c nitro/snd7/snd7_bios.c
+SND7_OBJS := $(patsubst nitro/snd7/%.c,$(BUILD)/snd7/%.o,$(SND7_SRC))
+SND7_CFLAGS := -g -O2 -Wall -Wno-unused-function -Wno-unused-but-set-variable -Wno-maybe-uninitialized \
+	-Wno-compare-distinct-pointer-types -mword-relocations -ffunction-sections -fdata-sections -fno-strict-aliasing \
+	$(ARCH) -D__3DS__ -I$(CURDIR)/nitro/snd7/include -include snd7_rename.h
+
+$(BUILD)/snd7/%.o: nitro/snd7/%.c $(wildcard nitro/snd7/include/*.h nitro/snd7/include/nitro/*.h nitro/snd7/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(SND7_CFLAGS) -c $< -o $@
+# See HW_MAIN_MEM in nitro/snd7/include/snd7_host_types.h.
+$(BUILD)/snd7/src/SND_command.o: SND7_CFLAGS += -DSND7_HW_MAIN_MEM=0x00100000
+
+
 ifeq ($(PBW2_LINK_GAME),1)
 GAME_SYM := $(shell echo $(GAME) | tr A-Z a-z)
 LIB_GAME_G2D := \
@@ -102,6 +117,31 @@ SHELL_SRC += source/game_thread.c source/follower.c source/follower_behaviour.c 
 	nitro/g3_intercept.c nitro/g3_gecom_host.c nitro/g3_raster.c nitro/g3_replay.c nitro/game_text.c nitro/wide_layout.c nitro/gc_atlas.c
 GAME_RSP := $(CURDIR)/../build/n3ds/$(shell echo $(GAME) | tr A-Z a-z)/game_objects.rsp
 GAME_LDFLAGS := @$(GAME_RSP)
+# Setting audio_driver = ORIGINAL (nitro/snd_driver7.c). The NitroSDK ARM7
+# sound driver from pret/pokediamond's decompilation (nitro/snd7/src, see
+# THIRD_PARTY.md) builds with its own headers and an Snd7_ prefix on every
+# global name. The decomp's own NitroSystem player objects link a second
+# time as OrigNNS_* (objcopy, nitro/snd7/orignns.syms) beside seq_player.c,
+# and ld --wrap sends the game's NNS calls to whichever the setting picks.
+ORIGNNS_OBJS := $(foreach o,snd_player snd_arc_player snd_fader snd_seqdata snd_arc_loader snd_waveout snd_resource_mgr,$(BUILD)/orignns/$(o).o)
+SND_DRIVER_OBJS := $(SND7_OBJS) $(ORIGNNS_OBJS) ../build/n3ds/$(GAME_SYM)/obj/lib/nitro/src/snd/snd_interface.o
+SND_DRIVER_WRAPPED := NNS_SndInit NNS_SndMain NNS_SndUpdateDriverInfo SeqPlayer_ReadTracks SeqPlayer_ReleaseArchiveFile \
+	NNS_SndArcPlayerSetup NNS_SndArcPlayerStartSeq NNS_SndArcPlayerStartSeqEx NNS_SndHandleInit NNS_SndHandleReleaseSeq \
+	NNS_SndPlayerCountPlayingSeqByPlayerNo NNS_SndPlayerCountPlayingSeqBySeqNo NNS_SndPlayerGetTick \
+	NNS_SndPlayerMoveVolume NNS_SndPlayerPause NNS_SndPlayerReadDriverTrackInfo NNS_SndPlayerSetAllocatableChannel \
+	NNS_SndPlayerSetChannelPriority NNS_SndPlayerSetInitialVolume NNS_SndPlayerSetPlayableSeqCount \
+	NNS_SndPlayerSetPlayerVolume NNS_SndPlayerSetTempoRatio NNS_SndPlayerSetTrackModDepth NNS_SndPlayerSetTrackModSpeed \
+	NNS_SndPlayerSetTrackMute NNS_SndPlayerSetTrackMuteEx NNS_SndPlayerSetTrackPan NNS_SndPlayerSetTrackPitch \
+	NNS_SndPlayerSetTrackVolume NNS_SndPlayerSetVolume NNS_SndPlayerStopSeq \
+	NNS_SndArcLoadGroup NNS_SndArcLoadSeq NNS_SndArcLoadSeqEx NNS_SndArcLoadWaveArc \
+	NNS_SndWaveOutAllocChannel NNS_SndWaveOutFreeChannel NNS_SndWaveOutStart NNS_SndWaveOutStop \
+	NNS_SndWaveOutIsPlaying NNS_SndWaveOutSetVolume NNS_SndWaveOutSetSpeed NNS_SndWaveOutWaitForChannelStop
+SND_DRIVER_WRAP := $(foreach f,$(SND_DRIVER_WRAPPED),-Wl,--wrap=$(f))
+SHELL_SRC += nitro/snd_driver7.c
+
+$(BUILD)/orignns/%.o: ../build/n3ds/$(GAME_SYM)/obj/lib/nnsys/src/snd/%.o nitro/snd7/orignns.syms
+	@mkdir -p $(dir $@)
+	$(DEVKITARM)/bin/arm-none-eabi-objcopy --redefine-syms=nitro/snd7/orignns.syms $< $@
 ifneq ($(PBW2_GPU_GEOMETRY),0)
 CFLAGS += -DPBW2_GPU_GEOMETRY
 SHELL_SRC += nitro/g3_pica.c nitro/fps60.c
@@ -235,6 +275,21 @@ $(BUILD)/seq_voices.elf: tests/seq_voices.c nitro/seq_player.c ../lib/nitro/src/
 $(BUILD)/seq_voices.3dsx: $(BUILD)/seq_voices.elf
 	3dsxtool $< $@
 
+.PHONY: test-snd7
+test-snd7: $(BUILD)/snd7_driver.3dsx
+
+$(BUILD)/snd7/tests/snd7_driver.o: tests/snd7_driver.c nitro/snd7/snd7_host.h
+	@mkdir -p $(dir $@)
+	$(CC) $(SND7_CFLAGS) -I$(CURDIR)/nitro/snd7 -c $< -o $@
+
+$(BUILD)/snd7_driver.elf: $(BUILD)/snd7/tests/snd7_driver.o $(SND7_OBJS) ../lib/nitro/src/snd/snd_util.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -c ../lib/nitro/src/snd/snd_util.c -o $(BUILD)/snd7/tests/arm9_snd_util.o
+	$(CC) $(filter %.o,$^) $(BUILD)/snd7/tests/arm9_snd_util.o $(LDFLAGS) $(LIBPATHS) $(LIBS) -lm -o $@
+
+$(BUILD)/snd7_driver.3dsx: $(BUILD)/snd7_driver.elf
+	3dsxtool $< $@
+
 all: check headers game-objects b2 w2
 
 check:
@@ -269,9 +324,9 @@ $(BUILD)/$(TARGET).3dsx: $(BUILD)/$(TARGET).elf
 	python3 $(CURDIR)/../scripts/n3ds_check_3dsx_reloc.py $<
 	@echo built $@
 
-$(BUILD)/$(TARGET).elf: $(SHELL_SRC) $(GPU_SHADER) include/pbw2_port.h ../build/n3ds/pbw2_build_status.h
+$(BUILD)/$(TARGET).elf: $(SHELL_SRC) $(GPU_SHADER) $(SND_DRIVER_OBJS) include/pbw2_port.h ../build/n3ds/pbw2_build_status.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(GAMEFLAGS) $(SHELL_SRC) $(GPU_SHADER) $(LDFLAGS) $(GAME_LDFLAGS) $(LIB_GAME_OBJS) $(LIBPATHS) $(LIBS) \
+	$(CC) $(CFLAGS) $(GAMEFLAGS) $(SHELL_SRC) $(GPU_SHADER) $(SND_DRIVER_OBJS) $(LDFLAGS) $(SND_DRIVER_WRAP) $(GAME_LDFLAGS) $(LIB_GAME_OBJS) $(LIBPATHS) $(LIBS) \
 		-Wl,-Map,$(BUILD)/$(TARGET).map -o $@
 
 $(BUILD)/g3_pass.o: shaders/g3_pass.v.pica
