@@ -8,6 +8,7 @@
 #include "fs_prefetch.h"
 #include "io_thread.h"
 #include "net_check.h"
+#include "hang_watch.h"
 #include "log.h"
 #include "pbw2_port.h"
 #include "present.h"
@@ -218,6 +219,7 @@ void PbW2_PrepareSoftResetRelaunch(void) {
 #endif
 
 static void Shutdown(void) {
+    HangWatch_Stop(); /* the game side is parked on purpose from here */
     ExitMilestone("shutdown begin (apt loop ended)");
     /* Round 3: the park outcome, kept for the tail of the ladder.
      * Steps after the GPU teardown still contain one wait on the
@@ -367,6 +369,10 @@ static void apt_hook(APT_HookType hook, void *param) {
                        : hook == APTHOOK_ONWAKEUP ? "wakeup" : NULL;
     if (!what) return;
     Log_Line("3DS", "apt: %s", what);
+    /* HOME and sleep stop the frames on purpose: not a hang. */
+    if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP) HangWatch_Pause(1);
+    if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) HangWatch_Pause(0);
+    if (hook == APTHOOK_ONEXIT) HangWatch_Stop();
     if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP || hook == APTHOOK_ONEXIT) Log_Flush();
 }
 
@@ -402,6 +408,9 @@ int main(int argc, char **argv) {
      * fails, but fopen("sdmc:...") still works. A written log is success. */
     Result sd = archiveMountSdmc();
     bool log_ok = Log_Init();
+    /* CPU exceptions on this thread (and, as the default, on threads
+     * that install no handler) are logged instead of freezing. */
+    HangWatch_InstallCrashHandler("main");
     if (R_SUCCEEDED(sd)) {
         Log_Line("3DS", "sdmc mounted");
     } else if (log_ok) {
@@ -474,13 +483,16 @@ int main(int argc, char **argv) {
 #endif
 
     while (aptMainLoop()) {
+        HangWatch_MainPhase(HANG_MAIN_TOP);
 #if defined(PBW2_LINK_GAME)
         if (PbW2_SoftResetRequested()) {
+            HangWatch_Stop();
             PbW2_PrepareSoftResetRelaunch();
             break;
         }
         u64 frameStart = svcGetSystemTick();
 #endif
+        HangWatch_MainPhase(HANG_MAIN_INPUT);
         Input_Scan();
         u32 held = Input_GameHeld();
 #if defined(PBW2_LINK_GAME)
@@ -499,14 +511,18 @@ int main(int argc, char **argv) {
          * finished game frame once; a vblank without one keeps the
          * picture (game_present.c has the why). Settings and the
          * first frame always present. */
+        HangWatch_MainPhase(HANG_MAIN_PACE);
         if (PbW2_GameHasPresented() && !Settings_Open() &&
             !Pbw2_FramePaceShouldPresent(PbW2_ConfigGetBool("frame_pacing", true), frameStart)) {
+            HangWatch_MainPhase(HANG_MAIN_DRIP);
             Log_DripFlush();
+            HangWatch_MainPhase(HANG_MAIN_VBLANK);
             gspWaitForVBlank();
             continue;
         }
 #endif
         /* Both screens, one commit. */
+        HangWatch_MainPhase(HANG_MAIN_COMMIT);
         Present_Commit(true, true);
         uint32_t flags = Present_Flags();
 #if defined(PBW2_LINK_GAME)
@@ -525,8 +541,10 @@ int main(int argc, char **argv) {
             }
         }
 #endif
+        HangWatch_MainPhase(HANG_MAIN_GXSHIM);
         GxShim_Present(flags);
 #if defined(PBW2_LINK_GAME)
+        HangWatch_MainPhase(HANG_MAIN_OVERLAYS);
         if (Settings_Open()) {
             if (flags & PBW2_SCREEN_BOTTOM) Settings_Draw();
             if (flags & PBW2_SCREEN_TOP) Settings_DrawTop();
@@ -547,11 +565,13 @@ int main(int argc, char **argv) {
         u64 flushStart = svcGetSystemTick();
 #endif
 
+        HangWatch_MainPhase(HANG_MAIN_FLUSH);
 #if defined(PBW2_LINK_GAME)
         Present_Flush();
 #else
         gfxFlushBuffers();
 #endif
+        HangWatch_MainPhase(HANG_MAIN_SWAP);
         gfxSwapBuffers();
 #if defined(PBW2_LINK_GAME)
         if (PbW2_GameHasPresented()) Present_NoteFrame(frameStart, flushStart, svcGetSystemTick());
@@ -559,8 +579,10 @@ int main(int argc, char **argv) {
          * (time-gated inside), so even a run that never reaches the
          * clean-exit path leaves a log behind. Host thread only since
          * Build 13 — the game thread's safe points no longer drip. */
+        HangWatch_MainPhase(HANG_MAIN_DRIP);
         Log_DripFlush();
 #endif
+        HangWatch_MainPhase(HANG_MAIN_VBLANK);
         gspWaitForVBlank();
     }
 

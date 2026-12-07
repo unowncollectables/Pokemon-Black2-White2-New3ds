@@ -1,5 +1,8 @@
 #include "types.h"
 #include "gfl/tcb.h"
+#ifdef PBW2_N3DS
+#include "hang_watch.h"
+#endif
 
 // Tasks in a list sorted by priority, run in order each update, from a fixed pool in a caller's buffer. The ROM embeds
 // no name for this file; it is named after Game Freak's library's
@@ -109,12 +112,35 @@ void GFL_TCBMgrUpdate(TCBManager *manager) {
     if (manager->adding) {
         return;
     }
+#ifdef PBW2_N3DS
+    u32 visits = 0;
+#endif
     manager->current = manager->head.next;
     while (manager->current != &manager->head) {
+#ifdef PBW2_N3DS
+        /* Hang watchdog: a valid list visits each pooled task about
+         * once per update. Far more visits than the pool holds means the
+         * list has a cycle that skips the head, which the DS code would
+         * spin in forever: log it and end this update instead. */
+        if (++visits > manager->count * 8 + 64) {
+            HangWatch_TcbLoop(g_PbW2HangGame.tcbLastFunc, manager->count, manager->used);
+            manager->current = &manager->head;
+            break;
+        }
+#endif
         manager->next = manager->current->next;
         if (!manager->current->addedDuringUpdate) {
             if (manager->current->func != NULL) {
+#ifdef PBW2_N3DS
+                // Hang watchdog breadcrumb: the innermost task running now (tasks can run managers of their own)
+                u32 outer = g_PbW2HangGame.tcbFunc;
+
+                g_PbW2HangGame.tcbFunc = g_PbW2HangGame.tcbLastFunc = (u32)(uintptr_t)manager->current->func;
+#endif
                 manager->current->func(manager->current, manager->current->data);
+#ifdef PBW2_N3DS
+                g_PbW2HangGame.tcbFunc = outer;
+#endif
             }
         } else {
             manager->current->addedDuringUpdate = FALSE;
