@@ -195,3 +195,14 @@ void GFL_TCBSetCallbackFunc(TCB *tcb, TCBFunc func) {
 void *GFL_TCBGetData(TCB *tcb) {
     return tcb->data;
 }
+
+#ifdef PBW2_N3DS
+/* Port diagnostics: how many of the manager's tasks are taken. */
+u32 GFL_TCBMgrGetUsedCount(const TCBManager *manager) {
+    return manager->used;
+}
+
+u32 GFL_TCBMgrGetCapacity(const TCBManager *manager) {
+    return manager->count;
+}
+#endif
