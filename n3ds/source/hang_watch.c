@@ -95,6 +95,13 @@ void HangWatch_InstallCrashHandler(const char *who) {
     threadOnException(crash_handler, s_excStack[i] + sizeof s_excStack[i], WRITE_DATA_TO_HANDLER_STACK);
 }
 
+void HangWatch_GameWait(const char *site) {
+    u32 id = 0;
+    if (!s_threadId[WHO_GAME] || R_FAILED(svcGetThreadId(&id, CUR_THREAD_HANDLE)) || id != s_threadId[WHO_GAME])
+        return;
+    g_PbW2HangGame.hostWait = site;
+}
+
 static const char *crash_type(u32 type) {
     switch (type) {
     case ERRF_EXCEPTION_PREFETCH_ABORT: return "prefetch abort";
@@ -213,6 +220,22 @@ void HangWatch_Poll(void) {
                   (unsigned long)g_PbW2HangGame.locked, (unsigned long)g_PbW2HangGame.frames,
                   (unsigned long)g_PbW2HangGame.checks, (unsigned long)g_PbW2HangGame.tcbFunc,
                   (unsigned long)g_PbW2HangGame.tcbLastFunc);
+        /* Second line (build 100 cave freeze): where inside the update,
+         * and the state of the two shared frame locks (LightLock value:
+         * 1 free, -1 held, below -1 held with waiters; owner = the
+         * caller that took it last). Addresses match this build's .elf. */
+        extern int32_t PbW2_G3DisplayLockInfo(uint32_t *owner);
+        extern int32_t PbW2_TextLockInfo(uint32_t *owner);
+        uint32_t displayOwner = 0, textOwner = 0;
+        int32_t displayLock = PbW2_G3DisplayLockInfo(&displayOwner);
+        int32_t textLock = PbW2_TextLockInfo(&textOwner);
+        const char *wait = g_PbW2HangGame.hostWait;
+        Log_Error("HANG",
+                  "game thread detail: event=%08lx state=%lu proc=%08lx zone=%lu host wait=%s; display lock=%ld "
+                  "owner=%08lx; text lock=%ld owner=%08lx",
+                  (unsigned long)g_PbW2HangGame.eventFunc, (unsigned long)g_PbW2HangGame.eventState,
+                  (unsigned long)g_PbW2HangGame.procFunc, (unsigned long)g_PbW2HangGame.zone, wait ? wait : "none",
+                  (long)displayLock, (unsigned long)displayOwner, (long)textLock, (unsigned long)textOwner);
     }
 
     /* Present loop: iterates every LCD vblank. */
