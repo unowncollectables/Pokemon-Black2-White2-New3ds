@@ -171,6 +171,7 @@ static const char *const kBoolLabels[] = { "OFF", "ON" };
 static const char *const kGpuComposeLabels[] = { "OFF", "CENSUS", "DRAW" };
 static const char *const kG3ThreadLabels[] = { "OFF", "CHECK", "ON" };
 static const char *const kLoudnessLabels[] = { "ORIGINAL", "CLEAN", "LOUD", "MAX" };
+static const char *const kSoundDriverLabels[] = { "PORT", "ORIGINAL" };
 static const char *const kWildLabels[] = { "OFF", "WILD", "WILD + TOWNS" };
 static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
 static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
@@ -236,6 +237,7 @@ static const RowDef s_systemRows[] = {
     { "DS pitch clock", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play music and sound effects at the DS's true sample clock. Off plays everything about 2 cents sharp, as before. Takes effect at next launch." },
     { "Low notes in tune", "audio_low_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play very low sampled notes (Kyurem's roars, some sweeps) at their true pitch instead of clamping them up to 4 kHz." },
     { "CPU sound mixer (exp.)", "audio_mixer", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Mix all sound on the CPU with the DS sound chip's own math: notes start on time and high notes keep their bite. Takes effect at next launch." },
+    { "Sound driver (exp.)", "audio_driver", kSoundDriverLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "ORIGINAL plays music and sound effects with the DS's own sound driver code, mixed like the DS sound chip. PORT is the port's own player, as before. Takes effect at next launch." },
     { "Loudness", "audio_loudness", kLoudnessLabels, 4, ROW_VALUE, ROW_SPECIAL_NONE, "Needs CPU sound mixer on. ORIGINAL is the DS exactly. CLEAN keeps the DS level but turns loud peaks down instead of clipping. LOUD (+6 dB) and MAX (+9.5 dB) are louder and never clip." },
     { "DS voice limit", "audio_ds_voices", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Uses 16 channels and the DS music priority rules. Effects can use idle channels or replace compatible fading notes if their usual channels are busy. Off allows up to 22 voices." },
     { "3DS sound limiter", "audio_dsp_limiter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Off clamps loud peaks like the DS. On uses the 3DS's own limiter, which turns the music down while a loud sound plays (old behaviour, for comparison)." },

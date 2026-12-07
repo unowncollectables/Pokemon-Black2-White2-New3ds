@@ -38,6 +38,33 @@ To check: start a battle in rain or sandstorm (or anywhere with field
 weather). Commands should work. If a stall line shows up, send log.txt: the
 task list names which animation hung.
 
+## Original sound driver: setting audio_driver (branch grok/original-sound-driver)
+
+**What it is.** SYSTEM "Sound driver (exp.)": PORT (default, unchanged) or ORIGINAL. ORIGINAL plays sequences (music and sound effects) with the real Nitro sound code instead of seq_player.c. It is read once at audio start, so it takes effect at next launch. The save format is not touched; game logic and frame timing do not change (the driver runs on the audio worker, and the game only posts commands and reads status, as on the DS).
+
+**What the decomp has.** pokebw2 has the ARM9 side only: NitroSDK `lib/nitro/src/snd` (commands, shared work, bank and wave-arc linking) and NitroSystem `lib/nnsys/src/snd` (NNS player, archive player, fader, seq data). The ARM7 driver is only machine code in this game. The same NitroSDK ARM7 driver is decompiled to C by pret/pokediamond (`arm7/lib/src/SND_*.c`), so that is vendored in `n3ds/nitro/snd7/` (see its README and THIRD_PARTY.md). No code from any other port of this game was looked at.
+
+**Path in ORIGINAL.** game -> ld `--wrap` dispatchers in `nitro/snd_driver7.c` -> the decomp's own NNS player, archive loader, resource manager and wave-out objects linked a second time as `OrigNNS_*` (objcopy `--redefine-syms=nitro/snd7/orignns.syms`) -> the decomp's ARM9 SND command library -> `pxi_host.c` sound tag -> ARM7 driver message queue -> audio worker, once per 5.21 ms tick: `SND_UpdateExChannel, SND_CommandProc, SND_SeqMain, SND_ExChannelMain, SND_UpdateSharedWork, SND_CalcRandom` (the decomp's SndThread order) -> 16 channels of DS register state -> software DS sound unit (`snd7_host.c`) at 32728.5 Hz -> NDSP channel 23. Cries (`NNS_SndWaveOut*`) also go through the driver in ORIGINAL, so they lock their channel (`SND_LockChannel`) as on the DS. Streams keep the port's path in both modes.
+
+**Round 2 (all five gaps).**
+1. Single-load wave archives: `NNS_SndArcLoadGroup/LoadSeq/LoadSeqEx/LoadWaveArc` go to the decomp's `snd_arc_loader.o`, which loads single-load archives wave by wave (`SND_GetWaveDataAddress` absolute addresses; `SND7_ADDR_MASK`). Archive info and file reads come from `snd_arc.c` (new `SndArc_GetWaveArcInfo/GetSeqArcInfo`, additive). Note: all 2290 wave archives in this game's SDAT have flags 0, so B2W2 itself never uses single-load; the path is covered by test-snd7. After each load, banks are checked and `original driver: bank N wave archive U not linked` / `wave W not loaded (silent instrument)` is logged (max 16 each).
+2. Alarms and capture: OS alarms run on the host sample clock (16 OS ticks per sample) and reply through PXI as on the DS; both capture units are modelled from GBATEK. The decomp `SND_capture.c` literal-address writes go through the register array (marked edit). This game never calls `NNS_SndCapture*` (no reverb/surround module is used), so capture is ready but idle in normal play.
+3. Cries: routed through the driver (above), so the channel lock is the DS one, not a model.
+4. Output stage: GBATEK pipeline: channel 16.8 (volume/pan 127 = 128), mixer 20.8, SOUNDCNT output selects and ch1/ch3 mute, master volume N/128, 10-bit quantisation, SOUNDBIAS (200h after `SVC_SoundBiasSet`), clip 0..3FFh, output `(out10-200h)<<6`; start delays PSG 1/PCM 3/ADPCM 11, one-shot Hold. No filter is invented.
+5. Tables: pitch table is data (`snd7_bios.c`) checked entry for entry against DeSmuME's HLE BIOS table and GBATEK's range; the volume table is the ARM9 copy, identical to DeSmuME's. test-snd7 checks known entries.
+
+**Build notes.** The ARM7 code builds with its own headers plus shims (`nitro/snd7/include`: OS, PXI, registers as an array, BIOS calls) and `-include snd7_rename.h`, which prefixes every ARM7 global with `Snd7_`. `OSTick` is 4-byte aligned so `SNDWork` (0x1180) and `SNDDriverInfo` (0x11E0) keep their DS sizes (static asserts). `SND_command.c` builds with `HW_MAIN_MEM` = 0x00100000, because the ARM9 command lists live below the DS main-RAM base. Two marked edits to vendored files: `SND_capture.c` (register array) and `SND_command.c` (`SND7_ADDR_MASK`).
+
+**Tests.** `make -C n3ds test-snd7` (Azahar, writes `sdmc:/snd7-driver-test.txt`, PASS): PCM8 and PSG notes, sequence end, release, silence; plus tables (pitch 0/1/2/3/100/384/767 = 0/3B/76/B2/182E/6A0A/FF8A, monotonic; volume 0/100/300/500/600/700/723), output stage (full-scale left, 10-bit steps, master 64, clip, bias 180h), capture (PCM16 loop from the mixer, PCM8 one-shot stop, ch1 addition mute), alarms (one-shot reply after 100 samples, periodic repeat, cancel), channel lock (all but ch7 locked -> sequence uses ch7 only), single-load (absolute heap wave plays, 0 entry stays silent). test-seq-voices and test-wave still pass. b2 and w2 build with 0 warnings.
+
+**Azahar (dummy `dspfirm.cdc`, HLE DSP, scratch copy of a save).** ORIGINAL: title intro (16 channels, DS-level peak about 37k), title cry (species 646) through the driver (1 channel, peak 15296, no port wave-out lines), continue into the overworld town: music on 14 channels (peaks 20-24k), field SEs; ticks about 1920 per 10 s; no `not linked` or `silent instrument` warnings. A battle was not reached in the emulator run (town start, no grass nearby). PORT: title and cries unchanged.
+
+**Not done / known differences.**
+- No PWM/oversampling DAC and no speaker/amplifier response (output is the 10-bit value held at 32728 Hz); no FIFO capture delays; the bias ramp is instant.
+- Streams stay on the port's path. Fades in NNS count game frames as on the DS.
+
+**Hardware A/B.** SYSTEM -> Sound driver (exp.) = ORIGINAL, relaunch; play the title, a route and a battle; then PORT, relaunch, same scenes. Optionally with CPU sound mixer on and off. The log has `sound driver ORIGINAL` at start and `original driver 10s: ticks, channels max, peak, clamped` every 10 s (ticks should be about 1920).
+
 ## Overworld Pokémon (visible wild encounters)
 
 Play → Overworld Pokémon (`wild_vis`): OFF (default), WILD, WILD + TOWNS.

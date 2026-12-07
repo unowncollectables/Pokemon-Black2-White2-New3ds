@@ -167,6 +167,18 @@ const NNSSndArcBankInfo *SndArc_GetBankInfo(int bankNo) {
     return bank && bank->fileId < s_arc.fatCount ? bank : NULL;
 }
 
+/* For the NitroSystem loader that setting audio_driver = ORIGINAL links
+ * (snd_driver7.c): the INFO records as stored, flags included. */
+const NNSSndArcWaveArcInfo *SndArc_GetWaveArcInfo(int waveArcNo) {
+    const NNSSndArcWaveArcInfo *wave = info_record(0x14, waveArcNo, sizeof *wave);
+    return wave && wave->fileId < s_arc.fatCount ? wave : NULL;
+}
+
+const NNSSndArcSeqArcInfo *SndArc_GetSeqArcInfo(int seqArcNo) {
+    const NNSSndArcSeqArcInfo *arc = info_record(0x0c, seqArcNo, sizeof *arc);
+    return arc && arc->fileId < s_arc.fatCount ? arc : NULL;
+}
+
 const NNSSndArcGroupInfo *NNS_SndArcGetGroupInfo(int groupNo) {
     const NNSSndArcGroupInfo *group = info_record(0x1c, groupNo, sizeof *group);
     if (!group) return NULL;
