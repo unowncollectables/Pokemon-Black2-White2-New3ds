@@ -361,8 +361,9 @@ static bool keep_line(enum LogLevel level, const char *tag) {
         return true;
     }
     /* Quiet mode: errors, boot/exit markers, the PERF summaries and
-     * the Build 13 battle-state probe lines. */
-    return !strcmp(tag, "PERF") || !strcmp(tag, "3DS") || !strcmp(tag, "BTL");
+     * the Build 13 battle-state probe lines, and the (rate-limited)
+     * 3D slider transitions. */
+    return !strcmp(tag, "PERF") || !strcmp(tag, "3DS") || !strcmp(tag, "BTL") || !strcmp(tag, "STEREO");
 }
 
 void Log_Line(const char *tag, const char *fmt, ...) {

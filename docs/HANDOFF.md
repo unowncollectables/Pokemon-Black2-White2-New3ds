@@ -44,6 +44,16 @@ Game logic, timing, RNG and save are untouched, and no GPU command-list
 hand-off changed. Verified by building b2 and w2 only (no emulator runs, per
 the user's rule).
 
+## 3D turning on with the slider down (build 98 report)
+
+Owner report: "the 3D kept turning on when the slider was down". The build 98 log has no stereo evidence either way: hardware builds log in quiet mode, which dropped the `[GX] stereo on/off` line, and `[PRES2]` is verbose-only. So this is a code review, not a log finding.
+
+Cause (`n3ds/source/present.c`, `GxShim_Present`): stereo was `osGet3DSliderState() > 0.0f` with no deadzone. The slider's lowest position can read a few percent on hardware, and that was enough to call `gfxSet3D(true)` and start the right-eye path. A second bug: a present with no top screen (bottom-only) read the slider as 0, so with the slider really up it turned stereo off and then on again at the next top present (`gfxSet3D`, depth publish and the GX recorder arm all toggled).
+
+Fix: `stereo_slider()`. On needs the slider at 0.08 or above for 3 presents in a row; off is immediate at 0.03 or below (hysteresis); the strength is re-mapped from that deadzone so the picture doesn't jump; a bottom-only present holds the state. Slider down is the flat mono path as before. New quiet-mode log line `[STEREO] on|off slider=0.xxx`, at most 8 per 10 s window (a count of dropped ones is appended). `log.c` keeps the `STEREO` tag in quiet mode. Game logic, timing and saves untouched.
+
+Test: slider fully down (and nudged to the lowest notch) in the field and in battle: no 3D, no `[STEREO] on` line. Raise it: one `[STEREO] on`, depth as before. Lower it: one `[STEREO] off`. Build checked with b2 and w2 compiling, 0 warnings; not run in the emulator.
+
 ## Battle move list hard hang (build 96 Yanma report) + hang/crash watchdog
 
 Hardware log (build 96, Overworld Pokémon Yanma, touched into battle):
