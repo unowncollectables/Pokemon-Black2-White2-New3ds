@@ -684,6 +684,10 @@ static int BtlvInput_FindTask(BtlvInput *work, TCB *task);
 static void BtlvInput_EndTask(BtlvInput *work, TCB *task);
 static int BtlvInput_FreeTaskSlot(BtlvInput *work);
 static void BtlvInput_EndAllTasks(BtlvInput *work);
+#ifdef PBW2_N3DS
+static BOOL BtlvInput_N3dsNoTask(BtlvInput *work, TCB *tcb, const char *what, BOOL vblank);
+static void BtlvInput_N3dsStallProbe(BtlvInput *work);
+#endif
 static BOOL BtlvInput_IsCancelButton(BtlvInput *work, const BtlvInputButtonSet *set, u32 index);
 static void BtlvInput_RestoreKeyCursor(BtlvInput *work);
 static void BtlvInput_LoadDarkPalette(BtlvInput *work);
@@ -826,6 +830,7 @@ static void BtlvInput_CoreTask(TCB *tcb, void *data) {
         }
         s_frames++;
     }
+    BtlvInput_N3dsStallProbe(work);
 #endif
     GFL_TCBMgrUpdate(work->tcbMgr);
     InfoWin_Update();
@@ -2331,7 +2336,25 @@ static void BtlvInput_StartBallScale(BtlvInput *work, fx32 from, fx32 to, fx32 s
     param->target = to;
     param->step = step;
     param->y = y;
+#ifdef PBW2_N3DS
+    {
+        TCB *tcb = GFL_VBlankTCBAdd(BtlvInput_BallScaleTask, param, 0);
+
+        if (BtlvInput_N3dsNoTask(work, tcb, "ball scale", TRUE)) {
+            int guard;
+
+            // No task to count: jump to the picture the task ends on
+            for (guard = 0; guard < 64 && param->scale != param->target; guard++) {
+                BtlvInput_BallScaleTask(NULL, param);
+            }
+            GFL_HeapFree(param);
+            return;
+        }
+        BtlvInput_AddTask(work, tcb, BtlvInput_BallScaleEnd);
+    }
+#else
     BtlvInput_AddTask(work, GFL_VBlankTCBAdd(BtlvInput_BallScaleTask, param, 0), BtlvInput_BallScaleEnd);
+#endif
     work->subTaskCount++;
 }
 
@@ -2368,7 +2391,25 @@ static void BtlvInput_StartButtonRise(BtlvInput *work, int x, int y, int step, i
     param->y = y;
     param->step = step;
     param->count = count;
+#ifdef PBW2_N3DS
+    {
+        TCB *tcb = GFL_VBlankTCBAdd(BtlvInput_ButtonRiseTask, param, 0);
+
+        if (BtlvInput_N3dsNoTask(work, tcb, "button rise", TRUE)) {
+            int guard;
+
+            BtlvInput_ButtonRiseTask(NULL, param);
+            for (guard = 0; guard < 64 && param->count > 0; guard++) {
+                BtlvInput_ButtonRiseTask(NULL, param);
+            }
+            GFL_HeapFree(param);
+            return;
+        }
+        BtlvInput_AddTask(work, tcb, BtlvInput_ButtonRiseEnd);
+    }
+#else
     BtlvInput_AddTask(work, GFL_VBlankTCBAdd(BtlvInput_ButtonRiseTask, param, 0), BtlvInput_ButtonRiseEnd);
+#endif
     work->subTaskCount++;
 }
 
@@ -2402,7 +2443,24 @@ static void BtlvInput_StartFieldFrames(BtlvInput *work, int unused, int dir) {
     param->step = 0;
     param->dir = dir;
     param->wait = 2;
+#ifdef PBW2_N3DS
+    {
+        TCB *tcb = GFL_VBlankTCBAdd(BtlvInput_FieldFramesTask, param, 0);
+
+        if (BtlvInput_N3dsNoTask(work, tcb, "field frames", TRUE)) {
+            int guard;
+
+            for (guard = 0; guard < 8 && param->step < 2; guard++) {
+                BtlvInput_FieldFramesTask(NULL, param);
+            }
+            GFL_HeapFree(param);
+            return;
+        }
+        BtlvInput_AddTask(work, tcb, BtlvInput_FieldFramesEnd);
+    }
+#else
     BtlvInput_AddTask(work, GFL_VBlankTCBAdd(BtlvInput_FieldFramesTask, param, 0), BtlvInput_FieldFramesEnd);
+#endif
     work->subTaskCount++;
 }
 
@@ -2447,7 +2505,26 @@ static void BtlvInput_StartTileAnim(BtlvInput *work, int set, int which) {
         ClActor_SetAutoAnim(param->actors[i], TRUE);
         ClActor_SetSequence(param->actors[i], TILE_SETS[set].sequences[which]);
     }
+#ifdef PBW2_N3DS
+    {
+        TCB *tcb = GFL_TCBMgrAddTask(work->tcbMgr, BtlvInput_TileAnimTask, param, 0);
+
+        if (BtlvInput_N3dsNoTask(work, tcb, "tile anim", FALSE)) {
+            // Skip the animation: free what its end would
+            for (i = 0; i < 6; i++) {
+                if (param->actors[i] != NULL) {
+                    ClActor_Delete(param->actors[i]);
+                }
+            }
+            ClActUnit_Delete(param->unit);
+            GFL_HeapFree(param);
+            return;
+        }
+        BtlvInput_AddTask(work, tcb, BtlvInput_TileAnimEnd);
+    }
+#else
     BtlvInput_AddTask(work, GFL_TCBMgrAddTask(work->tcbMgr, BtlvInput_TileAnimTask, param, 0), BtlvInput_TileAnimEnd);
+#endif
     work->subTaskCount++;
 }
 
@@ -2482,8 +2559,25 @@ static void BtlvInput_StartActorSlide(BtlvInput *work, int dir) {
         GFL_HeapAllocate(HEAPID_TAIL(work->heapId), sizeof(BtlvInputActorSlide), FALSE, "btlv_input.c", 4125);
     param->work = work;
     param->dir = dir;
+#ifdef PBW2_N3DS
+    {
+        TCB *tcb = GFL_TCBMgrAddTask(work->tcbMgr, BtlvInput_ActorSlideTask, param, 0);
+        int guard;
+
+        if (BtlvInput_N3dsNoTask(work, tcb, "icon slide", FALSE)) {
+            // Snap the icons to the row (the task is a no-op once there)
+            for (guard = 0; guard < 64; guard++) {
+                BtlvInput_ActorSlideTask(NULL, param);
+            }
+            GFL_HeapFree(param);
+            return;
+        }
+        BtlvInput_AddTask(work, tcb, BtlvInput_ActorSlideEnd);
+    }
+#else
     BtlvInput_AddTask(work, GFL_TCBMgrAddTask(work->tcbMgr, BtlvInput_ActorSlideTask, param, 0),
                       BtlvInput_ActorSlideEnd);
+#endif
     work->subTaskCount++;
 }
 
@@ -2592,7 +2686,14 @@ static void BtlvInput_SlideActorsLeftTask(TCB *tcb, void *data) {
     ClActor_GetSurfacePos(param->work->ballSlideActors[1], &pos, CLACT_SURFACE_SUB);
     pos.x -= 8;
     ClActor_SetSurfacePos(param->work->ballSlideActors[1], &pos, CLACT_SURFACE_SUB);
+#ifdef PBW2_N3DS
+    /* Same frames as the DS (304 down by 8 lands on 224 exactly), but
+     * a position that ever skips 224 must not leave the counted sub
+     * task running forever: command select waits for the count. */
+    if (pos.x <= 224) {
+#else
     if (pos.x == 224) {
+#endif
         BtlvInput_EndTask(param->work, tcb);
     }
 }
@@ -3115,8 +3216,31 @@ static void BtlvInput_CreateBallSlideActors(BtlvInput *work, int index) {
     ClActor_SetPalette(work->ballSlideActors[1], (u8)palettes[index - 1], 0);
     data = GFL_HeapAllocate(HEAPID_TAIL(work->heapId), sizeof(BtlvInputWorkTask), FALSE, "btlv_input.c", 5461);
     data->work = work;
+#ifdef PBW2_N3DS
+    {
+        TCB *tcb = GFL_TCBMgrAddTask(work->tcbMgr, BtlvInput_SlideActorsLeftTask, data, 0);
+
+        Log_Line("BTL", "input weather slide start index=%d tcb=%u", index, tcb != NULL ? 1 : 0);
+        if (BtlvInput_N3dsNoTask(work, tcb, "weather slide", FALSE)) {
+            int guard;
+
+            // Put the two actors where the slide ends
+            for (guard = 0; guard < 64; guard++) {
+                ClActor_GetSurfacePos(work->ballSlideActors[1], &pos, CLACT_SURFACE_SUB);
+                if (pos.x <= 224) {
+                    break;
+                }
+                BtlvInput_SlideActorsLeftTask(NULL, data);
+            }
+            GFL_HeapFree(data);
+            return;
+        }
+        BtlvInput_AddTask(work, tcb, BtlvInput_SlideActorsLeftEnd);
+    }
+#else
     BtlvInput_AddTask(work, GFL_TCBMgrAddTask(work->tcbMgr, BtlvInput_SlideActorsLeftTask, data, 0),
                       BtlvInput_SlideActorsLeftEnd);
+#endif
     work->subTaskCount++;
 }
 
@@ -3809,3 +3933,167 @@ static void BtlvInput_PlayBeepSE(BtlvInput *work) {
         GFL_SndSEPlay(SEQ_SE_BEEP);
     }
 }
+
+#ifdef PBW2_N3DS
+/* Command-select stall guard (shaking-grass Audino report, build 95).
+ *
+ * The lower screen counts its running animations in subTaskCount and
+ * BtlvInput_CheckInput ignores every press until a screen change's
+ * task sees the count reach 0. A counted animation whose TCB could not
+ * be created (a full pool returns NULL) would never decrement it, and
+ * a counted animation that never ends would hold it forever; both
+ * leave command select deaf to touch and buttons while the battle
+ * keeps running. The DS code has the same exposure; the port must not
+ * soft-lock on it. None of this touches the battle's state, its RNG
+ * or its timing: it is the lower screen's own bookkeeping. */
+
+// TRUE when a counted animation's task could not be created; the caller then applies the animation's end state now
+static BOOL BtlvInput_N3dsNoTask(BtlvInput *work, TCB *tcb, const char *what, BOOL vblank) {
+    TCBManager *mgr;
+
+    if (tcb != NULL) {
+        return FALSE;
+    }
+    mgr = vblank ? GFL_VBlankGetTCBMgr() : work->tcbMgr;
+    Log_Line("BTL", "input %s: no free %s TCB (%u/%u used); skipped to its end", what, vblank ? "vblank" : "input",
+             GFL_TCBMgrGetUsedCount(mgr), GFL_TCBMgrGetCapacity(mgr));
+    return TRUE;
+}
+
+static const char *BtlvInput_N3dsEndName(void (*endFunc)(TCB *tcb)) {
+    if (endFunc == BtlvInput_BallScaleEnd) {
+        return "ballScale";
+    }
+    if (endFunc == BtlvInput_ButtonRiseEnd) {
+        return "buttonRise";
+    }
+    if (endFunc == BtlvInput_FieldFramesEnd) {
+        return "fieldFrames";
+    }
+    if (endFunc == BtlvInput_TileAnimEnd) {
+        return "tileAnim";
+    }
+    if (endFunc == BtlvInput_ActorSlideEnd) {
+        return "iconSlide";
+    }
+    if (endFunc == BtlvInput_SlideActorsLeftEnd) {
+        return "weatherSlide";
+    }
+    if (endFunc == BtlvInput_ScreenTaskEnd) {
+        return "screen";
+    }
+    if (endFunc == NULL) {
+        return "plain";
+    }
+    return "other";
+}
+
+// Whether a registry entry is one of the animations counted in subTaskCount
+static BOOL BtlvInput_N3dsIsCounted(void (*endFunc)(TCB *tcb)) {
+    return endFunc == BtlvInput_BallScaleEnd || endFunc == BtlvInput_ButtonRiseEnd ||
+           endFunc == BtlvInput_FieldFramesEnd || endFunc == BtlvInput_TileAnimEnd ||
+           endFunc == BtlvInput_ActorSlideEnd || endFunc == BtlvInput_SlideActorsLeftEnd;
+}
+
+static void BtlvInput_N3dsDumpTasks(BtlvInput *work, const char *why) {
+    ClActorPos a0 = { 0, 0 };
+    ClActorPos a1 = { 0, 0 };
+    char line[160];
+    int len = 0;
+    int i;
+
+    for (i = 0; i < INPUT_TASK_CAPACITY; i++) {
+        const char *name = work->tasks[i] != NULL ? BtlvInput_N3dsEndName(work->taskEndFuncs[i]) : "-";
+
+        if (i != 0 && len < (int)sizeof(line) - 1) {
+            line[len++] = ',';
+        }
+        while (*name != '\0' && len < (int)sizeof(line) - 1) {
+            line[len++] = *name++;
+        }
+    }
+    line[len] = '\0';
+    if (work->ballSlideActors[0] != NULL) {
+        ClActor_GetSurfacePos(work->ballSlideActors[0], &a0, CLACT_SURFACE_SUB);
+    }
+    if (work->ballSlideActors[1] != NULL) {
+        ClActor_GetSurfacePos(work->ballSlideActors[1], &a1, CLACT_SURFACE_SUB);
+    }
+    Log_Line("BTL", "input %s: screen=%u busy=%u subTasks=%u tasks=[%s] slideX=%d,%d inputTcb=%u/%u vblankTcb=%u/%u",
+             why, work->screen, work->busy, work->subTaskCount, line, a0.x, a1.x, GFL_TCBMgrGetUsedCount(work->tcbMgr),
+             GFL_TCBMgrGetCapacity(work->tcbMgr), GFL_TCBMgrGetUsedCount(GFL_VBlankGetTCBMgr()),
+             GFL_TCBMgrGetCapacity(GFL_VBlankGetTCBMgr()));
+}
+
+/* Runs once per lower-screen frame. Every counted animation ends in
+ * well under a second (the longest, the weather slide, takes 10
+ * frames), so a screen change still waiting on the count with no fade
+ * running for STALL_DUMP frames is stuck: log the registry. After
+ * STALL_RECOVER frames, end the counted animations still registered
+ * (each at its end state, through its own end function) and drop a
+ * count no registered task backs, so command select takes input. */
+#define INPUT_STALL_DUMP 60
+#define INPUT_STALL_RECOVER 90
+
+static void BtlvInput_N3dsStallProbe(BtlvInput *work) {
+    static u32 s_stall;
+    int live;
+    int i;
+
+    if (!work->busy || work->subTaskCount == 0 || PaletteFade_GetActiveMask(work->paletteFade) != 0) {
+        s_stall = 0;
+        return;
+    }
+    s_stall++;
+    if (s_stall == INPUT_STALL_DUMP) {
+        BtlvInput_N3dsDumpTasks(work, "stall");
+    }
+    if (s_stall != INPUT_STALL_RECOVER) {
+        return;
+    }
+    for (i = 0; i < INPUT_TASK_CAPACITY; i++) {
+        TCB *tcb = work->tasks[i];
+        int guard;
+
+        if (tcb == NULL || !BtlvInput_N3dsIsCounted(work->taskEndFuncs[i])) {
+            continue;
+        }
+        if (work->taskEndFuncs[i] == BtlvInput_SlideActorsLeftEnd && work->ballSlideActors[0] != NULL &&
+            work->ballSlideActors[1] != NULL) {
+            ClActorPos pos;
+            s16 shift;
+
+            ClActor_GetSurfacePos(work->ballSlideActors[1], &pos, CLACT_SURFACE_SUB);
+            shift = pos.x - 224;
+            pos.x = 224;
+            ClActor_SetSurfacePos(work->ballSlideActors[1], &pos, CLACT_SURFACE_SUB);
+            ClActor_GetSurfacePos(work->ballSlideActors[0], &pos, CLACT_SURFACE_SUB);
+            pos.x -= shift;
+            ClActor_SetSurfacePos(work->ballSlideActors[0], &pos, CLACT_SURFACE_SUB);
+        } else if (work->taskEndFuncs[i] == BtlvInput_BallScaleEnd) {
+            BtlvInputBallScale *param = GFL_TCBGetData(tcb);
+
+            for (guard = 0; guard < 64 && param->scale != param->target; guard++) {
+                BtlvInput_BallScaleTask(NULL, param);
+            }
+        } else if (work->taskEndFuncs[i] == BtlvInput_ButtonRiseEnd) {
+            BtlvInputButtonRise *param = GFL_TCBGetData(tcb);
+
+            for (guard = 0; guard < 64 && param->count > 0; guard++) {
+                BtlvInput_ButtonRiseTask(NULL, param);
+            }
+        }
+        BtlvInput_EndTask(work, tcb);
+    }
+    live = 0;
+    for (i = 0; i < INPUT_TASK_CAPACITY; i++) {
+        if (work->tasks[i] != NULL && BtlvInput_N3dsIsCounted(work->taskEndFuncs[i])) {
+            live++;
+        }
+    }
+    if (work->subTaskCount > live) {
+        work->subTaskCount = live;
+    }
+    BtlvInput_N3dsDumpTasks(work, "stall recovered");
+}
+#endif

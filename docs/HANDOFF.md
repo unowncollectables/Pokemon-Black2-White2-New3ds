@@ -4,6 +4,40 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Battle command select stall in weather (build 95 Audino report)
+
+Hardware log (build 95, shaking-grass Audino): command select took no input.
+`[BTL] input` sat at `busy=1 subTasks=1 fadeMask=0x0` for the rest of the run.
+Every earlier hardware log opens command select with `subTasks=0` and goes
+2→1→0. This one opened with `subTasks=1`. That extra count is the weather
+icon slide (`BtlvInput_CreateBallSlideActors`, `ballSlide` = the battle's
+weather), so this was the first logged battle with weather on the field.
+The two VBlank animations finished (3→2→1). The count that never cleared
+belongs to the weather slide, or to a counted animation whose TCB could not
+be created (a NULL TCB is counted but never ends). The log can't tell those
+two apart. Overworld Pokémon is not involved: shaking grass doesn't go
+through that path.
+
+Fix (`btlv_input.c`, PBW2_N3DS only; lower-screen bookkeeping, battle state,
+RNG and timing untouched):
+- A counted animation with no TCB is not counted. It jumps to its end state
+  and logs `[BTL] input <anim>: no free ... TCB`.
+- The weather slide ends at `x <= 224` instead of `== 224`. That's the same
+  10 frames on a normal run.
+- Stall guard: if a screen change waits on the count with no fade running for
+  60 frames, it logs `[BTL] input stall: ... tasks=[...] slideX=.. inputTcb=..
+  vblankTcb=..`. At 90 frames it ends the counted animations still
+  registered, each at its end state, drops any count no task backs, and logs
+  `stall recovered`.
+- `[BTL] input weather slide start index=N tcb=1` is logged once per command
+  screen in weather.
+- `GFL_TCBMgrGetUsedCount/GetCapacity` were added to tcb.c (port-only, for
+  the log).
+
+To check: start a battle in rain or sandstorm (or anywhere with field
+weather). Commands should work. If a stall line shows up, send log.txt: the
+task list names which animation hung.
+
 ## Overworld Pokémon (visible wild encounters)
 
 Play → Overworld Pokémon (`wild_vis`): OFF (default), WILD, WILD + TOWNS.
