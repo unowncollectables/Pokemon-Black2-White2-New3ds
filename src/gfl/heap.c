@@ -226,13 +226,15 @@ static void GFL_HeapDumpAllocFailure(HeapID heapId, u32 size, const char *file, 
     u32 largestBlock = NNS_FndGetAllocatableSizeForExpHeapEx(heap, 4);
 
 #ifdef PBW2_N3DS
-    Log_Line("heap", "allocation failed heap=%u size=%u at %s:%u", heapId, size, file, line);
+    /* Log_Error (build 100): the heap tag is dropped in quiet mode, and
+     * the caller stops the game in place right after (OS_Terminate). */
+    Log_Error("heap", "allocation failed heap=%u size=%u at %s:%u", heapId, size, file, line);
     /* The retail code computed these and threw them away. They are the
      * whole diagnosis: totalFree ~ 0 means the heap is genuinely full
      * (leak or undersized); totalFree large but largestBlock < size
      * means fragmentation. (log-ab5c2f76, Nov 27 2026: the zone-443
      * script load failed with neither number recorded.) */
-    Log_Line("heap", "heap=%u total free=%u largest block=%u", heapId, totalFree, largestBlock);
+    Log_Error("heap", "heap=%u total free=%u largest block=%u", heapId, totalFree, largestBlock);
 #endif
     GFL_HeapDumpOnFailure(heapId);
 }

@@ -29,6 +29,10 @@ void Log_Error(const char *tag, const char *fmt, ...) {
     (void)fmt;
 }
 
+void HangWatch_GameWait(const char *site) {
+    (void)site;
+}
+
 /* Host hooks the renderer reaches in the game build; the test runs
  * single-threaded with no park requests and no log file. */
 void Log_Flush(void) {}

@@ -33,7 +33,25 @@ static TextTile s_vramTiles[TILE_RECORDS];
 typedef int32_t PbW2LightLock;
 extern void LightLock_Lock(PbW2LightLock *lock);
 extern void LightLock_Unlock(PbW2LightLock *lock);
+extern int LightLock_TryLock(PbW2LightLock *lock); /* 0 = taken */
+extern void HangWatch_GameWait(const char *site);
 static PbW2LightLock s_vramLock = 1;
+static volatile uint32_t s_vramLockOwner; /* [HANG] diagnostics: caller that took it last */
+
+/* Takes s_vramLock; owner is the caller's return address for [HANG]. */
+static inline void vram_lock(uint32_t owner) {
+    if (LightLock_TryLock(&s_vramLock)) {
+        HangWatch_GameWait("text tile lock");
+        LightLock_Lock(&s_vramLock);
+        HangWatch_GameWait(0);
+    }
+    s_vramLockOwner = owner;
+}
+
+int32_t PbW2_TextLockInfo(uint32_t *owner) {
+    *owner = s_vramLockOwner;
+    return __atomic_load_n(&s_vramLock, __ATOMIC_RELAXED);
+}
 static u32 s_vramRevision;
 
 u32 PbW2_TextVramRevision(void) {
@@ -122,7 +140,7 @@ void PbW2_TextUpload(const GFLBitmap *bitmap, const void *base, unsigned first, 
         }
         if (source->address == (uintptr_t)tile) s_bitmapTiles[slot_for(tile)].ink = ink;
         u32 signature = ink ? tile_signature(tile, stride) : 0;
-        LightLock_Lock(&s_vramLock);
+        vram_lock((uint32_t)(uintptr_t)__builtin_return_address(0));
         if (ink) {
             record->ink = ink;
             memcpy(record->details, source->details, sizeof record->details);
@@ -140,7 +158,7 @@ void PbW2_TextUpload(const GFLBitmap *bitmap, const void *base, unsigned first, 
 u8 PbW2_TextTileRow(const u8 *tile, const u8 *liveAddress, unsigned size, unsigned row, u32 details[8]) {
     TextTile *record = &s_vramTiles[slot_for(liveAddress)];
     if (__atomic_load_n(&record->address, __ATOMIC_RELAXED) != (uintptr_t)liveAddress) return 0;
-    LightLock_Lock(&s_vramLock);
+    vram_lock((uint32_t)(uintptr_t)__builtin_return_address(0));
     u8 ink = record->address == (uintptr_t)liveAddress ? record->ink >> (row * 8) : 0;
     if (ink) memcpy(details, record->details + row * 8, 8 * sizeof(*details));
     u32 signature = record->signature;
