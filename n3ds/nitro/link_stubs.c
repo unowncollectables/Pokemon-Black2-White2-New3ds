@@ -10,16 +10,7 @@ void CARD_NotifyRomHashReadAsync(void) { PBW2_STUB_LOG("link", "CARD_NotifyRomHa
 void CARD_ReadRomHashImage(void) { PBW2_STUB_LOG("link", "CARD_ReadRomHashImage"); }
 void CTRDG_DummyInit(void) { PBW2_STUB_LOG("link", "CTRDG_DummyInit"); }
 void CTRDG_IsExisting(void) { PBW2_STUB_LOG("link", "CTRDG_IsExisting"); }
-void DSProt_CallRunChecks1(void) { PBW2_STUB_LOG("link", "DSProt_CallRunChecks1"); }
-void DSProt_CallRunChecks2(void) { PBW2_STUB_LOG("link", "DSProt_CallRunChecks2"); }
-/* RunChecks3/4: same story as 1/2 — the checksum over this stub's code
- * never matches DSPROT_CHECKSUM, so the call sites take their benign
- * tamper branch (a small heap allocation / seed nudge in the game's own
- * handlers). The real checks verify the DS ROM's code and cannot pass
- * on this port. */
-void DSProt_CallRunChecks3(void) { PBW2_STUB_LOG("link", "DSProt_CallRunChecks3"); }
-void DSProt_CallRunChecks4(void) { PBW2_STUB_LOG("link", "DSProt_CallRunChecks4"); }
-void DSProt_Init(void) { PBW2_STUB_LOG("link", "DSProt_Init"); }
+/* DSProt_CallRunChecks1-4 and DSProt_Init: nitro/dsprot_host.c (genuine-cart answers). */
 void MI_Card_NDmaCopy(void) { PBW2_STUB_LOG("link", "MI_Card_NDmaCopy"); }
 void MI_StopAllNDma(void) { PBW2_STUB_LOG("link", "MI_StopAllNDma"); }
 void MI_StopNDma(void) { PBW2_STUB_LOG("link", "MI_StopNDma"); }
@@ -55,9 +46,7 @@ void SNDEXi_SetIirFilter(void) { PBW2_STUB_LOG("link", "SNDEXi_SetIirFilter"); }
  * stubbed here (VCT voice chat, WM local radio, IR) still has no backend.
  * These are void stubs following the existing precedent in this file;
  * if one fires during field play it shows in the stub log
- * and gets a typed stub then. DSProt_CallRunChecks1-4 are void like the
- * other stubs (the checksum never matches, so CHECKED_CALL call sites take
- * their benign tamper branch). DSProt_CallCrash/CallRunChecks below are
+ * and gets a typed stub then. DSProt_CallCrash/CallRunChecks below are
  * NOT void stubs: pokelist.c's DSPROT_CHECKED_RUN dereferences the tamper
  * path's return value, so CallRunChecks has a real implementation and
  * CallCrash a typed signature. Do NOT re-add the 9 typed GFL_Net*

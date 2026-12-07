@@ -4,6 +4,43 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## DS Protect answers like a genuine cart (grok/dsprot-genuine)
+
+Before: `DSProt_CallRunChecks1-4` were void link stubs. Every call site
+(GameSystem_Init x2, EventBattleCall_Callback x2, EventMapChangeCore_Callback
+x2 through DSPROT_CHECKED_CALL) first checksums the first 37 words of the
+function against `DSPROT_CHECKSUM`; a stub never matched, so each site took
+its tamper callback. Effects on this port: a `get_mt` vblank task (2 MT draws
+per vblank, never removed) at boot, one more per badge (`seed % 0x12af`),
+two per battle (`seed % 0x1933`), and 2 x 4 KiB leaked from the GAMEEVENT heap
+per map change. The vblank TCB pool holds 16, so a long session could fill it.
+
+Now (`n3ds/nitro/dsprot_host.c`, always on, no setting): each stub is a fixed
+38-word pattern. Words 0-1 jump through a literal at word 37 to
+`PbW2_DSProtGenuineRun`; words 2-35 are nops; word 36 is solved so the
+37-word checksum equals `DSPROT_CHECKSUM` (the literal is outside the
+checksummed words, so loader relocation cannot change it; verified on the
+built b2 and w2 ELFs). `PbW2_DSProtGenuineRun` is what the real
+`DSProt_RunQueueMulti` does once its checks pass: it calls the "nop" callback
+`DSProt_Callbacks[DSProt_NopIndex]` with the caller's arguments and returns
+its result. `DSProt_Init` re-checks the four sums once and logs a kept
+`[DSPROT]` error if one ever differs. Nothing else changed: the game's tamper
+callbacks stay in the source and just never run.
+
+Genuine results per call site (seed values are multiples of the later tests,
+so no get_mt is ever added; checked arithmetically):
+- game_system.c RunChecks2 -> Nop1 (child heap create/size/delete), RunChecks1
+  -> Nop2 (returns arg0). Seed stays 0xc35ffb, `% 0x12af == 0`, no badge loop.
+- event_battle.c RunChecks1 -> Nop1 (2 MT draws, as a real cart), RunChecks3
+  -> Nop3 (none). Seed stays 0x13a1ab5, `% 0x1933 == 0`, no get_mt.
+- event_mapchange.c RunChecks2/4 -> Nop (returns arg0), no heap leak.
+- pokelist.c DSPROT_CHECKED_RUN (already host-direct) and
+  `DSProt_CallRunChecks` (link_stubs.c) run the callback, as genuine.
+- `DSProt_CallCrash` / lib/dsprot/src/dsprot_detect*.c are not linked.
+RNG: the battle-return pair draws 2 MT at the end of a battle (Nop1) instead
+of 4 (Tamper1 + Tamper3) plus 2 per vblank per get_mt task. Draws in the
+battle-return event differ from earlier builds by design (the real cart's).
+
 ## Cave freeze (build 100): logging round, cause not pinned (grok/cave-freeze)
 
 Report: walked into a cave, screen went black (not Flash darkness), game
