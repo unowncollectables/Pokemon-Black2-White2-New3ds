@@ -861,7 +861,7 @@ static void WbtDownloadNetBG_Unload(WbtDownloadBG *bg) {
         bg->cycle.task = NULL;
         bg->cycle.active = FALSE;
     }
-    *(vu16 *)REG_BLDCNT_ADDR = 0;
+    reg_G2_BLDCNT = 0;
 }
 
 static u32 WbtDownloadNetBG_GetFrameChars(WbtDownloadBG *bg, u32 which) {

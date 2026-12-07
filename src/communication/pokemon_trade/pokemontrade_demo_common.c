@@ -305,7 +305,7 @@ static void PokemonTradeDemoCommon_ShowMessage(PokemonTradeWork *wk) {
     GFL_BGSysFillScrArea(4, 0, 0, 0, 32, 24, 0x11);
     PoketradeSave_OpenMessageWindowAtPos(wk, TRUE, FALSE);
     Poketrade2D_ScheduleSubPlaneVisible(wk, 0x14);
-    *(vu16 *)REG_DB_BLDCNT_ADDR = 0;
+    reg_G2S_DB_BLDCNT = 0;
 }
 
 static void PokemonTradeDemoCommon_StateMessage(PokemonTradeWork *wk) {
