@@ -23,7 +23,17 @@ typedef struct {
 
 static BitmapTile s_bitmapTiles[TILE_RECORDS];
 static TextTile s_vramTiles[TILE_RECORDS];
-static unsigned char s_vramLock;
+/* A sleeping lock, not a spin (build 98 hang). Tile rows are read by the
+ * compose worker (core 2, priority 0x30) and the row-split helper (core 2,
+ * 0x2C) at once: a helper spinning while the compose worker held the lock
+ * kept the holder off its core forever (the 3DS scheduler never runs the
+ * lower priority while the higher is runnable), and the present loop then
+ * waited on both. LightLock waiters sleep, so the holder always finishes.
+ * 1 is LightLock_Init's unlocked value; libctru's LightLock is an s32. */
+typedef int32_t PbW2LightLock;
+extern void LightLock_Lock(PbW2LightLock *lock);
+extern void LightLock_Unlock(PbW2LightLock *lock);
+static PbW2LightLock s_vramLock = 1;
 static u32 s_vramRevision;
 
 u32 PbW2_TextVramRevision(void) {
@@ -112,7 +122,7 @@ void PbW2_TextUpload(const GFLBitmap *bitmap, const void *base, unsigned first, 
         }
         if (source->address == (uintptr_t)tile) s_bitmapTiles[slot_for(tile)].ink = ink;
         u32 signature = ink ? tile_signature(tile, stride) : 0;
-        while (__atomic_test_and_set(&s_vramLock, __ATOMIC_ACQUIRE)) {}
+        LightLock_Lock(&s_vramLock);
         if (ink) {
             record->ink = ink;
             memcpy(record->details, source->details, sizeof record->details);
@@ -123,17 +133,17 @@ void PbW2_TextUpload(const GFLBitmap *bitmap, const void *base, unsigned first, 
             __atomic_store_n(&record->address, 0, __ATOMIC_RELAXED);
             __atomic_add_fetch(&s_vramRevision, 1, __ATOMIC_RELEASE);
         }
-        __atomic_clear(&s_vramLock, __ATOMIC_RELEASE);
+        LightLock_Unlock(&s_vramLock);
     }
 }
 
 u8 PbW2_TextTileRow(const u8 *tile, const u8 *liveAddress, unsigned size, unsigned row, u32 details[8]) {
     TextTile *record = &s_vramTiles[slot_for(liveAddress)];
     if (__atomic_load_n(&record->address, __ATOMIC_RELAXED) != (uintptr_t)liveAddress) return 0;
-    while (__atomic_test_and_set(&s_vramLock, __ATOMIC_ACQUIRE)) {}
+    LightLock_Lock(&s_vramLock);
     u8 ink = record->address == (uintptr_t)liveAddress ? record->ink >> (row * 8) : 0;
     if (ink) memcpy(details, record->details + row * 8, 8 * sizeof(*details));
     u32 signature = record->signature;
-    __atomic_clear(&s_vramLock, __ATOMIC_RELEASE);
+    LightLock_Unlock(&s_vramLock);
     return ink && signature == tile_signature(tile, size) ? ink : 0;
 }
