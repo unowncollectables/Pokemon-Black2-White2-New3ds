@@ -9,3 +9,5 @@ int PbW2_GameHasPresented(void);
 void Pbw2_FramePaceInit(void);
 _Bool Pbw2_FramePaceShouldPresent(_Bool enabled, unsigned long long vblankTick);
 #endif
+/* Finished game frames so far (hang watchdog heartbeat). */
+unsigned Pbw2_FramePaceDoneCount(void);
