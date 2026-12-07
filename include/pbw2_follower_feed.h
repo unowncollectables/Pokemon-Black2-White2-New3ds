@@ -30,6 +30,7 @@ typedef struct {
     u16 hp;
     u16 maxHp;       /* port derives the HP fraction; 0 = unknown */
     u8 happiness;    /* PKM_PARAM_HAPPINESS */
+    u8 level;        /* PKM_PARAM_LEVEL (visible wilds size up the lead) */
     u8 present;      /* slot occupied */
 } PbW2FollowerPartySlot;
 
