@@ -184,6 +184,9 @@ typedef enum {
 
 static Worker *s_composeWorker;
 static bool s_composeTried;
+/* Hang guard (build 98): set when a join gave up on the worker. Every
+ * later job runs inline, so the present loop never waits on it again. */
+static bool s_composeWedged;
 static Handle s_jobKick, s_jobDone;
 /* Written by ComposeJob_Kick before the kick event, claimed by the
  * worker with an atomic exchange, and exchanged again by the join's
@@ -216,6 +219,7 @@ static void Compose_WorkerMain(void *arg) {
 }
 
 static bool ComposeWorker_Ensure(void) {
+    if (s_composeWedged) return false;
     if (s_composeWorker) return true;
     if (s_composeTried) return false;
     s_composeTried = true;
@@ -257,7 +261,15 @@ static void ComposeJob_Join(void) {
     /* Once the worker owns the job, wait for its output. */
     if (R_FAILED(svcWaitSynchronization(s_jobDone, 150000000LL))) {
         Log_Line("GX", "compose worker still running after 150 ms");
-        svcWaitSynchronization(s_jobDone, U64_MAX);
+        /* Bounded (build 98 hang guard): the worker's own locks now
+         * sleep instead of spinning, so this should never expire. If
+         * it does, present what is in the buffers and compose serially
+         * from now on rather than freezing the screen forever. */
+        if (R_FAILED(svcWaitSynchronization(s_jobDone, 2000000000LL))) {
+            s_composeWedged = true;
+            Log_Error("PRES", "compose worker stuck for 2 s: serial compose from now on");
+            return;
+        }
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
@@ -279,6 +291,7 @@ static void ComposeJob_Join(void) {
  * draws inline. */
 static Worker *s_rowWorker;
 static bool s_rowTried;
+static bool s_rowWedged; /* hang guard, as s_composeWedged */
 static Handle s_rowKick, s_rowDone;
 static int s_rowPosted;
 static PbW2_ComposeRowsFn s_rowFn;
@@ -302,6 +315,7 @@ static void RowSplit_WorkerMain(void *arg) {
 }
 
 static bool RowSplit_Ensure(void) {
+    if (s_rowWedged) return false;
     if (s_rowWorker) return true;
     if (s_rowTried) return false;
     s_rowTried = true;
@@ -332,7 +346,12 @@ static bool RowSplit_Run(PbW2_ComposeRowsFn fn, void *ctx) {
         ++s_rowStats.inline_;
         return true;
     }
-    svcWaitSynchronization(s_rowDone, U64_MAX);
+    /* Bounded (build 98 hang guard), as ComposeJob_Join. */
+    if (R_FAILED(svcWaitSynchronization(s_rowDone, 2000000000LL))) {
+        s_rowWedged = true;
+        Log_Error("PRES", "2D draw split helper stuck for 2 s: one core from now on");
+        return true;
+    }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     ++s_rowStats.helper;
     return true;
