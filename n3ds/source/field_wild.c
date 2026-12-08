@@ -313,7 +313,7 @@ static void spawn_companion(EncountSystem *sys, unsigned leaderSlot, int avoidX,
  * still roll the game's own encounters, which also appear on the map. */
 enum { SPAWN_RANGE_X = 8, SPAWN_RANGE_Z = 6, SPAWN_MIN = 4, SPAWN_MAX = 10 };
 
-static void ambient_spawn(EncountSystem *sys, BOOL rain) {
+static void ambient_spawn(EncountSystem *sys, unsigned shelter) {
     if (s_spawnWait) {
         --s_spawnWait;
         return;
@@ -341,7 +341,8 @@ static void ambient_spawn(EncountSystem *sys, BOOL rain) {
     unsigned cap = 1 + tiles / 20;
     if (cap > most) cap = most;
     /* In the rain most of them take shelter (SoulSilver3ds 0218). */
-    if (rain) cap = (cap + 1) / 2;
+    if (shelter == 1) cap = (cap + 1) / 2;
+    else if (shelter >= 2) cap = (cap + 2) / 3;
     if (tiles == 0 || out >= cap) return;
     for (unsigned tries = 0; tries < 8; ++tries) {
         int tx = px + (int)wild_random(2 * SPAWN_RANGE_X + 1) - SPAWN_RANGE_X;
@@ -630,6 +631,25 @@ void PbW2_WildUpdate(Field *field) {
     BOOL night = feed->dayPeriod == DAY_PERIOD_NIGHT || feed->dayPeriod == DAY_PERIOD_MIDNIGHT;
     BOOL rain = feed->weatherId == WEATHER_RAIN || feed->weatherId == WEATHER_THUNDERSTORM ||
                 feed->weatherId == WEATHER_GUSTY_RAIN;
+    /* How much of the weather sends them under cover: 0 clear (or petals), 1 rain, light snow and diamond
+     * dust, 2 storms, blizzards and sandstorms. Black 2 and White 2 have all of these. */
+    unsigned shelter = 0;
+    switch (feed->weatherId) {
+    case WEATHER_RAIN:
+    case WEATHER_FLAKE:
+    case WEATHER_DIAMOND_DUST:
+        shelter = 1;
+        break;
+    case WEATHER_THUNDERSTORM:
+    case WEATHER_GUSTY_RAIN:
+    case WEATHER_BLIZZARD:
+    case WEATHER_SANDSTORM:
+    case WEATHER_SANDSTORM_2:
+        shelter = 2;
+        break;
+    default:
+        break;
+    }
     track_player(feed);
     if (s_callCool) --s_callCool;
     if (mode == 2 && s_townWait == 0) {
@@ -637,7 +657,7 @@ void PbW2_WildUpdate(Field *field) {
         s_townWait = 120;
     }
     if (s_townWait) --s_townWait;
-    ambient_spawn(sys, rain);
+    ambient_spawn(sys, shelter);
     BOOL moving = s_stillFrames < 30;
     for (unsigned i = 0; i < WILD_COUNT; ++i) {
         FieldWild *wild = &s_wild[i];
@@ -696,12 +716,12 @@ void PbW2_WildUpdate(Field *field) {
         }
         if (wild->nap) continue;
         if (wild->wait) --wild->wait;
-        else if (range > 2 && (night || rain) && wild_random(5) == 0) {
+        else if (range > 2 && (night || shelter) && wild_random(shelter >= 2 ? 3 : 5) == 0) {
             wild->nap = 120 + wild_random(180);
             wild->noticed = FALSE;
             wild->bang = 0;
         }
-        else wander(sys, wild, feed->gridX, feed->gridZ, night || rain);
+        else wander(sys, wild, feed->gridX, feed->gridZ, night || shelter);
     }
 }
 
