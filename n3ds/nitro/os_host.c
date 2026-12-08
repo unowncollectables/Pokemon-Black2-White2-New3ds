@@ -6,6 +6,7 @@
 #include "nitro/hw.h"
 #include "host.h"
 #include "soft_reset.h"
+#include "config.h"
 #if defined(PBW2_GPU_GEOMETRY) && defined(PBW2_LINK_GAME)
 #include "g3_pica.h"
 #endif
@@ -171,8 +172,16 @@ BOOL OSi_IsCodecTwlMode(void) {
     return FALSE;
 }
 
+/* Whether the system settings allow wireless. A DS always answers TRUE
+ * (lib/nitro/include/nitro/os.h); the game asks before the C-Gear, Union
+ * Room, Mystery Gift, Download Play and Wi-Fi start, and FALSE gives the
+ * "Wireless communications are turned OFF" message (error 50699). With
+ * setting cgear_radio on (default), TRUE: the game goes on to its radio
+ * calls, which wm_stub.c answers as a radio with nobody in range, and
+ * Wi-Fi and Download Play fail through their own error paths. Off keeps
+ * the old FALSE. */
 BOOL OS_IsAvailableWireless(void) {
-    return FALSE;
+    return PbW2_ConfigGetBool("cgear_radio", true) ? TRUE : FALSE;
 }
 
 BOOL OS_IsAgreeEULA(void) {
