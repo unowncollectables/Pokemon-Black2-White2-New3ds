@@ -54,6 +54,17 @@ works like SoulSilver's hook 0110:
 
 Roamers, N's Pokémon and fishing never come from the ambient spawner.
 
+Follow-up, same branch:
+
+- SETTINGS > PLAY "Overworld count" (`wild_vis_count`) is SoulSilver's
+  wild_vis_count. AUTO (default) is the area formula. 1-5 caps the count
+  lower than that.
+- In rain, a thunderstorm or gusty rain the cap halves, rounded up. In
+  SoulSilver (0218), most of them take shelter in the rain.
+- SoulSilver's "only visible battle" (`wild_vis_replace`) is not ported. It
+  turns off step encounters, which the must-not-copy list forbids ("no
+  encounter removal", docs/perf/grok-gap-audit.md).
+
 ## Overworld Pokémon closer to SoulSilver (grok/follower-ss)
 
 The user: the overworld Pokémon "are not quite as matching soulsilver as i would

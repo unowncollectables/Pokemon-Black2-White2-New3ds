@@ -173,6 +173,7 @@ static const char *const kG3ThreadLabels[] = { "OFF", "CHECK", "ON" };
 static const char *const kLoudnessLabels[] = { "ORIGINAL", "CLEAN", "LOUD", "MAX" };
 static const char *const kSoundDriverLabels[] = { "PORT", "ORIGINAL" };
 static const char *const kWildLabels[] = { "OFF", "WILD", "WILD + TOWNS" };
+static const char *const kWildCountLabels[] = { "AUTO", "1", "2", "3", "4", "5" };
 static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
 static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
 static const char *const kStereoStrengthLabels[] = { "1X", "1.5X", "2X" };
@@ -228,6 +229,8 @@ static const RowDef s_playRows[] = {
     { "Auto-advance text", "text_auto", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Finished text boxes continue after a short pause, without a button. Off = unchanged." },
     { "Overworld Pokémon", "wild_vis", kWildLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE,
       "Wild Pokémon appear on the map; walk into one to battle. WILD + TOWNS also adds local residents. Off = unchanged." },
+    { "Overworld count", "wild_vis_count", kWildCountLabels, 6, ROW_VALUE, ROW_SPECIAL_NONE,
+      "How many wild Pokémon can be out on the map at once. AUTO goes by how much grass and water is around you, up to 5." },
 };
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
