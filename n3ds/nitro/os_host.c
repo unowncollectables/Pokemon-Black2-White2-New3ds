@@ -346,6 +346,11 @@ void OS_WaitIrq(BOOL clear, OSIrqMask interrupts) {
     Pbw2_HostParkPoint();
     pbw2_vblank();
 #if defined(PBW2_LINK_GAME)
+    /* DS wireless (WM) results, where the WM FIFO interrupt ran them
+     * on the DS: the C-Gear's radio stand-in (wm_stub.c). One check
+     * of an empty queue when no wireless session is open. */
+    extern void PbW2_WmPump(void);
+    PbW2_WmPump();
     extern void PbW2_ComposeLatchCapture(void);
     /* A capture the V-blank handler armed: latch its LCDC bank before
      * the next update can remap it (ds2d_compose.c capture_main). */
