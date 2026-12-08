@@ -56,6 +56,7 @@ typedef struct {
     /* Reactions (port RAM only; none of it reaches the game or the save). */
     u8 noticed, quirk, grass, shiny, level, backOff, bold;
     u8 hop, hopLen, bang;
+    u8 leader; /* slot + 1 of the one it travels with (a pair or herd), 0 = on its own */
 } FieldWild;
 
 static FieldWild s_wild[WILD_COUNT];
@@ -332,6 +333,42 @@ static void ambient_spawn(EncountSystem *sys) {
         wild->level = (u8)PokeParty_GetParam(&pkm, PKM_PARAM_LEVEL, NULL);
         wild->battleFlags = habitat == ENCTYPE_GRASS_RARE ? BTL_SETUP_FLAG_DARK_GRASS : 0;
         wild->nIndex = N_POKE_NONE;
+        /* Now and then a pair, and sometimes a herd of three. */
+        if (!wild->shiny && wild_random(5) == 0) {
+            unsigned leaderSlot = (unsigned)slot;
+            spawn_companion(sys, leaderSlot, px, pz);
+            if (wild_random(3) == 0) spawn_companion(sys, leaderSlot, px, pz);
+        }
+        return;
+    }
+}
+
+/* A second (sometimes a third) of the same species comes along on a free
+ * neighbouring tile and keeps near the first (SoulSilver3ds hooks 0218 and
+ * 0282). It copies the leader's Pokémon, so a touch battles that species. */
+static void spawn_companion(EncountSystem *sys, unsigned leaderSlot, int avoidX, int avoidZ) {
+    FieldWild *leader = &s_wild[leaderSlot];
+    int slot = free_slot();
+    if (slot < 0) return;
+    unsigned first = wild_random(4);
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned dir = (first + i) % 4;
+        int x = leader->x + GetDirectionVectorCompX(dir), z = leader->z + GetDirectionVectorCompZ(dir);
+        VecFx32 pos;
+        if ((x == avoidX && z == avoidZ) || !can_stand(sys, x, z, leader->to.y, leader->habitat, &pos)) continue;
+        BOOL grass = s_standGrass;
+        PartyPkm pkm = leader->pkm;
+        FieldWild head = *leader;
+        s_standGrass = grass;
+        FieldWild *mate = fill_slot((unsigned)slot, head.species, head.form, PokeParty_GetSex(&pkm), FALSE,
+                                    head.habitat, pos, (u8)wild_random(4));
+        if (!mate) return;
+        mate->pkm = pkm;
+        mate->level = head.level;
+        mate->battleFlags = head.battleFlags;
+        mate->nIndex = N_POKE_NONE;
+        mate->leader = (u8)(leaderSlot + 1);
+        Log_Line("WILD", "species=%u slot=%d travels with slot %u", head.species, slot + 1, leaderSlot + 1);
         return;
     }
 }
@@ -446,6 +483,20 @@ static void notice(FieldWild *wild, const PbW2FollowerFeed *feed, BOOL startled)
              wild->temperament, wild->backOff ? " backs off" : "", wild->bold ? " bold" : "");
 }
 
+/* One bolting from a fast approach: the others close by see it and look up (0282). */
+static void alarm(const FieldWild *source, unsigned self) {
+    for (unsigned j = 0; j < WILD_COUNT; ++j) {
+        FieldWild *other = &s_wild[j];
+        if (j == self || !other->species || other->resident || other->noticed || other->nap) continue;
+        if (distance(other->x - source->x, other->z - source->z) > 5) continue;
+        other->noticed = TRUE;
+        other->hop = other->hopLen = 10;
+        other->bang = 30;
+        other->wait = 4;
+        other->dir = source->dir;
+    }
+}
+
 static void wander(EncountSystem *sys, FieldWild *wild, int px, int pz, BOOL quiet) {
     int dx = px - wild->x, dz = pz - wild->z;
     int range = distance(dx, dz);
@@ -453,6 +504,23 @@ static void wander(EncountSystem *sys, FieldWild *wild, int px, int pz, BOOL qui
     /* Pace: lazy ones linger, energetic ones keep moving (hook 0283). */
     unsigned pace = wild->quirk == QUIRK_LAZY ? 3 : wild->quirk == QUIRK_ENERGETIC ? 1 : 2;
     BOOL reacting = wild->resident ? range <= 4 : wild->noticed;
+    if (wild->leader && (!s_wild[wild->leader - 1].species || s_wild[wild->leader - 1].species != wild->species)) wild->leader = 0;
+    /* A pair or herd keeps near its first one. */
+    if (wild->leader && !reacting) {
+        const FieldWild *lead = &s_wild[wild->leader - 1];
+        int lx = lead->x - wild->x, lz = lead->z - wild->z;
+        if (distance(lx, lz) > 2) {
+            dir = dir_toward(lx, lz);
+            wild->wait = 12 + wild_random(12);
+            goto move;
+        }
+    }
+    /* Stand still for a few seconds and the curious ones wander over (0282). */
+    if (!reacting && !wild->leader && wild->temperament == CURIOUS && s_stillFrames > 150 && range > 3 && range <= 9) {
+        dir = dir_toward(dx, dz);
+        wild->wait = 14 + wild_random(10);
+        goto move;
+    }
     /* Nearby members of the same species occasionally regroup. The player's
      * approach takes priority for shy and curious individuals. */
     if (!reacting || wild->temperament == WANDER) {
@@ -474,10 +542,11 @@ static void wander(EncountSystem *sys, FieldWild *wild, int px, int pz, BOOL qui
         dir = dir_toward(dx, dz);
         if (wild->temperament == SHY) dir = GetInverseDirection(dir);
     }
-    wild->dir = dir;
     wild->wait = ((quiet ? 95 : 35) + wild_random(80)) * pace / 2;
     if (wild->bold && reacting) wild->wait = 8 + wild_random(10);
     if (wild->backOff && reacting) wild->wait = 10 + wild_random(8);
+move:
+    wild->dir = dir;
     int x = wild->x + GetDirectionVectorCompX(dir), z = wild->z + GetDirectionVectorCompZ(dir);
     VecFx32 next;
     if ((!(wild->backOff && reacting) && distance(x - wild->homeX, z - wild->homeZ) > 4) ||
@@ -586,7 +655,9 @@ void PbW2_WildUpdate(Field *field) {
                     notice(wild, feed, s_loud);
                 }
             } else if (!wild->noticed && range <= seeRange) {
-                notice(wild, feed, s_loud && range > 1);
+                BOOL startled = s_loud && range > 1;
+                notice(wild, feed, startled);
+                if (startled) alarm(wild, i);
             } else if (wild->noticed && range > seeRange + 4) {
                 wild->noticed = FALSE;
                 wild->backOff = wild->bold = FALSE;
@@ -601,7 +672,7 @@ void PbW2_WildUpdate(Field *field) {
             /* Idle life: water ones jump now and then (Magikarp a lot), land
              * ones hop; unaware ones nearby call out now and then. */
             if (wild->habitat == ENCTYPE_SURF) {
-                if (wild_random(wild->species == SPECIES_MAGIKARP ? 90 : 300) == 0) start_hop(wild, 12);
+                if (wild_random((wild->species == SPECIES_MAGIKARP ? 90 : 300) / (rain ? 3 : 1)) == 0) start_hop(wild, 12);
             } else if (wild_random(600) == 0) {
                 start_hop(wild, 8);
             } else if (range <= 7 && !s_callCool && wild_random(1500) == 0 && !PokeVoice_IsPlayingAny()) {
