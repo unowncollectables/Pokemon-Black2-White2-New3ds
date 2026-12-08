@@ -100,9 +100,9 @@ void FieldDispControl_ReqSetAlphaB(FieldDispControl *control, u32 alpha, u32 bet
 
 void FieldDispControlProc_ResetBrightness(const u32 *params, u32 screen) {
     if (screen != 0) {
-        *(vu16 *)REG_BLDCNT_ADDR = 0;
+        reg_G2_BLDCNT = 0;
     } else {
-        *(vu16 *)REG_DB_BLDCNT_ADDR = 0;
+        reg_G2S_DB_BLDCNT = 0;
     }
 }
 
@@ -132,9 +132,9 @@ void FieldDispControlProc_SetAll(const u32 *params, u32 screen) {
 
 void FieldDispControlProc_AdjustAlpha(const u32 *params, u32 screen) {
     if (screen != 0) {
-        *(vu16 *)REG_BLDALPHA_ADDR = params[0] | (params[1] << 8);
+        reg_G2_BLDALPHA = params[0] | (params[1] << 8);
     } else {
-        *(vu16 *)REG_DB_BLDALPHA_ADDR = params[0] | (params[1] << 8);
+        reg_G2S_DB_BLDALPHA = params[0] | (params[1] << 8);
     }
 }
 

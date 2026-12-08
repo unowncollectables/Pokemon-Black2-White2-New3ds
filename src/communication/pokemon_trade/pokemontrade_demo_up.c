@@ -23,8 +23,8 @@ void PokemonTradeDemoUp_Start(PokemonTradeWork *wk) {
     wk->work3D = GFL_HeapAllocate(wk->heapId, sizeof(PokemonTrade3DWork), TRUE, "pokemontrade_demo_up.c", 152);
     wk->work3D->heapId = wk->heapId;
     Poketrade2D_SetupSummaryBgs(wk, FALSE);
-    *(vu16 *)REG_DB_BLDCNT_ADDR = 0;
-    *(vu16 *)REG_BLDCNT_ADDR = 0;
+    reg_G2S_DB_BLDCNT = 0;
+    reg_G2_BLDCNT = 0;
     Poketrade3D_AddUnitAndInit(wk, 3);
     Poketrade3D_AddPokemonMcssPlain(wk, 1, FALSE, PokemonTrade_GetPkm(wk, 1), TRUE);
     Poketrade3D_AddPokemonMcssPlain(wk, 2, FALSE, PokemonTrade_GetPkm(wk, 0), TRUE);
