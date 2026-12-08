@@ -67,6 +67,19 @@ or any game code. Off starts no thread, opens no service, takes no memory.
 New code: `n3ds/source/net_soc.c` (the raw soc:U layer W2 builds on) and
 `n3ds/source/net_check.c`.
 
+### W1b. C-Gear radio stand-in (done)
+
+Setting `cgear_radio` (SYSTEM > "C-Gear wireless", default ON). The game's
+`WM_*` calls (`src/wifi/device/wih.c`) used to land on void link stubs that
+returned whatever was in r0, so turning the C-Gear on ended in the game's
+wireless error on the bottom screen. `n3ds/nitro/wm_stub.c` now answers them
+as a DS radio with nobody in range (the SoulSilver port's stand-in): the
+radio starts, scans find no one, beacons go out, and the results arrive a
+frame later from `PbW2_WmPump` (game thread, after the V-blank handler).
+Off fails `WM_Initialize` at once, which shows the game's error as before.
+W5 replaces the stand-in with 3DS local wireless and keeps it as the
+"nobody in range" case. Log tag `[WIRELESS]`.
+
 ### W2. Online transport
 
 Setting `wifi_online` (default OFF). Goal: the game's own "connect to
