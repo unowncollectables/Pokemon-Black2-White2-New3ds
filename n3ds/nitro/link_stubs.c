@@ -134,40 +134,11 @@ void VCT_SendAudio(void) { PBW2_STUB_LOG("link", "VCT_SendAudio"); }
 void VCT_SetCodec(void) { PBW2_STUB_LOG("link", "VCT_SetCodec"); }
 void VCT_StartStreaming(void) { PBW2_STUB_LOG("link", "VCT_StartStreaming"); }
 void VCT_StopStreaming(void) { PBW2_STUB_LOG("link", "VCT_StopStreaming"); }
-void WM_Disconnect(void) { PBW2_STUB_LOG("link", "WM_Disconnect"); }
-void WM_End(void) { PBW2_STUB_LOG("link", "WM_End"); }
-void WM_EndDataSharing(void) { PBW2_STUB_LOG("link", "WM_EndDataSharing"); }
-void WM_EndMP(void) { PBW2_STUB_LOG("link", "WM_EndMP"); }
-void WM_EndParent(void) { PBW2_STUB_LOG("link", "WM_EndParent"); }
-void WM_EndScan(void) { PBW2_STUB_LOG("link", "WM_EndScan"); }
-void WM_GetAllowedChannel(void) { PBW2_STUB_LOG("link", "WM_GetAllowedChannel"); }
-void WM_GetDispersionBeaconPeriod(void) { PBW2_STUB_LOG("link", "WM_GetDispersionBeaconPeriod"); }
-void WM_GetDispersionScanPeriod(void) { PBW2_STUB_LOG("link", "WM_GetDispersionScanPeriod"); }
-void WM_GetMPReceiveBufferSize(void) { PBW2_STUB_LOG("link", "WM_GetMPReceiveBufferSize"); }
-void WM_GetMPSendBufferSize(void) { PBW2_STUB_LOG("link", "WM_GetMPSendBufferSize"); }
-void WM_GetNextTgid(void) { PBW2_STUB_LOG("link", "WM_GetNextTgid"); }
-void WM_GetSharedDataAddress(void) { PBW2_STUB_LOG("link", "WM_GetSharedDataAddress"); }
-void WM_Initialize(void) { PBW2_STUB_LOG("link", "WM_Initialize"); }
-void WM_InitializeForListening(void) { PBW2_STUB_LOG("link", "WM_InitializeForListening"); }
-void WM_MeasureChannel(void) { PBW2_STUB_LOG("link", "WM_MeasureChannel"); }
-void WM_Reset(void) { PBW2_STUB_LOG("link", "WM_Reset"); }
-void WM_SetGameInfo(void) { PBW2_STUB_LOG("link", "WM_SetGameInfo"); }
-void WM_SetIndCallback(void) { PBW2_STUB_LOG("link", "WM_SetIndCallback"); }
-void WM_SetLifeTime(void) { PBW2_STUB_LOG("link", "WM_SetLifeTime"); }
-void WM_SetMPDataToPortEx(void) { PBW2_STUB_LOG("link", "WM_SetMPDataToPortEx"); }
-void WM_SetParentParameter(void) { PBW2_STUB_LOG("link", "WM_SetParentParameter"); }
-void WM_SetPortCallback(void) { PBW2_STUB_LOG("link", "WM_SetPortCallback"); }
-void WM_StartConnectEx(void) { PBW2_STUB_LOG("link", "WM_StartConnectEx"); }
-void WM_StartDataSharing(void) { PBW2_STUB_LOG("link", "WM_StartDataSharing"); }
-void WM_StartMP(void) { PBW2_STUB_LOG("link", "WM_StartMP"); }
-void WM_StartParent(void) { PBW2_STUB_LOG("link", "WM_StartParent"); }
-void WM_StartScanEx(void) { PBW2_STUB_LOG("link", "WM_StartScanEx"); }
-void WM_StepDataSharing(void) { PBW2_STUB_LOG("link", "WM_StepDataSharing"); }
 
 /* Slice 2g (remainder): multiboot leftovers and the card lock. All void,
  * logged. The MB/OS_Lock callers only run inside download play / the IR
  * genuine-card check / the wifi evilcheck. Typed exceptions live
- * elsewhere: WM_GetLinkLevel in wm_stub.c, the MB_* family in mb_stub.c,
+ * elsewhere: the WM_* API in wm_stub.c (the C-Gear's radio stand-in), the MB_* family in mb_stub.c,
  * GFL_NetErrGetServerMessage in net_stubs.c.
  *
  * Wi-Fi Stage 1: the DWC family (incl. DWC_Nd), DWCi, NHTTP,
