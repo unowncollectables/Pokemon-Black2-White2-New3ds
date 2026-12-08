@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "pbw2_field_wild.h"
+#include <stdarg.h>
+#include <stdio.h>
 
 #include "config.h"
 #include "constants/directions.h"
@@ -8,6 +10,7 @@
 #include "constants/zones.h"
 #include "field/actor/field_actor.h"
 #include "field/encounter/enc_pokeset.h"
+#include "field/encounter/encounter.h"
 #include "field/encounter/event_wild_battle.h"
 #include "field/event/event_battle.h"
 #include "field/event/event_data.h"
@@ -18,6 +21,7 @@
 #include "field/map/zone.h"
 #include "field/player/field_player.h"
 #include "field/player/player_state.h"
+#include "field/weather/field_environment.h"
 #include "follower.h"
 #include "g3_raster.h"
 #include "gfl/sound.h"
@@ -52,13 +56,14 @@ typedef struct {
     /* Reactions (port RAM only; none of it reaches the game or the save). */
     u8 noticed, quirk, grass, shiny, level, backOff, bold;
     u8 hop, hopLen, bang;
+    u8 leader; /* slot + 1 of the one it travels with (a pair or herd), 0 = on its own */
 } FieldWild;
 
 static FieldWild s_wild[WILD_COUNT];
 static Field *s_field;
 static u16 s_zone;
 static u32 s_random = 1;
-static unsigned s_townWait;
+static unsigned s_townWait, s_spawnWait;
 static BOOL s_draw, s_noticed;
 /* How the player is moving, read from the published position (walk, run or
  * bike, standing still). Running is noticed from further away. */
@@ -79,10 +84,20 @@ static int wild_mode(void) {
     return mode == 1 || mode == 2 ? mode : 0;
 }
 
+/* SoulSilver3ds wild_vis_count. 0 = AUTO (by the area, up to 5), 1..5 = at
+ * most that many from the ambient spawner. (SoulSilver's "only visible
+ * battle" is not ported: this repo's must-not-copy list has no encounter
+ * removal.) */
+static unsigned wild_count_cfg(void) {
+    int count = PbW2_ConfigGetInt("wild_vis_count", 0);
+    return count >= 1 && count <= 5 ? (unsigned)count : 0;
+}
+
 void PbW2_WildClear(void) {
     memset(s_wild, 0, sizeof s_wild);
     s_field = NULL;
     s_townWait = 0;
+    s_spawnWait = 60; /* the first one shows up a second after a map change */
     s_draw = s_noticed = FALSE;
     s_stillFrames = 0;
     s_fastFrames = 99;
@@ -150,10 +165,60 @@ static BOOL can_stand(EncountSystem *sys, int x, int z, fx32 height, int habitat
     return TRUE;
 }
 
+/* Why an encounter was not put on the map (it becomes a normal battle).
+ * Capped so a long walk cannot fill the log. */
+static void wild_why(const char *fmt, ...) {
+    static unsigned s_count;
+    if (s_count >= 24) return;
+    ++s_count;
+    char text[128];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof text, fmt, args);
+    va_end(args);
+    Log_Line("WILD", "not placed: %s", text);
+}
+
+static int free_slot(void) {
+    for (unsigned slot = 0; slot < WILD_COUNT; ++slot) {
+        if (!s_wild[slot].species) return (int)slot;
+    }
+    return -1;
+}
+
+/* Put a wild one in a free slot at pos (can_stand has checked the tile and
+ * set s_standGrass). NULL when the species has no field sprite. */
+static FieldWild *fill_slot(unsigned slot, u16 species, u8 form, u8 sex, BOOL shiny, int habitat, VecFx32 pos,
+                            u8 dir) {
+    unsigned side = PbW2_LoadFieldSprite(slot + 1, species, form, sex, shiny);
+    if (!side) {
+        wild_why("species=%u form=%u has no field sprite", species, form);
+        return NULL;
+    }
+    FieldWild *wild = &s_wild[slot];
+    *wild = (FieldWild){ .species = species, .form = form, .side = side, .dir = dir,
+        .habitat = habitat, .resident = habitat == ENCTYPE_NONE, .from = pos, .to = pos,
+        .step = STEP_FRAMES, .wait = 45 + wild_random(60), .temperament = wild_random(3),
+        .quirk = wild_random(4), .grass = s_standGrass, .shiny = shiny };
+    if (shiny) {
+        /* A shiny pops in with a hop and a "!" and its sparkle; the
+         * follower hops with joy (SoulSilver3ds wild_vis_shiny cue). */
+        wild->hop = wild->hopLen = 12;
+        wild->bang = BANG_FRAMES * 2;
+        PbW2_FollowerCheer();
+    }
+    wild->homeX = wild->x = tile_index(pos.x);
+    wild->homeZ = wild->z = tile_index(pos.z);
+    Log_Line("WILD", "zone=%u species=%u slot=%u tile=(%d,%d) habitat=%d", s_zone, species, slot + 1, wild->x, wild->z, habitat);
+    return wild;
+}
+
 static FieldWild *place(EncountSystem *sys, u16 species, u8 form, u8 sex, BOOL shiny, int habitat) {
-    unsigned slot = 0;
-    while (slot < WILD_COUNT && s_wild[slot].species) ++slot;
-    if (slot == WILD_COUNT) return NULL;
+    int slot = free_slot();
+    if (slot < 0) {
+        wild_why("all %d slots are in use", WILD_COUNT);
+        return NULL;
+    }
     FieldActor *player = FieldPlayer_GetActor(Field_GetPlayer(sys->field));
     if (!player) return NULL;
     int px = GetGPosX(player), pz = GetGPosZ(player);
@@ -163,34 +228,175 @@ static FieldWild *place(EncountSystem *sys, u16 species, u8 form, u8 sex, BOOL s
         int dx = GetDirectionVectorCompX(dir), dz = GetDirectionVectorCompZ(dir);
         VecFx32 next, pos;
         if (!can_stand(sys, px + dx, pz + dz, GetActorPosY(player), habitat, &pos)) continue;
+        BOOL grass = s_standGrass;
         for (unsigned n = 2; n <= 3; ++n) {
             if (!can_stand(sys, px + (int)n * dx, pz + (int)n * dz, pos.y, habitat, &next)) break;
             pos = next;
+            grass = s_standGrass;
         }
-        unsigned side = PbW2_LoadFieldSprite(slot + 1, species, form, sex, shiny);
-        if (!side) return NULL;
-        FieldWild *wild = &s_wild[slot];
-        *wild = (FieldWild){ .species = species, .form = form, .side = side, .dir = GetInverseDirection(dir),
-            .habitat = habitat, .resident = habitat == ENCTYPE_NONE, .from = pos, .to = pos,
-            .step = STEP_FRAMES, .wait = 45 + wild_random(60), .temperament = wild_random(3),
-            .quirk = wild_random(4), .grass = s_standGrass, .shiny = shiny };
-        if (shiny) {
-            /* A shiny pops in with a hop and a "!" and its sparkle; the
-             * follower hops with joy (SoulSilver3ds wild_vis_shiny cue). */
-            wild->hop = wild->hopLen = 12;
-            wild->bang = BANG_FRAMES * 2;
-            PbW2_FollowerCheer();
-        }
-        wild->homeX = wild->x = tile_index(pos.x);
-        wild->homeZ = wild->z = tile_index(pos.z);
-        Log_Line("WILD", "zone=%u species=%u slot=%u tile=(%d,%d) habitat=%d", s_zone, species, slot + 1, wild->x, wild->z, habitat);
-        return wild;
+        s_standGrass = grass;
+        return fill_slot((unsigned)slot, species, form, sex, shiny, habitat, pos, GetInverseDirection(dir));
     }
+    wild_why("species=%u habitat=%d: no free matching tile next to the player; the battle starts instead", species, habitat);
     return NULL;
 }
 
+/* Which encounter table a tile walks into: grass, dark grass or water, as
+ * the game's own FieldEncount_DecideTypeByTerrain decides it. */
+static int tile_habitat(EncountSystem *sys, FieldActor *player, int x, int z, fx32 height) {
+    VecFx32 pos;
+    ConvGXZToVector(x, z, &pos);
+    pos.y = height;
+    if (FieldG3DMapper_IsPosOutOfBounds(Field_GetG3DMapper(sys->field), &pos)) return ENCTYPE_NONE;
+    MapTerrainBuf terrain;
+    if (!GetTerrainAtPosByActor(player, &pos, &terrain)) return ENCTYPE_NONE;
+    u32 tile = terrain.tileType;
+    if (!MapTile_IsValid(tile) || MapTile_BlocksCollision(tile)) return ENCTYPE_NONE;
+    u32 flags = GetTileFlags(tile);
+    if (!(flags & TILE_FLAG_ENCOUNT)) return ENCTYPE_NONE;
+    if (flags & TILE_FLAG_WATER) return ENCTYPE_SURF;
+    return MapTile_IsTallGrassDoubleBtl(GetTileClass(tile)) ? ENCTYPE_GRASS_RARE : ENCTYPE_GRASS;
+}
+
+/* One Pokémon from this zone's own table for that kind of tile: the game's
+ * slot rates, time of day, season, swarms, Repel, the lead's ability and the
+ * Shiny Charm, exactly as a step in the grass would roll it. */
+static BOOL roll_wild(EncountSystem *sys, int habitat, PartyPkm *pkm) {
+    if (habitat >= ENCTYPE_MAX || sys->encData->userData[habitat] == 0) return FALSE;
+    EncountManager manager;
+    CreateEncountManager(&manager, sys->gameData, habitat, ENCOUNT_MODE_NORMAL,
+                         FieldWeather_GetWeatherId(Field_GetWeatherSystem(sys->field)));
+    manager.doubleBattle = FALSE;
+    manager.pokeCount = 1;
+    WildPkmParam params[2];
+    memset(params, 0, sizeof params);
+    if (FieldEncount_GenWilds(sys->encData, &manager, Field_GetPlayerStateZoneID(sys->field), params) == 0) return FALSE;
+    FieldEncount_CreateWildPkm(pkm, &manager, &params[0]);
+    return TRUE;
+}
+
+/* A second (sometimes a third) of the same species comes along on a free
+ * neighbouring tile and keeps near the first (SoulSilver3ds hooks 0218 and
+ * 0282). It copies the leader's Pokémon, so a touch battles that species. */
+static void spawn_companion(EncountSystem *sys, unsigned leaderSlot, int avoidX, int avoidZ) {
+    FieldWild *leader = &s_wild[leaderSlot];
+    int slot = free_slot();
+    if (slot < 0) return;
+    unsigned first = wild_random(4);
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned dir = (first + i) % 4;
+        int x = leader->x + GetDirectionVectorCompX(dir), z = leader->z + GetDirectionVectorCompZ(dir);
+        VecFx32 pos;
+        if ((x == avoidX && z == avoidZ) || !can_stand(sys, x, z, leader->to.y, leader->habitat, &pos)) continue;
+        BOOL grass = s_standGrass;
+        PartyPkm pkm = leader->pkm;
+        FieldWild head = *leader;
+        s_standGrass = grass;
+        FieldWild *mate = fill_slot((unsigned)slot, head.species, head.form, PokeParty_GetSex(&pkm), FALSE,
+                                    head.habitat, pos, (u8)wild_random(4));
+        if (!mate) return;
+        mate->pkm = pkm;
+        mate->level = head.level;
+        mate->battleFlags = head.battleFlags;
+        mate->nIndex = N_POKE_NONE;
+        mate->leader = (u8)(leaderSlot + 1);
+        Log_Line("WILD", "species=%u slot=%d travels with slot %u", head.species, slot + 1, leaderSlot + 1);
+        return;
+    }
+}
+
+/* SoulSilver3ds wild_vis spawning (hook 0110): every 1.5-2.5 s, while fewer
+ * are out than the area can hold (about one per 20 encounter tiles in view),
+ * one appears on a random grass or water tile 4-10 tiles from the player,
+ * whether the player is walking, standing still or riding. Walking into it
+ * starts its battle; walking 12+ tiles away lets it go. Steps in the grass
+ * still roll the game's own encounters, which also appear on the map. */
+enum { SPAWN_RANGE_X = 8, SPAWN_RANGE_Z = 6, SPAWN_MIN = 4, SPAWN_MAX = 10 };
+
+static void ambient_spawn(EncountSystem *sys, unsigned shelter) {
+    if (s_spawnWait) {
+        --s_spawnWait;
+        return;
+    }
+    s_spawnWait = 90 + wild_random(60);
+    if (!EncSys_IsActive(sys, 1) || GameData_CheckPairFlag(sys->gameData)) return;
+    FieldActor *player = FieldPlayer_GetActor(Field_GetPlayer(sys->field));
+    if (!player) return;
+    int slot = free_slot();
+    if (slot < 0) return;
+    unsigned out = 0;
+    for (unsigned i = 0; i < WILD_COUNT; ++i) out += s_wild[i].species && !s_wild[i].resident;
+    if (out >= WILD_COUNT - 1) return;
+    int px = GetGPosX(player), pz = GetGPosZ(player);
+    fx32 height = GetActorPosY(player);
+    unsigned tiles = 0;
+    for (int dz = -SPAWN_RANGE_Z; dz <= SPAWN_RANGE_Z; ++dz) {
+        for (int dx = -SPAWN_RANGE_X; dx <= SPAWN_RANGE_X; ++dx) {
+            tiles += tile_habitat(sys, player, px + dx, pz + dz, height) != ENCTYPE_NONE;
+        }
+    }
+    /* One slot stays free for an encounter rolled by a step in the grass. */
+    unsigned most = WILD_COUNT - 1, chosen = wild_count_cfg();
+    if (chosen && chosen < most) most = chosen;
+    unsigned cap = 1 + tiles / 20;
+    if (cap > most) cap = most;
+    /* In the rain most of them take shelter (SoulSilver3ds 0218). */
+    if (shelter == 1) cap = (cap + 1) / 2;
+    else if (shelter >= 2) cap = (cap + 2) / 3;
+    if (tiles == 0 || out >= cap) return;
+    for (unsigned tries = 0; tries < 8; ++tries) {
+        int tx = px + (int)wild_random(2 * SPAWN_RANGE_X + 1) - SPAWN_RANGE_X;
+        int tz = pz + (int)wild_random(2 * SPAWN_RANGE_Z + 1) - SPAWN_RANGE_Z;
+        int d = distance(tx - px, tz - pz);
+        if (d < SPAWN_MIN || d > SPAWN_MAX) continue;
+        int habitat = tile_habitat(sys, player, tx, tz, height);
+        if (habitat == ENCTYPE_NONE || sys->encData->userData[habitat] == 0) continue;
+        VecFx32 pos;
+        if (!can_stand(sys, tx, tz, height, habitat, &pos)) continue;
+        BOOL grass = s_standGrass;
+        /* Variety: roll again (up to 4 times) when that species is already out. */
+        PartyPkm pkm;
+        u16 species = 0;
+        for (unsigned roll = 0; roll < 4; ++roll) {
+            if (!roll_wild(sys, habitat, &pkm)) {
+                species = 0;
+                break;
+            }
+            species = PokeParty_GetParam(&pkm, PKM_PARAM_SPECIES, NULL);
+            BOOL dup = FALSE;
+            for (unsigned i = 0; i < WILD_COUNT; ++i) dup |= s_wild[i].species == species;
+            if (!dup) break;
+        }
+        if (!species) return; /* Repel, or no table for this tile */
+        s_standGrass = grass;
+        u8 form = PokeParty_GetParam(&pkm, PKM_PARAM_FORM, NULL);
+        FieldWild *wild = fill_slot((unsigned)slot, species, form, PokeParty_GetSex(&pkm), PokeParty_IsRare(&pkm),
+                                    habitat, pos, (u8)wild_random(4));
+        if (!wild) return;
+        wild->pkm = pkm;
+        wild->level = (u8)PokeParty_GetParam(&pkm, PKM_PARAM_LEVEL, NULL);
+        wild->battleFlags = habitat == ENCTYPE_GRASS_RARE ? BTL_SETUP_FLAG_DARK_GRASS : 0;
+        wild->nIndex = N_POKE_NONE;
+        /* Now and then a pair, and sometimes a herd of three. */
+        if (!wild->shiny && wild_random(5) == 0) {
+            unsigned leaderSlot = (unsigned)slot;
+            spawn_companion(sys, leaderSlot, px, pz);
+            if (wild_random(3) == 0) spawn_companion(sys, leaderSlot, px, pz);
+        }
+        return;
+    }
+}
+
 BOOL PbW2_WildPlaceEncounter(EncountSystem *sys, BtlSetup *setup, int encType, u8 nIndex) {
-    if (!wild_mode() || Field_GetResolvedControllerTypeID(sys->field) != FIELDMAP_CTRL_TYPE_GRID) return FALSE;
+    if (!wild_mode() || Field_GetResolvedControllerTypeID(sys->field) != FIELDMAP_CTRL_TYPE_GRID) {
+        static BOOL s_told;
+        if (!s_told) {
+            s_told = TRUE;
+            Log_Line("WILD", "encounter passed; Overworld Pokémon mode=%d (0 = OFF) controller=%d", wild_mode(),
+                     (int)Field_GetResolvedControllerTypeID(sys->field));
+        }
+        return FALSE;
+    }
     enter_zone(sys->field);
     PartyPkm *pkm = PokeParty_GetPkm(BtlSetup_GetParty(setup, 1), 0);
     u16 species = PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
@@ -291,6 +497,20 @@ static void notice(FieldWild *wild, const PbW2FollowerFeed *feed, BOOL startled)
              wild->temperament, wild->backOff ? " backs off" : "", wild->bold ? " bold" : "");
 }
 
+/* One bolting from a fast approach: the others close by see it and look up (0282). */
+static void wild_alarm(const FieldWild *source, unsigned self) {
+    for (unsigned j = 0; j < WILD_COUNT; ++j) {
+        FieldWild *other = &s_wild[j];
+        if (j == self || !other->species || other->resident || other->noticed || other->nap) continue;
+        if (distance(other->x - source->x, other->z - source->z) > 5) continue;
+        other->noticed = TRUE;
+        other->hop = other->hopLen = 10;
+        other->bang = 30;
+        other->wait = 4;
+        other->dir = source->dir;
+    }
+}
+
 static void wander(EncountSystem *sys, FieldWild *wild, int px, int pz, BOOL quiet) {
     int dx = px - wild->x, dz = pz - wild->z;
     int range = distance(dx, dz);
@@ -298,6 +518,23 @@ static void wander(EncountSystem *sys, FieldWild *wild, int px, int pz, BOOL qui
     /* Pace: lazy ones linger, energetic ones keep moving (hook 0283). */
     unsigned pace = wild->quirk == QUIRK_LAZY ? 3 : wild->quirk == QUIRK_ENERGETIC ? 1 : 2;
     BOOL reacting = wild->resident ? range <= 4 : wild->noticed;
+    if (wild->leader && (!s_wild[wild->leader - 1].species || s_wild[wild->leader - 1].species != wild->species)) wild->leader = 0;
+    /* A pair or herd keeps near its first one. */
+    if (wild->leader && !reacting) {
+        const FieldWild *lead = &s_wild[wild->leader - 1];
+        int lx = lead->x - wild->x, lz = lead->z - wild->z;
+        if (distance(lx, lz) > 2) {
+            dir = dir_toward(lx, lz);
+            wild->wait = 12 + wild_random(12);
+            goto move;
+        }
+    }
+    /* Stand still for a few seconds and the curious ones wander over (0282). */
+    if (!reacting && !wild->leader && wild->temperament == CURIOUS && s_stillFrames > 150 && range > 3 && range <= 9) {
+        dir = dir_toward(dx, dz);
+        wild->wait = 14 + wild_random(10);
+        goto move;
+    }
     /* Nearby members of the same species occasionally regroup. The player's
      * approach takes priority for shy and curious individuals. */
     if (!reacting || wild->temperament == WANDER) {
@@ -319,10 +556,11 @@ static void wander(EncountSystem *sys, FieldWild *wild, int px, int pz, BOOL qui
         dir = dir_toward(dx, dz);
         if (wild->temperament == SHY) dir = GetInverseDirection(dir);
     }
-    wild->dir = dir;
     wild->wait = ((quiet ? 95 : 35) + wild_random(80)) * pace / 2;
     if (wild->bold && reacting) wild->wait = 8 + wild_random(10);
     if (wild->backOff && reacting) wild->wait = 10 + wild_random(8);
+move:
+    wild->dir = dir;
     int x = wild->x + GetDirectionVectorCompX(dir), z = wild->z + GetDirectionVectorCompZ(dir);
     VecFx32 next;
     if ((!(wild->backOff && reacting) && distance(x - wild->homeX, z - wild->homeZ) > 4) ||
@@ -393,6 +631,25 @@ void PbW2_WildUpdate(Field *field) {
     BOOL night = feed->dayPeriod == DAY_PERIOD_NIGHT || feed->dayPeriod == DAY_PERIOD_MIDNIGHT;
     BOOL rain = feed->weatherId == WEATHER_RAIN || feed->weatherId == WEATHER_THUNDERSTORM ||
                 feed->weatherId == WEATHER_GUSTY_RAIN;
+    /* How much of the weather sends them under cover: 0 clear (or petals), 1 rain, light snow and diamond
+     * dust, 2 storms, blizzards and sandstorms. Black 2 and White 2 have all of these. */
+    unsigned shelter = 0;
+    switch (feed->weatherId) {
+    case WEATHER_RAIN:
+    case WEATHER_FLAKE:
+    case WEATHER_DIAMOND_DUST:
+        shelter = 1;
+        break;
+    case WEATHER_THUNDERSTORM:
+    case WEATHER_GUSTY_RAIN:
+    case WEATHER_BLIZZARD:
+    case WEATHER_SANDSTORM:
+    case WEATHER_SANDSTORM_2:
+        shelter = 2;
+        break;
+    default:
+        break;
+    }
     track_player(feed);
     if (s_callCool) --s_callCool;
     if (mode == 2 && s_townWait == 0) {
@@ -400,6 +657,7 @@ void PbW2_WildUpdate(Field *field) {
         s_townWait = 120;
     }
     if (s_townWait) --s_townWait;
+    ambient_spawn(sys, shelter);
     BOOL moving = s_stillFrames < 30;
     for (unsigned i = 0; i < WILD_COUNT; ++i) {
         FieldWild *wild = &s_wild[i];
@@ -430,7 +688,9 @@ void PbW2_WildUpdate(Field *field) {
                     notice(wild, feed, s_loud);
                 }
             } else if (!wild->noticed && range <= seeRange) {
-                notice(wild, feed, s_loud && range > 1);
+                BOOL startled = s_loud && range > 1;
+                notice(wild, feed, startled);
+                if (startled) wild_alarm(wild, i);
             } else if (wild->noticed && range > seeRange + 4) {
                 wild->noticed = FALSE;
                 wild->backOff = wild->bold = FALSE;
@@ -445,7 +705,7 @@ void PbW2_WildUpdate(Field *field) {
             /* Idle life: water ones jump now and then (Magikarp a lot), land
              * ones hop; unaware ones nearby call out now and then. */
             if (wild->habitat == ENCTYPE_SURF) {
-                if (wild_random(wild->species == SPECIES_MAGIKARP ? 90 : 300) == 0) start_hop(wild, 12);
+                if (wild_random((wild->species == SPECIES_MAGIKARP ? 90 : 300) / (rain ? 3 : 1)) == 0) start_hop(wild, 12);
             } else if (wild_random(600) == 0) {
                 start_hop(wild, 8);
             } else if (range <= 7 && !s_callCool && wild_random(1500) == 0 && !PokeVoice_IsPlayingAny()) {
@@ -456,12 +716,12 @@ void PbW2_WildUpdate(Field *field) {
         }
         if (wild->nap) continue;
         if (wild->wait) --wild->wait;
-        else if (range > 2 && (night || rain) && wild_random(5) == 0) {
+        else if (range > 2 && (night || shelter) && wild_random(shelter >= 2 ? 3 : 5) == 0) {
             wild->nap = 120 + wild_random(180);
             wild->noticed = FALSE;
             wild->bang = 0;
         }
-        else wander(sys, wild, feed->gridX, feed->gridZ, night || rain);
+        else wander(sys, wild, feed->gridX, feed->gridZ, night || shelter);
     }
 }
 
