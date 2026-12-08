@@ -2021,7 +2021,7 @@ static void Mystery_SetBlendAlphaMain(int eva, int evb) {
 }
 
 static void Mystery_SetBlendAlphaSub(int eva, int evb) {
-    *(vu16 *)REG_DB_BLDALPHA_ADDR = eva | (evb << 8);
+    reg_G2S_DB_BLDALPHA = eva | (evb << 8);
 }
 
 #pragma thumb reset

@@ -363,7 +363,7 @@ DowsingWork *Dowsing_Create(HeapID heapId, HeapID subscreenHeapId, FieldSubscree
 }
 
 void Dowsing_Free(DowsingWork *work) {
-    *(vu16 *)REG_DB_BLDCNT_ADDR = 0;
+    reg_G2S_DB_BLDCNT = 0;
     DowsingSearch_Free(work->search);
     Dowsing_FreeFade(work);
     GFL_TCBRemove(work->vblankTCB);
