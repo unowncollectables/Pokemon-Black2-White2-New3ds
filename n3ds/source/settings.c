@@ -260,6 +260,7 @@ static const RowDef s_systemRows[] = {
     { "C-Gear wireless", "cgear_radio", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "ON: the game sees wireless as allowed and the DS radio as there with nobody in range, so the C-Gear turns on and searches quietly instead of showing a wireless error. Playing with other 3DS consoles comes later. Never touches the save." },
     { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
+    { "60 fps battles (exp.)", "battle60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Battles run at the DS's full speed: the battle draws its 3D every second frame, like the field, so the rest keeps 60 a second. With the GPU compositor on DRAW a 3D picture halfway between fills the frames in between. Never touches the save." },
 #ifdef PBW2_GPU_GEOMETRY
     { "60 fps field (exp.)", "fps60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show a 3D picture halfway between each pair of field frames: smoother walking and camera. Needs the GPU compositor on DRAW. Rests by itself when the field runs slow." },
     { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
@@ -449,6 +450,7 @@ static void apply_display(void) {
     PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", true));
     PbW2_PicaSetUploadSplit(PbW2_ConfigGetBool("upload_split", true));
     PbW2_Fps60SetMode(PbW2_ConfigGetBool("fps60", false));
+    PbW2_Fps60SetBattle(PbW2_ConfigGetBool("battle60", false));
 #endif
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);

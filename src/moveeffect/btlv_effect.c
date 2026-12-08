@@ -5,6 +5,7 @@
 
 #include "moveeffect/btlv_effect.h"
 #ifdef PBW2_N3DS
+#include "battle60.h"
 #include "btl_prof.h"
 #include "log.h"
 #include <string.h>
@@ -476,6 +477,20 @@ void BtlvEffect_Main(void) {
         BTLPROF_MARK(BTLPROF_GAUGE);
         BtlvClact_Draw(sBtlvEffect->clact);
         BTLPROF_MARK(BTLPROF_CLACT);
+#ifdef PBW2_N3DS
+        /* 60 fps battles (setting battle60, n3ds/source/battle60.c):
+         * a tick without the 3D draw. The draws below change no game
+         * state; the particles still advance, as Particle_DrawAndUpdateAll
+         * would, and are drawn at the next 3D tick. No swap is requested,
+         * so the 3D layer keeps its last picture. */
+        if (PbW2_Battle60SkipDraw()) {
+            if (Particle_GetSystemCount() != 0) {
+                Particle_UpdateAll();
+            }
+            BTLPROF_MARK(BTLPROF_PARTICLES);
+            return;
+        }
+#endif
         BTLDRAW_BEGIN();
         GFL_G3DSysReset();
         GFL_G3DSysMtxViewFlush();

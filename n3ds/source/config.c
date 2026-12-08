@@ -47,6 +47,7 @@ static const struct {
     { "compose_split", 1 },
     { "gpu_fog", 1 },
     { "fps60", 0 },
+    { "battle60", 0 },
     { "battery_warn", 0 },
     { "gx_fast", 1 },
     { "g3_thread", 0 },
