@@ -275,6 +275,36 @@ static BOOL roll_wild(EncountSystem *sys, int habitat, PartyPkm *pkm) {
     return TRUE;
 }
 
+/* A second (sometimes a third) of the same species comes along on a free
+ * neighbouring tile and keeps near the first (SoulSilver3ds hooks 0218 and
+ * 0282). It copies the leader's Pokémon, so a touch battles that species. */
+static void spawn_companion(EncountSystem *sys, unsigned leaderSlot, int avoidX, int avoidZ) {
+    FieldWild *leader = &s_wild[leaderSlot];
+    int slot = free_slot();
+    if (slot < 0) return;
+    unsigned first = wild_random(4);
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned dir = (first + i) % 4;
+        int x = leader->x + GetDirectionVectorCompX(dir), z = leader->z + GetDirectionVectorCompZ(dir);
+        VecFx32 pos;
+        if ((x == avoidX && z == avoidZ) || !can_stand(sys, x, z, leader->to.y, leader->habitat, &pos)) continue;
+        BOOL grass = s_standGrass;
+        PartyPkm pkm = leader->pkm;
+        FieldWild head = *leader;
+        s_standGrass = grass;
+        FieldWild *mate = fill_slot((unsigned)slot, head.species, head.form, PokeParty_GetSex(&pkm), FALSE,
+                                    head.habitat, pos, (u8)wild_random(4));
+        if (!mate) return;
+        mate->pkm = pkm;
+        mate->level = head.level;
+        mate->battleFlags = head.battleFlags;
+        mate->nIndex = N_POKE_NONE;
+        mate->leader = (u8)(leaderSlot + 1);
+        Log_Line("WILD", "species=%u slot=%d travels with slot %u", head.species, slot + 1, leaderSlot + 1);
+        return;
+    }
+}
+
 /* SoulSilver3ds wild_vis spawning (hook 0110): every 1.5-2.5 s, while fewer
  * are out than the area can hold (about one per 20 encounter tiles in view),
  * one appears on a random grass or water tile 4-10 tiles from the player,
@@ -352,36 +382,6 @@ static void ambient_spawn(EncountSystem *sys, BOOL rain) {
             spawn_companion(sys, leaderSlot, px, pz);
             if (wild_random(3) == 0) spawn_companion(sys, leaderSlot, px, pz);
         }
-        return;
-    }
-}
-
-/* A second (sometimes a third) of the same species comes along on a free
- * neighbouring tile and keeps near the first (SoulSilver3ds hooks 0218 and
- * 0282). It copies the leader's Pokémon, so a touch battles that species. */
-static void spawn_companion(EncountSystem *sys, unsigned leaderSlot, int avoidX, int avoidZ) {
-    FieldWild *leader = &s_wild[leaderSlot];
-    int slot = free_slot();
-    if (slot < 0) return;
-    unsigned first = wild_random(4);
-    for (unsigned i = 0; i < 4; ++i) {
-        unsigned dir = (first + i) % 4;
-        int x = leader->x + GetDirectionVectorCompX(dir), z = leader->z + GetDirectionVectorCompZ(dir);
-        VecFx32 pos;
-        if ((x == avoidX && z == avoidZ) || !can_stand(sys, x, z, leader->to.y, leader->habitat, &pos)) continue;
-        BOOL grass = s_standGrass;
-        PartyPkm pkm = leader->pkm;
-        FieldWild head = *leader;
-        s_standGrass = grass;
-        FieldWild *mate = fill_slot((unsigned)slot, head.species, head.form, PokeParty_GetSex(&pkm), FALSE,
-                                    head.habitat, pos, (u8)wild_random(4));
-        if (!mate) return;
-        mate->pkm = pkm;
-        mate->level = head.level;
-        mate->battleFlags = head.battleFlags;
-        mate->nIndex = N_POKE_NONE;
-        mate->leader = (u8)(leaderSlot + 1);
-        Log_Line("WILD", "species=%u slot=%d travels with slot %u", head.species, slot + 1, leaderSlot + 1);
         return;
     }
 }
