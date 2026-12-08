@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* 60 fps field: in-between 3D pictures (setting fps60, SYSTEM tab,
- * default off).
+ * default off). 60 fps battles (setting battle60) use them too: with
+ * that on, a battle draws its 3D on every second tick
+ * (source/battle60.c), the same 30-a-second cadence as the field, and
+ * its frames get the same in-between pictures. The two settings are
+ * independent; each scene follows its own.
  *
  * The field ticks 30 times a second: each tick draws one 3D picture and
  * the LCD shows it for two refreshes. With this on, the first of the two
@@ -98,9 +102,12 @@ typedef struct {
 
 static RunTable s_tables[2];
 static RunTable *s_cur = &s_tables[0], *s_prev = &s_tables[1];
-static bool s_prevValid; /* s_prev is the previous GPU frame's, complete */
-static bool s_rec;       /* recording this frame (game thread / drained worker) */
-static int s_mode;       /* setting, written by the settings, read at frame ends */
+static bool s_prevValid;     /* s_prev is the previous GPU frame's, complete */
+static bool s_rec;           /* recording this frame (game thread / drained worker) */
+static int s_mode;           /* settings, MODE_* bits, written by the settings, read at frame ends */
+static int s_lastScene;      /* the scene of the last frame prepared with its setting on */
+static int s_seenScene = -1; /* the scene of the last frame prepared, -1 before the first */
+enum { MODE_FIELD = 1, MODE_BATTLE = 2, SCENE_FIELD = 1, SCENE_BATTLE = 2 };
 
 /* This frame's pairing, valid from Prepare to EndFrame. */
 static float s_k[RUNS][16];
@@ -132,7 +139,17 @@ static struct {
 static unsigned s_shown; /* present thread, atomic */
 
 void PbW2_Fps60SetMode(int mode) {
-    __atomic_store_n(&s_mode, mode ? 1 : 0, __ATOMIC_RELAXED);
+    if (mode)
+        __atomic_fetch_or(&s_mode, MODE_FIELD, __ATOMIC_RELAXED);
+    else
+        __atomic_fetch_and(&s_mode, ~MODE_FIELD, __ATOMIC_RELAXED);
+}
+
+void PbW2_Fps60SetBattle(int mode) {
+    if (mode)
+        __atomic_fetch_or(&s_mode, MODE_BATTLE, __ATOMIC_RELAXED);
+    else
+        __atomic_fetch_and(&s_mode, ~MODE_BATTLE, __ATOMIC_RELAXED);
 }
 
 bool PbW2_Fps60Recording(void) {
@@ -319,16 +336,17 @@ static void push_interval(float ms) {
             s_resting = true;
             s_restLeft = s_restLen;
             ++s_stats.rests;
-            Log_Line("FPS60", "rest: field slow (60 frames avg %.1f ms, %u over 36 ms); in-between pictures off for "
+            Log_Line("FPS60", "rest: %s slow (60 frames avg %.1f ms, %u over 36 ms); in-between pictures off for "
                               "%u frames",
-                     (double)avg, slow, s_restLeft);
+                     s_lastScene == SCENE_BATTLE ? "battle" : "field", (double)avg, slow, s_restLeft);
             s_restLen = s_restLen * 2 > REST_MAX ? REST_MAX : s_restLen * 2;
             ring_reset();
         }
     } else if (!s_restLeft && avg <= 34.0f && slow < 5) {
         s_resting = false;
         s_onRun = 0;
-        Log_Line("FPS60", "back on: field steady (60 frames avg %.1f ms, %u over 36 ms)", (double)avg, slow);
+        Log_Line("FPS60", "back on: %s steady (60 frames avg %.1f ms, %u over 36 ms)",
+                 s_lastScene == SCENE_BATTLE ? "battle" : "field", (double)avg, slow);
         ring_reset();
     }
 }
@@ -343,32 +361,45 @@ static void maybe_log(void) {
         Log_Line("FPS60",
                  "8 s: %u new 3D frames (avg %.1f ms, %u over 36 ms); in-between drawn %u, shown %u, dropped %u "
                  "(arena %u, no set %u), "
-                 "avg cost %u us; paired %u%% of vertices; skipped: not field %u, not GPU-composed %u, cadence %u, "
-                 "resting %u, pairing %u; %s (setting fps60, SYSTEM tab)",
+                 "avg cost %u us; paired %u%% of vertices; skipped: scene off %u, not GPU-composed %u, cadence %u, "
+                 "resting %u, pairing %u; %s, last scene %s (settings fps60 field, battle60 battle, SYSTEM tab)",
                  n, n ? s_stats.intervalSum / n : 0.0, s_stats.slow, s_stats.drawn, shown, s_stats.dropped + s_stats.noSet,
                  s_stats.dropped, s_stats.noSet,
                  s_stats.drawn ? (unsigned)(s_stats.midTicks / s_stats.drawn * 1000 / (uint64_t)TICKS_PER_MS) : 0,
                  s_stats.totalVerts ? (unsigned)((uint64_t)s_stats.pairedVerts * 100 / s_stats.totalVerts) : 0,
                  s_stats.skipScene, s_stats.skipGc, s_stats.skipInterval, s_stats.skipRest, s_stats.skipPair,
-                 s_resting ? "resting" : "on");
+                 s_resting ? "resting" : "on", s_lastScene == SCENE_BATTLE ? "battle" : "field");
     }
     uint64_t start = now;
     memset(&s_stats, 0, sizeof s_stats);
     s_stats.windowStart = start;
 }
 
-bool PbW2_Fps60Prepare(bool gc, bool field, unsigned width) {
+bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width) {
     s_prepared = false;
     uint64_t now = FPS60_TICK();
     float ms = s_lastNew ? (float)((double)(now - s_lastNew) / TICKS_PER_MS) : 0.0f;
     s_lastNew = now;
     unsigned reusedSince = s_reusedSince;
     s_reusedSince = 0;
-    if (!__atomic_load_n(&s_mode, __ATOMIC_RELAXED)) return false;
+    int mode = __atomic_load_n(&s_mode, __ATOMIC_RELAXED);
+    s_seenScene = scene;
+    if (!mode) return false;
     bool cadence = ms >= 24.0f && ms <= 45.0f;
-    if (!field) {
+    bool on = (scene == SCENE_FIELD && (mode & MODE_FIELD)) || (scene == SCENE_BATTLE && (mode & MODE_BATTLE));
+    if (!on) {
         ++s_stats.skipScene;
         return false;
+    }
+    /* A new scene: the step-down history and the previous frame's runs
+     * belong to the other one. */
+    if (scene != s_lastScene) {
+        s_lastScene = scene;
+        ring_reset();
+        s_resting = false;
+        s_restLen = REST_MIN;
+        s_prevValid = false;
+        ms = 0.0f;
     }
     /* A gap after reused (unchanged) frames is the scene standing still,
      * not the field running slow. */
@@ -454,7 +485,13 @@ void PbW2_Fps60EndFrame(bool gpu, bool reused) {
     s_prevValid = complete;
     s_prepared = false;
     if (reused) ++s_reusedSince;
-    s_rec = __atomic_load_n(&s_mode, __ATOMIC_RELAXED) != 0;
+    /* Record the next frame when its scene's setting is on: the scene
+     * of the frame just prepared (any, before the first). */
+    int mode = __atomic_load_n(&s_mode, __ATOMIC_RELAXED);
+    s_rec = s_seenScene == SCENE_FIELD    ? (mode & MODE_FIELD) != 0
+            : s_seenScene == SCENE_BATTLE ? (mode & MODE_BATTLE) != 0
+            : s_seenScene < 0             ? mode != 0
+                                          : false;
     if (!s_rec) {
         s_resting = false;
         s_restLen = REST_MIN;

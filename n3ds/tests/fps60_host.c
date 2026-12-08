@@ -143,6 +143,42 @@ int main(void) {
         PbW2_Fps60EndFrame(true, false);
     }
     if (any) { printf("FAIL 60-tick frames prepared\n"); ++fails; }
+    /* 60 fps battles (battle60) on, field fps60 off: battle frames
+     * (scene 2) at the 30-a-second cadence are prepared, field
+     * frames (scene 1) are not, and the first battle frame after the
+     * field is never paired with a field frame. */
+    PbW2_Fps60SetMode(0);
+    PbW2_Fps60SetBattle(1);
+    any = 0;
+    for (int f = 0; f < 6; ++f) {
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        s_tick += (uint64_t)(33.4 * 268111.856);
+        any |= PbW2_Fps60Prepare(true, 1, 320);
+        PbW2_Fps60EndFrame(true, false);
+    }
+    if (any) { printf("FAIL field frames prepared with only battle60 on\n"); ++fails; }
+    {
+        int first = -1, prepared = 0;
+        for (int f = 0; f < 6; ++f) {
+            for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+            s_tick += (uint64_t)(33.4 * 268111.856);
+            bool on = PbW2_Fps60Prepare(true, 2, 256);
+            if (f == 0) first = on;
+            prepared += on;
+            PbW2_Fps60EndFrame(true, false);
+        }
+        if (first) { printf("FAIL first battle frame paired with the field\n"); ++fails; }
+        if (prepared < 3) { printf("FAIL battle frames prepared %d of 6\n", prepared); ++fails; }
+    }
+    PbW2_Fps60SetBattle(0);
+    any = 0;
+    for (int f = 0; f < 4; ++f) {
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        s_tick += (uint64_t)(33.4 * 268111.856);
+        any |= PbW2_Fps60Prepare(true, 2, 256);
+        PbW2_Fps60EndFrame(true, false);
+    }
+    if (any) { printf("FAIL battle frames prepared with battle60 off\n"); ++fails; }
     printf(fails ? "%d failures\n" : "all passed\n", fails);
     return fails != 0;
 }

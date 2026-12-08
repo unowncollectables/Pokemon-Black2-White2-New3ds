@@ -22,6 +22,46 @@ Fix (n3ds/source/settings.c only): decode UTF-8 to Unicode, cache ASCII,
 the Latin-1 supplement (é, ñ, …) and a few extras (—, –, …, ♂, ♀) on
 the game thread, and wrap descriptions on whole characters.
 
+## 60 fps battles (claude/project-thread-m81w2z)
+
+The user asked for full 60 fps battles, "i did notice when i attack and a 3d
+move shows up it already jumps to 60". Finding: a battle is a 60-tick mode on
+the DS. The field turns on the game's 30 fps mode (`fieldmap.c`
+`GameData_Set30FPSMode(TRUE)`) and turns it off when it unloads; the battle
+proc (`BtlMain_ProcMain`, `BtlvCore_Update`, `BtlvEffect_Main`) then runs once
+per VBlank, logic and 3D draw together. On the 3DS one battle tick costs more
+than 16.7 ms (build 107 log, 2026-12-08: `[PERF] battle phases` 8.7-14.4 ms
+avg, `drawstage` 5.3-12.4 ms of it; `GX swaps` 23-30 fps, 120 battle frames per
+~4 s), so the battle misses every other VBlank and plays at about 25-30 ticks
+a second, slower than a DS. The jump to 60 during some moves is the port
+keeping up for a moment, not a mode the game switches to. In-between pictures
+alone would only smooth a battle that still plays at half speed.
+
+Setting `battle60` (SYSTEM "60 fps battles (exp.)", default **off**, live):
+- `n3ds/source/battle60.c`: `PbW2_Battle60SkipDraw`, called once per battle
+  tick from `BtlvEffect_Main` after the 2D sprites. With the setting on, every
+  second tick skips the 3D draw (stage, field, Pokémon, particle draw) and the
+  swap request; the particles still update (`Particle_UpdateAll`, the update
+  half of `Particle_DrawAndUpdateAll`). Logic, effect script, sprite
+  animation, palette fades, gauges and 2D run every tick. The draw calls change
+  no game state (checked: `BtlvStage_Draw`, `BtlvField_Draw`, `MCSSSys_Draw`
+  read state only; nothing else in battle issues 3D commands), so battle logic,
+  RNG, link battles, recordings and saves are as before. `[BTL60]` every 8 s:
+  battle ticks/s (target 60), 3D draws/s, ticks over 20 ms.
+- `fps60.c`: settings are now bits (field `fps60`, battle `battle60`);
+  `PbW2_Fps60Prepare` takes the frame's scene (`PBW2_G3_SCENE_*`), so battle
+  frames at the 30-a-second 3D cadence get the same in-between picture where
+  the GPU compositor carries them. A scene change drops the step-down history
+  and the previous frame's runs. Vertices are recorded only for a scene whose
+  setting is on. `[FPS60]` names the last scene.
+- Host test `n3ds/tests/fps60_host.c` adds battle-scene cases; passes.
+
+Unknowns for the hardware log: whether a draw tick (logic + 3D draw) plus the
+previous frame's render fits one refresh (`[BTL60]` ticks/s says); how often
+battle frames are GPU-composed (`[FPS60] not GPU-composed`); pairing of the
+Pokémon sprite quads and particles (wrong pairs show for one refresh). The
+2D layers of the in-between refresh are the draw tick's (as in the field).
+
 ## Overworld Pokémon spawn on their own (claude/project-thread-ps6j40)
 
 The user said the wild Pokémon "dont pop up unless im in the grass moving and
