@@ -497,7 +497,7 @@ static void notice(FieldWild *wild, const PbW2FollowerFeed *feed, BOOL startled)
 }
 
 /* One bolting from a fast approach: the others close by see it and look up (0282). */
-static void alarm(const FieldWild *source, unsigned self) {
+static void wild_alarm(const FieldWild *source, unsigned self) {
     for (unsigned j = 0; j < WILD_COUNT; ++j) {
         FieldWild *other = &s_wild[j];
         if (j == self || !other->species || other->resident || other->noticed || other->nap) continue;
@@ -670,7 +670,7 @@ void PbW2_WildUpdate(Field *field) {
             } else if (!wild->noticed && range <= seeRange) {
                 BOOL startled = s_loud && range > 1;
                 notice(wild, feed, startled);
-                if (startled) alarm(wild, i);
+                if (startled) wild_alarm(wild, i);
             } else if (wild->noticed && range > seeRange + 4) {
                 wild->noticed = FALSE;
                 wild->backOff = wild->bold = FALSE;
