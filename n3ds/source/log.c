@@ -362,8 +362,9 @@ static bool keep_line(enum LogLevel level, const char *tag) {
     }
     /* Quiet mode: errors, boot/exit markers, the PERF summaries and
      * the Build 13 battle-state probe lines, and the (rate-limited)
-     * 3D slider transitions. */
-    return !strcmp(tag, "PERF") || !strcmp(tag, "3DS") || !strcmp(tag, "BTL") || !strcmp(tag, "STEREO");
+     * 3D slider transitions, and the Overworld Pokemon (WILD) lines. */
+    return !strcmp(tag, "PERF") || !strcmp(tag, "3DS") || !strcmp(tag, "BTL") || !strcmp(tag, "STEREO") ||
+           !strcmp(tag, "WILD");
 }
 
 void Log_Line(const char *tag, const char *fmt, ...) {
