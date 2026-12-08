@@ -22,6 +22,38 @@ Fix (n3ds/source/settings.c only): decode UTF-8 to Unicode, cache ASCII,
 the Latin-1 supplement (é, ñ, …) and a few extras (—, –, …, ♂, ♀) on
 the game thread, and wrap descriptions on whole characters.
 
+## Overworld Pokémon spawn on their own (claude/project-thread-ps6j40)
+
+The user said the wild Pokémon "dont pop up unless im in the grass moving and
+not just spawning like soulsilver does", and "i want it the same as my
+soulsilver port". Before this change, a wild Pokémon only reached the map
+when a step in the grass rolled the game's own encounter
+(`PbW2_WildPlaceEncounter`). `ambient_spawn` in n3ds/source/field_wild.c now
+works like SoulSilver's hook 0110:
+
+- When it runs: every 90-150 frames, and 60 frames after a map change.
+  `wild_vis` must be WILD or WILD + TOWNS, and the zone's encounters must be
+  active. It does not run during a pair walk.
+- How many: 1 + (grass, dark-grass and water tiles in the 17x13 view) / 20,
+  with a cap of 5. One of the 6 slots stays free for a step encounter.
+  SoulSilver uses the same formula.
+- Where: a random tile within ±8 x ±6 of the player, 4-10 tiles away.
+  `can_stand` must pass: same zone, no NPC, no warp, no other wild one, and
+  within 8 units of the player's height.
+- Which Pokémon: the zone's own table for that tile type (grass, dark grass or
+  surf), rolled by the game's `FieldEncount_GenWilds` and
+  `FieldEncount_CreateWildPkm`. Slot rates, season, swarms, Repel, lead
+  abilities and the Shiny Charm all apply. If that species is already out, it
+  re-rolls up to 4 times. These rolls draw the game's RNG (GFL_RandomLC/Alt),
+  the same draws a grass step makes. The rest of this file does not touch the
+  game's RNG.
+- After it spawns: walking into it starts its battle, and a dark-grass one
+  keeps the dark-grass flag. Walking 12+ tiles away lets it go.
+- Steps in the grass: they still roll the normal encounters, and those still
+  show up on the map.
+
+Roamers, N's Pokémon and fishing never come from the ambient spawner.
+
 ## Overworld Pokémon closer to SoulSilver (grok/follower-ss)
 
 The user: the overworld Pokémon "are not quite as matching soulsilver as i would

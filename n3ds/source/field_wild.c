@@ -10,6 +10,7 @@
 #include "constants/zones.h"
 #include "field/actor/field_actor.h"
 #include "field/encounter/enc_pokeset.h"
+#include "field/encounter/encounter.h"
 #include "field/encounter/event_wild_battle.h"
 #include "field/event/event_battle.h"
 #include "field/event/event_data.h"
@@ -20,6 +21,7 @@
 #include "field/map/zone.h"
 #include "field/player/field_player.h"
 #include "field/player/player_state.h"
+#include "field/weather/field_environment.h"
 #include "follower.h"
 #include "g3_raster.h"
 #include "gfl/sound.h"
@@ -60,7 +62,7 @@ static FieldWild s_wild[WILD_COUNT];
 static Field *s_field;
 static u16 s_zone;
 static u32 s_random = 1;
-static unsigned s_townWait;
+static unsigned s_townWait, s_spawnWait;
 static BOOL s_draw, s_noticed;
 /* How the player is moving, read from the published position (walk, run or
  * bike, standing still). Running is noticed from further away. */
@@ -85,6 +87,7 @@ void PbW2_WildClear(void) {
     memset(s_wild, 0, sizeof s_wild);
     s_field = NULL;
     s_townWait = 0;
+    s_spawnWait = 60; /* the first one shows up a second after a map change */
     s_draw = s_noticed = FALSE;
     s_stillFrames = 0;
     s_fastFrames = 99;
@@ -166,10 +169,43 @@ static void wild_why(const char *fmt, ...) {
     Log_Line("WILD", "not placed: %s", text);
 }
 
+static int free_slot(void) {
+    for (unsigned slot = 0; slot < WILD_COUNT; ++slot) {
+        if (!s_wild[slot].species) return (int)slot;
+    }
+    return -1;
+}
+
+/* Put a wild one in a free slot at pos (can_stand has checked the tile and
+ * set s_standGrass). NULL when the species has no field sprite. */
+static FieldWild *fill_slot(unsigned slot, u16 species, u8 form, u8 sex, BOOL shiny, int habitat, VecFx32 pos,
+                            u8 dir) {
+    unsigned side = PbW2_LoadFieldSprite(slot + 1, species, form, sex, shiny);
+    if (!side) {
+        wild_why("species=%u form=%u has no field sprite", species, form);
+        return NULL;
+    }
+    FieldWild *wild = &s_wild[slot];
+    *wild = (FieldWild){ .species = species, .form = form, .side = side, .dir = dir,
+        .habitat = habitat, .resident = habitat == ENCTYPE_NONE, .from = pos, .to = pos,
+        .step = STEP_FRAMES, .wait = 45 + wild_random(60), .temperament = wild_random(3),
+        .quirk = wild_random(4), .grass = s_standGrass, .shiny = shiny };
+    if (shiny) {
+        /* A shiny pops in with a hop and a "!" and its sparkle; the
+         * follower hops with joy (SoulSilver3ds wild_vis_shiny cue). */
+        wild->hop = wild->hopLen = 12;
+        wild->bang = BANG_FRAMES * 2;
+        PbW2_FollowerCheer();
+    }
+    wild->homeX = wild->x = tile_index(pos.x);
+    wild->homeZ = wild->z = tile_index(pos.z);
+    Log_Line("WILD", "zone=%u species=%u slot=%u tile=(%d,%d) habitat=%d", s_zone, species, slot + 1, wild->x, wild->z, habitat);
+    return wild;
+}
+
 static FieldWild *place(EncountSystem *sys, u16 species, u8 form, u8 sex, BOOL shiny, int habitat) {
-    unsigned slot = 0;
-    while (slot < WILD_COUNT && s_wild[slot].species) ++slot;
-    if (slot == WILD_COUNT) {
+    int slot = free_slot();
+    if (slot < 0) {
         wild_why("all %d slots are in use", WILD_COUNT);
         return NULL;
     }
@@ -182,34 +218,122 @@ static FieldWild *place(EncountSystem *sys, u16 species, u8 form, u8 sex, BOOL s
         int dx = GetDirectionVectorCompX(dir), dz = GetDirectionVectorCompZ(dir);
         VecFx32 next, pos;
         if (!can_stand(sys, px + dx, pz + dz, GetActorPosY(player), habitat, &pos)) continue;
+        BOOL grass = s_standGrass;
         for (unsigned n = 2; n <= 3; ++n) {
             if (!can_stand(sys, px + (int)n * dx, pz + (int)n * dz, pos.y, habitat, &next)) break;
             pos = next;
+            grass = s_standGrass;
         }
-        unsigned side = PbW2_LoadFieldSprite(slot + 1, species, form, sex, shiny);
-        if (!side) {
-            wild_why("species=%u form=%u has no field sprite; the battle starts instead", species, form);
-            return NULL;
-        }
-        FieldWild *wild = &s_wild[slot];
-        *wild = (FieldWild){ .species = species, .form = form, .side = side, .dir = GetInverseDirection(dir),
-            .habitat = habitat, .resident = habitat == ENCTYPE_NONE, .from = pos, .to = pos,
-            .step = STEP_FRAMES, .wait = 45 + wild_random(60), .temperament = wild_random(3),
-            .quirk = wild_random(4), .grass = s_standGrass, .shiny = shiny };
-        if (shiny) {
-            /* A shiny pops in with a hop and a "!" and its sparkle; the
-             * follower hops with joy (SoulSilver3ds wild_vis_shiny cue). */
-            wild->hop = wild->hopLen = 12;
-            wild->bang = BANG_FRAMES * 2;
-            PbW2_FollowerCheer();
-        }
-        wild->homeX = wild->x = tile_index(pos.x);
-        wild->homeZ = wild->z = tile_index(pos.z);
-        Log_Line("WILD", "zone=%u species=%u slot=%u tile=(%d,%d) habitat=%d", s_zone, species, slot + 1, wild->x, wild->z, habitat);
-        return wild;
+        s_standGrass = grass;
+        return fill_slot((unsigned)slot, species, form, sex, shiny, habitat, pos, GetInverseDirection(dir));
     }
     wild_why("species=%u habitat=%d: no free matching tile next to the player; the battle starts instead", species, habitat);
     return NULL;
+}
+
+/* Which encounter table a tile walks into: grass, dark grass or water, as
+ * the game's own FieldEncount_DecideTypeByTerrain decides it. */
+static int tile_habitat(EncountSystem *sys, FieldActor *player, int x, int z, fx32 height) {
+    VecFx32 pos;
+    ConvGXZToVector(x, z, &pos);
+    pos.y = height;
+    if (FieldG3DMapper_IsPosOutOfBounds(Field_GetG3DMapper(sys->field), &pos)) return ENCTYPE_NONE;
+    MapTerrainBuf terrain;
+    if (!GetTerrainAtPosByActor(player, &pos, &terrain)) return ENCTYPE_NONE;
+    u32 tile = terrain.tileType;
+    if (!MapTile_IsValid(tile) || MapTile_BlocksCollision(tile)) return ENCTYPE_NONE;
+    u32 flags = GetTileFlags(tile);
+    if (!(flags & TILE_FLAG_ENCOUNT)) return ENCTYPE_NONE;
+    if (flags & TILE_FLAG_WATER) return ENCTYPE_SURF;
+    return MapTile_IsTallGrassDoubleBtl(GetTileClass(tile)) ? ENCTYPE_GRASS_RARE : ENCTYPE_GRASS;
+}
+
+/* One Pokémon from this zone's own table for that kind of tile: the game's
+ * slot rates, time of day, season, swarms, Repel, the lead's ability and the
+ * Shiny Charm, exactly as a step in the grass would roll it. */
+static BOOL roll_wild(EncountSystem *sys, int habitat, PartyPkm *pkm) {
+    if (habitat >= ENCTYPE_MAX || sys->encData->userData[habitat] == 0) return FALSE;
+    EncountManager manager;
+    CreateEncountManager(&manager, sys->gameData, habitat, ENCOUNT_MODE_NORMAL,
+                         FieldWeather_GetWeatherId(Field_GetWeatherSystem(sys->field)));
+    manager.doubleBattle = FALSE;
+    manager.pokeCount = 1;
+    WildPkmParam params[2];
+    memset(params, 0, sizeof params);
+    if (FieldEncount_GenWilds(sys->encData, &manager, Field_GetPlayerStateZoneID(sys->field), params) == 0) return FALSE;
+    FieldEncount_CreateWildPkm(pkm, &manager, &params[0]);
+    return TRUE;
+}
+
+/* SoulSilver3ds wild_vis spawning (hook 0110): every 1.5-2.5 s, while fewer
+ * are out than the area can hold (about one per 20 encounter tiles in view),
+ * one appears on a random grass or water tile 4-10 tiles from the player,
+ * whether the player is walking, standing still or riding. Walking into it
+ * starts its battle; walking 12+ tiles away lets it go. Steps in the grass
+ * still roll the game's own encounters, which also appear on the map. */
+enum { SPAWN_RANGE_X = 8, SPAWN_RANGE_Z = 6, SPAWN_MIN = 4, SPAWN_MAX = 10 };
+
+static void ambient_spawn(EncountSystem *sys) {
+    if (s_spawnWait) {
+        --s_spawnWait;
+        return;
+    }
+    s_spawnWait = 90 + wild_random(60);
+    if (!EncSys_IsActive(sys, 1) || GameData_CheckPairFlag(sys->gameData)) return;
+    FieldActor *player = FieldPlayer_GetActor(Field_GetPlayer(sys->field));
+    if (!player) return;
+    int slot = free_slot();
+    if (slot < 0) return;
+    unsigned out = 0;
+    for (unsigned i = 0; i < WILD_COUNT; ++i) out += s_wild[i].species && !s_wild[i].resident;
+    if (out >= WILD_COUNT - 1) return;
+    int px = GetGPosX(player), pz = GetGPosZ(player);
+    fx32 height = GetActorPosY(player);
+    unsigned tiles = 0;
+    for (int dz = -SPAWN_RANGE_Z; dz <= SPAWN_RANGE_Z; ++dz) {
+        for (int dx = -SPAWN_RANGE_X; dx <= SPAWN_RANGE_X; ++dx) {
+            tiles += tile_habitat(sys, player, px + dx, pz + dz, height) != ENCTYPE_NONE;
+        }
+    }
+    /* One slot stays free for an encounter rolled by a step in the grass. */
+    unsigned cap = 1 + tiles / 20;
+    if (cap > WILD_COUNT - 1) cap = WILD_COUNT - 1;
+    if (tiles == 0 || out >= cap) return;
+    for (unsigned tries = 0; tries < 8; ++tries) {
+        int tx = px + (int)wild_random(2 * SPAWN_RANGE_X + 1) - SPAWN_RANGE_X;
+        int tz = pz + (int)wild_random(2 * SPAWN_RANGE_Z + 1) - SPAWN_RANGE_Z;
+        int d = distance(tx - px, tz - pz);
+        if (d < SPAWN_MIN || d > SPAWN_MAX) continue;
+        int habitat = tile_habitat(sys, player, tx, tz, height);
+        if (habitat == ENCTYPE_NONE || sys->encData->userData[habitat] == 0) continue;
+        VecFx32 pos;
+        if (!can_stand(sys, tx, tz, height, habitat, &pos)) continue;
+        BOOL grass = s_standGrass;
+        /* Variety: roll again (up to 4 times) when that species is already out. */
+        PartyPkm pkm;
+        u16 species = 0;
+        for (unsigned roll = 0; roll < 4; ++roll) {
+            if (!roll_wild(sys, habitat, &pkm)) {
+                species = 0;
+                break;
+            }
+            species = PokeParty_GetParam(&pkm, PKM_PARAM_SPECIES, NULL);
+            BOOL dup = FALSE;
+            for (unsigned i = 0; i < WILD_COUNT; ++i) dup |= s_wild[i].species == species;
+            if (!dup) break;
+        }
+        if (!species) return; /* Repel, or no table for this tile */
+        s_standGrass = grass;
+        u8 form = PokeParty_GetParam(&pkm, PKM_PARAM_FORM, NULL);
+        FieldWild *wild = fill_slot((unsigned)slot, species, form, PokeParty_GetSex(&pkm), PokeParty_IsRare(&pkm),
+                                    habitat, pos, (u8)wild_random(4));
+        if (!wild) return;
+        wild->pkm = pkm;
+        wild->level = (u8)PokeParty_GetParam(&pkm, PKM_PARAM_LEVEL, NULL);
+        wild->battleFlags = habitat == ENCTYPE_GRASS_RARE ? BTL_SETUP_FLAG_DARK_GRASS : 0;
+        wild->nIndex = N_POKE_NONE;
+        return;
+    }
 }
 
 BOOL PbW2_WildPlaceEncounter(EncountSystem *sys, BtlSetup *setup, int encType, u8 nIndex) {
@@ -431,6 +555,7 @@ void PbW2_WildUpdate(Field *field) {
         s_townWait = 120;
     }
     if (s_townWait) --s_townWait;
+    ambient_spawn(sys);
     BOOL moving = s_stillFrames < 30;
     for (unsigned i = 0; i < WILD_COUNT; ++i) {
         FieldWild *wild = &s_wild[i];
