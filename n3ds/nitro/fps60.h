@@ -2,17 +2,21 @@
 #pragma once
 
 /* 60 fps field (setting fps60, SYSTEM tab, default off): an in-between
- * 3D picture halfway between each pair of field ticks. fps60.c has the
- * design; g3_raster.c records and draws, g3_pica.c composes and hands
- * the picture to the present. The game itself is untouched. */
+ * 3D picture halfway between each pair of field ticks. 60 fps battles
+ * (setting battle60) use the same pictures between the battle's 3D
+ * ticks. fps60.c has the design; g3_raster.c records and draws,
+ * g3_pica.c composes and hands the picture to the present. The game
+ * itself is untouched. */
 
 #include <stdbool.h>
 #include <stdint.h>
 
 enum { FPS60_NO_RUN = 0xffff };
 
-/* Settings (any thread): 0 off, 1 on. */
+/* Settings (any thread): 0 off, 1 on. Field frames (fps60). */
 void PbW2_Fps60SetMode(int mode);
+/* Settings (any thread): 0 off, 1 on. Battle frames (battle60). */
+void PbW2_Fps60SetBattle(int mode);
 
 /* Game thread (or the 3D worker, which the game thread drains before
  * every publish): true while vertices are being recorded. */
@@ -26,10 +30,11 @@ uint16_t PbW2_Fps60Run(const void *clipFx, uint32_t viewport, const int16_t xyz[
 
 /* Game thread, once per new (not reused) GPU frame, before its render:
  * gc says the frame can be GPU-composed (flat, native wide, last frame
- * composed on the GPU), field that it is a field frame, width the 3D
- * width (256 or 320). Pairs this frame's runs with the previous
- * frame's and returns true when the in-between picture is drawn. */
-bool PbW2_Fps60Prepare(bool gc, bool field, unsigned width);
+ * composed on the GPU), scene is the frame's PBW2_G3_SCENE_* (1 field,
+ * 2 battle), width the 3D width (256 or 320). Pairs this frame's runs
+ * with the previous frame's and returns true when the in-between
+ * picture is drawn. */
+bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width);
 
 /* The in-between position of one screen-space vertex of the frame just
  * prepared: v = {x, y, z, 1/w, s, t, r, g, b} as the rasterizer keeps

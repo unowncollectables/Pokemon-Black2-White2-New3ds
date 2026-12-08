@@ -2475,11 +2475,12 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
         if (trace) Log_Line("GPU", "scene frame %u: reuses previous 3D output", s_sceneSwaps + 1);
         return true;
     }
-    /* 60 fps field (fps60.c): a new field frame that the GPU compositor
-     * can carry gets an in-between picture before it. */
+    /* 60 fps field and battles (fps60.c): a new field or battle frame
+     * that the GPU compositor can carry gets an in-between picture
+     * before it, when its scene's setting is on. */
     s_fps60Frame = PbW2_Fps60Prepare(s_nativeFrame && !s_frameStereoActive && !s_frameCapture &&
                                          __atomic_load_n(&s_publishedGc, __ATOMIC_RELAXED),
-                                     s_frameScene == PBW2_G3_SCENE_FIELD, s_width);
+                                     s_frameScene, s_width);
 
     bool wBuffer = (swapFlags & (GX_BUFFERMODE_W << 1)) != 0;
     /* The swap chose W after start_frame saw Z: fog by depth units the
