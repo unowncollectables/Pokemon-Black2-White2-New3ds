@@ -83,6 +83,15 @@ static int wild_mode(void) {
     return mode == 1 || mode == 2 ? mode : 0;
 }
 
+/* SoulSilver3ds wild_vis_count. 0 = AUTO (by the area, up to 5), 1..5 = at
+ * most that many from the ambient spawner. (SoulSilver's "only visible
+ * battle" is not ported: this repo's must-not-copy list has no encounter
+ * removal.) */
+static unsigned wild_count_cfg(void) {
+    int count = PbW2_ConfigGetInt("wild_vis_count", 0);
+    return count >= 1 && count <= 5 ? (unsigned)count : 0;
+}
+
 void PbW2_WildClear(void) {
     memset(s_wild, 0, sizeof s_wild);
     s_field = NULL;
@@ -273,7 +282,7 @@ static BOOL roll_wild(EncountSystem *sys, int habitat, PartyPkm *pkm) {
  * still roll the game's own encounters, which also appear on the map. */
 enum { SPAWN_RANGE_X = 8, SPAWN_RANGE_Z = 6, SPAWN_MIN = 4, SPAWN_MAX = 10 };
 
-static void ambient_spawn(EncountSystem *sys) {
+static void ambient_spawn(EncountSystem *sys, BOOL rain) {
     if (s_spawnWait) {
         --s_spawnWait;
         return;
@@ -296,8 +305,12 @@ static void ambient_spawn(EncountSystem *sys) {
         }
     }
     /* One slot stays free for an encounter rolled by a step in the grass. */
+    unsigned most = WILD_COUNT - 1, chosen = wild_count_cfg();
+    if (chosen && chosen < most) most = chosen;
     unsigned cap = 1 + tiles / 20;
-    if (cap > WILD_COUNT - 1) cap = WILD_COUNT - 1;
+    if (cap > most) cap = most;
+    /* In the rain most of them take shelter (SoulSilver3ds 0218). */
+    if (rain) cap = (cap + 1) / 2;
     if (tiles == 0 || out >= cap) return;
     for (unsigned tries = 0; tries < 8; ++tries) {
         int tx = px + (int)wild_random(2 * SPAWN_RANGE_X + 1) - SPAWN_RANGE_X;
@@ -555,7 +568,7 @@ void PbW2_WildUpdate(Field *field) {
         s_townWait = 120;
     }
     if (s_townWait) --s_townWait;
-    ambient_spawn(sys);
+    ambient_spawn(sys, rain);
     BOOL moving = s_stillFrames < 30;
     for (unsigned i = 0; i < WILD_COUNT; ++i) {
         FieldWild *wild = &s_wild[i];
