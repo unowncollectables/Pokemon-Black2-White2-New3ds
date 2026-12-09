@@ -253,10 +253,11 @@ This builds the 3DS program only; it doesn't read or need a game file.
 ```sh
 export DEVKITPRO=/opt/devkitpro
 export DEVKITARM=$DEVKITPRO/devkitARM
-bash scripts/n3ds_build.sh
+PBW2_LINK_GAME=1 bash scripts/n3ds_build.sh
 ```
 
-That writes `n3ds/build/b2/black2_3ds.3dsx` and `n3ds/build/w2/white2_3ds.3dsx`
+`PBW2_LINK_GAME=1` links the whole game; without it the script builds only
+the platform shell. That writes `n3ds/build/b2/black2_3ds.3dsx` and `n3ds/build/w2/white2_3ds.3dsx`
 (and their `.elf` files). Build from a full git clone so the build number is
 right. [docs/BUILDING.md](docs/BUILDING.md) has the details.
 
