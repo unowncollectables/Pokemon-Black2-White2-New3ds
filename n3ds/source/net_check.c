@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Online check (setting net_check, SYSTEM tab, default OFF).
+/* Online check (setting net_check, SYSTEM tab, default on).
  *
  * Wireless stage W1 (docs/WIRELESS.md). Before any of the game's own
  * Wi-Fi code is pointed at the 3DS's network, this answers the
@@ -262,7 +262,7 @@ static void NetCheck_Thread(void *arg) {
 }
 
 void NetCheck_Start(void) {
-    if (!PbW2_ConfigGetBool("net_check", false))
+    if (!PbW2_ConfigGetBool("net_check", true))
         return;
     /* Config is read here, on the main thread, never from the worker. */
     char dnsText[32];

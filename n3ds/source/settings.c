@@ -212,8 +212,8 @@ static const RowDef s_battleRows[] = {
 };
 static const RowDef s_playRows[] = {
     /* Followers Stage 1: PLAY row #1 per the rehousing map
-     * (menu-parity.md SS4.1). Config key `follower`, default OFF
-     * (repo rule: new features ship off). The follower itself lives
+     * (menu-parity.md SS4.1). Config key `follower`, default on
+     * (the owner's proven setup, 2026-12-09). The follower itself lives
      * in n3ds/source/follower.c and reads the key through the
      * config store, so stored == applied with no extra wiring. */
     { "Following Pokémon", "follower", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Walk with the lead Pokémon following behind you." },
@@ -311,7 +311,7 @@ static int s_stage[TAB_COUNT][MAX_ROWS];
 static int s_openVal[TAB_COUNT][MAX_ROWS];
 
 static int scale_value(void) {
-    if (PbW2_ConfigGetBool("lcd_fit", false)) return 1;
+    if (PbW2_ConfigGetBool("lcd_fit", true)) return 1;
     if (PbW2_ConfigGetBool("top_fit", false)) return 2;
     return 0;
 }
@@ -418,7 +418,7 @@ static void derive_display(void) {
 }
 
 static void apply_display(void) {
-    Input_SetModes(PbW2_ConfigGetInt("zlzr_mode", 0), PbW2_ConfigGetInt("cstick_mode", 0));
+    Input_SetModes(PbW2_ConfigGetInt("zlzr_mode", 0), PbW2_ConfigGetInt("cstick_mode", 1));
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_G3SetWide((s_display & DISPLAY_WIDE_FIELD) != 0);
     PbW2_PicaSetOptions((s_display & DISPLAY_PICA_GEOMETRY) != 0,
@@ -438,18 +438,18 @@ static void apply_display(void) {
     PbW2_G3RasterSetTexStateCache(false);
     PbW2_G3RasterSetGpuFog(PbW2_ConfigGetBool("gpu_fog", true));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
-    PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 0));
+    PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 2));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 2));
     PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", true));
-    PbW2_GpuComposeSetBright(PbW2_ConfigGetBool("gpu_compose_bright", false));
+    PbW2_GpuComposeSetBright(PbW2_ConfigGetBool("gpu_compose_bright", true));
     PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", true));
     Audio_SetDspLimiter(PbW2_ConfigGetBool("audio_dsp_limiter", false));
-    WaveOut_SetLoudness(PbW2_ConfigGetInt("audio_loudness", 0));
-    SeqPlayer_SetDsVoices(PbW2_ConfigGetBool("audio_ds_voices", false));
+    WaveOut_SetLoudness(PbW2_ConfigGetInt("audio_loudness", 1));
+    SeqPlayer_SetDsVoices(PbW2_ConfigGetBool("audio_ds_voices", true));
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", true));
     PbW2_PicaSetUploadSplit(PbW2_ConfigGetBool("upload_split", true));
-    PbW2_Fps60SetMode(PbW2_ConfigGetBool("fps60", false));
+    PbW2_Fps60SetMode(PbW2_ConfigGetBool("fps60", true));
     PbW2_Fps60SetBattle(PbW2_ConfigGetBool("battle60", false));
 #endif
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
@@ -585,9 +585,9 @@ void Settings_Init(const char *dir) {
      * SS2.3): the toggle takes effect at launch, so the boot line is
      * what tells a run log which world it is in. */
     Log_Line("FS", "zone prefetch: %s (setting zone_prefetch, SYSTEM tab)",
-             PbW2_ConfigGetBool("zone_prefetch", false) ? "on" : "off");
+             PbW2_ConfigGetBool("zone_prefetch", true) ? "on" : "off");
     Log_Line("FS", "boot prefetch: %s at boot (setting boot_prefetch, SYSTEM tab; needs zone_prefetch)",
-             PbW2_ConfigGetBool("boot_prefetch", false) ? "on" : "off");
+             PbW2_ConfigGetBool("boot_prefetch", true) ? "on" : "off");
 #ifdef PBW2_GPU_GEOMETRY
     Log_Line("PRES", "gpu present: %s at boot (setting gpu_present, SYSTEM tab)",
              PbW2_ConfigGetBool("gpu_present", false) ? "on" : "off");

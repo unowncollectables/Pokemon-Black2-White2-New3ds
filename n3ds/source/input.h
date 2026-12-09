@@ -9,7 +9,7 @@ bool Input_Init(void);
 void Input_Exit(void);
 void Input_Scan(void);
 uint32_t Input_GameHeld(void);
-/* Optional button modes (PLAY tab, both default OFF). They only rename
+/* Optional button modes (PLAY tab; zlzr default off, cstick default D-pad). They only rename
  * buttons the player is pressing; nothing is pressed for them.
  * zlzr: 0 off, 1 ZL/ZR act as L/R, 2 ZL acts as B (hold to run) and ZR
  * as Y (registered item). cstick: 0 off, 1 the C-stick acts as the

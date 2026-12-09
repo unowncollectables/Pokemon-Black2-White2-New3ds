@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* 60 fps field: in-between 3D pictures (setting fps60, SYSTEM tab,
- * default off). 60 fps battles (setting battle60) use them too: with
+ * default on). 60 fps battles (setting battle60) use them too: with
  * that on, a battle draws its 3D on every second tick
  * (source/battle60.c), the same 30-a-second cadence as the field, and
  * its frames get the same in-between pictures. The two settings are

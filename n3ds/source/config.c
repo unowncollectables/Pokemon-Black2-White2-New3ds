@@ -15,14 +15,20 @@
  * on too: the owner runs both on hardware (build 47 logs). So do the
  * GPU compositor on DRAW with windows, the split readback and async
  * readback: the owner's build-47 config.txt, played on hardware every
- * day since. A key already in config.txt keeps its value; a key never
- * written takes the new default. */
+ * day since. Since 2026-12-09 the table also ships the rest of the
+ * owner's everyday config.txt, for the public release: fit to the
+ * LCD with sharp scaling, stereo parallax, the GPU compositor's 3D
+ * and effects paths, the 3D worker thread, 60 fps field, the CPU
+ * mixer with the original sound driver, following and overworld
+ * Pokemon, the hunt counter, zone and boot prefetch, and the online
+ * check. 60 fps battles stay off. A key already in config.txt keeps
+ * its value; a key never written takes the new default. */
 static const struct {
     const char *key;
     int value;
 } kCfgDefaults[] = {
-    { "lcd_fit", 0 },      { "top_fit", 0 },   { "sharp_pixels", 0 },
-    { "gpu_geometry", 1 }, { "gpu_no_edges", 0 }, { "wide_field", 1 },
+    { "lcd_fit", 1 },      { "top_fit", 0 },   { "sharp_pixels", 1 },
+    { "gpu_geometry", 1 }, { "gpu_no_edges", 1 }, { "wide_field", 1 },
     { "gpu_async", 1 },
     { "sharp_text", 1 },
     { "present_tiled", 1 },
@@ -30,29 +36,29 @@ static const struct {
     { "gpu_compose", 2 },
     { "gpu_compose_windows", 1 },
     { "gpu_compose_bottom", 1 },
-    { "gpu_compose_stereo", 0 },
-    { "gpu_compose_stereo_blend", 0 },
-    { "gpu_compose_bright", 0 },
+    { "gpu_compose_stereo", 1 },
+    { "gpu_compose_stereo_blend", 1 },
+    { "gpu_compose_bright", 1 },
     { "bottom_fill", 1 },
     { "frame_pacing", 1 },
     { "audio_low_notes", 1 },
     { "audio_ds_clock", 1 },
     { "audio_dsp_limiter", 0 },
-    { "audio_mixer", 0 },
-    { "audio_driver", 0 },
-    { "audio_loudness", 0 },
-    { "audio_ds_voices", 0 },
+    { "audio_mixer", 1 },
+    { "audio_driver", 1 },
+    { "audio_loudness", 1 },
+    { "audio_ds_voices", 1 },
     { "readback_split", 1 },
     { "upload_split", 1 },
     { "compose_split", 1 },
     { "gpu_fog", 1 },
-    { "fps60", 0 },
+    { "fps60", 1 },
     { "battle60", 0 },
-    { "battery_warn", 0 },
+    { "battery_warn", 1 },
     { "gx_fast", 1 },
-    { "g3_thread", 0 },
+    { "g3_thread", 2 },
     { "zlzr_mode", 0 },
-    { "cstick_mode", 0 },
+    { "cstick_mode", 1 },
     { "stereo_strength", 0 },
     { "sharp_menu_text", 1 },
     { "follower_slot", 0 },
@@ -62,11 +68,17 @@ static const struct {
     { "text_hold_b", 0 },
     { "text_auto", 0 },
     { "auto_run", 0 },
-    { "hunt_counter", 0 },
-    { "hunt_stats", 0 },
-    { "catch_overlay", 0 },
-    { "net_check", 0 },
+    { "hunt_counter", 1 },
+    { "hunt_stats", 1 },
+    { "catch_overlay", 1 },
+    { "net_check", 1 },
     { "cgear_radio", 1 },
+    { "stereo_parallax", 1 },
+    { "stereo_2d", 2 },
+    { "follower", 1 },
+    { "wild_vis", 2 },
+    { "zone_prefetch", 1 },
+    { "boot_prefetch", 1 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };

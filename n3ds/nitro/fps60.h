@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
-/* 60 fps field (setting fps60, SYSTEM tab, default off): an in-between
+/* 60 fps field (setting fps60, SYSTEM tab, default on): an in-between
  * 3D picture halfway between each pair of field ticks. 60 fps battles
  * (setting battle60) use the same pictures between the battle's 3D
  * ticks. fps60.c has the design; g3_raster.c records and draws,

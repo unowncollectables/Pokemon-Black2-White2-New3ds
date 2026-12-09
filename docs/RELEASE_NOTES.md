@@ -3,7 +3,18 @@
 For players of the Pokémon Black 2 New 3DS port. Developer detail is in
 [CHANGELOG.md](CHANGELOG.md).
 
-## Current (2026-12-02)
+## Current (2026-12-09)
+
+**Defaults:** a fresh install now starts with the author's everyday setup, so
+it plays well without opening Settings: fit to the screen with sharp scaling,
+stereo 3D depth, the GPU drawing paths with the 3D slider up and for fades,
+the 3D worker thread, 60 fps overworld, the DS sound driver with the CPU
+mixer (Loudness CLEAN), following and overworld Pokémon, C-Stick as D-pad,
+the hunt counter, hunt page and Battle Y info, file prefetch, the low battery
+warning and the online check. 60 fps battles stay off. Settings you already
+changed keep your values; delete `config.txt` to start from the new defaults.
+
+## 2026-12-02
 
 **Needs:** a New 3DS (or New 2DS XL) and your own Black 2 cartridge dump.
 White 2 builds from the same source but has not been tested on hardware yet.

@@ -340,10 +340,10 @@ void Audio_Start(void) {
         Audio_NdspExit();
         return;
     }
-    /* Setting audio_mixer (SYSTEM, default off), read once here. */
-    s_mixer = PbW2_ConfigGetBool("audio_mixer", false);
-    /* Setting audio_driver (SYSTEM, default 0 = PORT), read once here. */
-    s_origDriver = PbW2_ConfigGetInt("audio_driver", 0) == 1;
+    /* Setting audio_mixer (SYSTEM, default on), read once here. */
+    s_mixer = PbW2_ConfigGetBool("audio_mixer", true);
+    /* Setting audio_driver (SYSTEM, default 1 = ORIGINAL), read once here. */
+    s_origDriver = PbW2_ConfigGetInt("audio_driver", 1) == 1;
     if (s_mixer || s_origDriver) {
         s_mixPcm = linearAlloc(MIX_BUFFERS * MIX_FRAMES_MAX * 2 * sizeof *s_mixPcm);
         if (!s_mixPcm) {

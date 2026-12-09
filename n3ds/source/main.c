@@ -457,7 +457,7 @@ int main(int argc, char **argv) {
     Input_Init();
     Audio_Start();
     Io_Start();
-    /* Online check (setting net_check, default off): off starts nothing. */
+    /* Online check (setting net_check, default on): off starts nothing. */
     NetCheck_Start();
     /* Zone prefetch: starts its worker only when the zone_prefetch
      * config key is on (read inside); off means no thread, no

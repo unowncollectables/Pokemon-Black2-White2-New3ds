@@ -523,7 +523,7 @@ static char s_pfFpPath[PF_PATH_LEN];
  * (2 bytes) remembers the zone the last session was in; until the
  * first zone note the worker stages THAT zone's own learned blocks,
  * then the battle pseudo-zone, during the title screen's idle time.
- * Config key boot_prefetch (SYSTEM tab), default off; it needs
+ * Config key boot_prefetch (SYSTEM tab), default on; it needs
  * zone_prefetch on. Budget: no new memory (the same 8 staging slots
  * and s_blocks adopt target), the same PF_BUDGET of 64 attempts
  * (1/4 of the cache) a zone entry gets, the same idle gates, and the
@@ -1038,7 +1038,7 @@ static void pf_load(void) {
 
 /* Worker-only, before s_pfOn (tables loaded). */
 static void pf_lz_load(void) {
-    bool on = PbW2_ConfigGetBool("boot_prefetch", false);
+    bool on = PbW2_ConfigGetBool("boot_prefetch", true);
     int zone = -1;
     FILE *fp = fopen(PF_LZ_PATH, "rb");
     if (fp) {
@@ -1132,7 +1132,7 @@ static void pf_worker_main(void *arg) {
 }
 
 void PbW2_PrefetchStart(void) {
-    if (!PbW2_ConfigGetBool("zone_prefetch", false)) return;
+    if (!PbW2_ConfigGetBool("zone_prefetch", true)) return;
     if (!Workers_Start("prefetch", pf_worker_main, 0x3F, 2, NULL)) {
         Log_Line("FS", "zone prefetch: worker refused; feature off");
     }

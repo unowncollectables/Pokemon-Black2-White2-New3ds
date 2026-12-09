@@ -5,6 +5,14 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-09
+
+- Stock defaults are now the owner's everyday config, for the public release: fit + sharp scaling, stereo
+  parallax, GPU compose 3D/blends/effects, 3D worker thread, 60 fps field, CPU mixer with the original sound
+  driver (Loudness CLEAN, DS voice limit), following and overworld Pokémon, C-stick as D-pad, hunt counter and
+  page, Battle Y info, zone and boot prefetch, low battery warning and the online check. `battle60` stays off.
+  Settings already in a `config.txt` keep their values. README rewritten for players.
+
 ## 2026-12-08
 
 - 60 fps battles: battles run at the DS's 60 ticks a second by drawing their 3D on every second tick, with the

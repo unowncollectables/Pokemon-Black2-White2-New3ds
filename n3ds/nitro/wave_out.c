@@ -109,7 +109,7 @@ static bool wave_pending(const ndspWaveBuf *buf);
  * zero-initialized LightLock is unlocked, so this needs no init hook. */
 static LightLock s_waveLock;
 
-/* CPU mixer (setting audio_mixer, SYSTEM, default off; read at audio
+/* CPU mixer (setting audio_mixer, SYSTEM, default on; read at audio
  * start). On: no voice touches NDSP. Each voice is stepped the way
  * the DS sound chip steps a channel, and WaveOut_SoftMixRender sums
  * them into one stereo stream that audio.c queues on its own NDSP

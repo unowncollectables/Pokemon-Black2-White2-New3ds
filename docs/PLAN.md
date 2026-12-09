@@ -4,7 +4,8 @@ Black 2 leads. White 2 is the same tree at every phase and compiles in the
 same change; its playtesting follows Black 2's, as HeartGold followed
 SoulSilver. The matching DS rebuild keeps working. Saves stay the cartridge
 format and only the game writes them. New features default off in Settings
-(L+R+Y) until proven on hardware. No randomizer, cheats, or fast-forward.
+(L+R+Y) until proven on hardware; the stock defaults are the owner's
+proven everyday config (2026-12-09). No randomizer, cheats, or fast-forward.
 The game never resets on its own; L+R+START+SELECT is the player's reset.
 
 New 3DS only: 804 MHz, L2, core 2 for audio and IO, C-stick, ZL/ZR. About 32
@@ -93,8 +94,8 @@ Initial candidates:
   Cover collision with players and NPCs, approach and escape behavior, encounter
   cleanup, ambient flyers, flocking, naps, weather reactions and interactions
   with your follower. Use Unova locations and schedules for town residents.
-  Keep the new gameplay off by default in Play settings and keep the original
-  scripted encounters and cartridge save format.
+  Keep it a Play setting (on by default since 2026-12-09, the owner's
+  setup) and keep the original scripted encounters and cartridge save format.
 - Shiny tracker, in its own file, not in the `.sav`.
 - Mobile PC, opened by the player, never an automatic save and never a relaunch.
 - Bottom-screen apps that hide while the game is using the touch screen itself.

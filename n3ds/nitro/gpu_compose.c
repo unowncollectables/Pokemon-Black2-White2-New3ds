@@ -124,7 +124,7 @@ static int alpha_plan(u32 dc, u16 bldcnt) {
 }
 
 /* Windows on the GPU pass (grok/mega-perf-10, setting
- * gpu_compose_windows, default off): off keeps the window and
+ * gpu_compose_windows, default on): off keeps the window and
  * obj-window vetoes exactly as before. */
 static bool s_windowsAllowed;
 void PbW2_GpuComposeSetWindows(bool allowed) {
@@ -136,7 +136,7 @@ void PbW2_GpuComposeSetWindows(bool allowed) {
 }
 
 /* Brightness effects on the GPU pass (setting gpu_compose_bright,
- * default off): off keeps the effect veto exactly as before. */
+ * default on): off keeps the effect veto exactly as before. */
 static bool s_brightAllowed;
 void PbW2_GpuComposeSetBright(bool allowed) {
     if (allowed != __atomic_load_n(&s_brightAllowed, __ATOMIC_RELAXED))

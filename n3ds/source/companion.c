@@ -60,7 +60,7 @@ int Companion_Handle(uint32_t down, uint32_t held) {
      * closes by itself as soon as the battle is over. */
     if (s_page == PAGE_BATTLE && !PbW2_G3RasterInBattle()) s_page = PAGE_NONE;
     /* ZR hunt page: only when ZR is not remapped as L/R or B/Y. */
-    if (PbW2_ConfigGetBool("hunt_stats", false) && PbW2_ConfigGetInt("zlzr_mode", 0) == 0) {
+    if (PbW2_ConfigGetBool("hunt_stats", true) && PbW2_ConfigGetInt("zlzr_mode", 0) == 0) {
         if (down & KEY_ZR) {
             if (s_page == PAGE_HUNT)
                 s_page = PAGE_NONE;
@@ -75,7 +75,7 @@ int Companion_Handle(uint32_t down, uint32_t held) {
         }
     }
     /* Y in battle: wild info. Field Y (registered item) is untouched. */
-    if (PbW2_ConfigGetBool("catch_overlay", false) && PbW2_G3RasterInBattle()) {
+    if (PbW2_ConfigGetBool("catch_overlay", true) && PbW2_G3RasterInBattle()) {
         if (down & KEY_Y) {
             if (s_page == PAGE_BATTLE)
                 s_page = PAGE_NONE;

@@ -33,7 +33,7 @@ static u8 s_lastLv;
 static int s_lastShiny;
 
 static int counting(void) {
-    return PbW2_ConfigGetBool("hunt_counter", false) ? 1 : 0;
+    return PbW2_ConfigGetBool("hunt_counter", true) ? 1 : 0;
 }
 
 static void path_of(char *out, int n) {
