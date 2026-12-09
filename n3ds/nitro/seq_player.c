@@ -113,7 +113,7 @@
 #define SEQ_OVERFLOW_CHANNELS 7
 #define SEQ_VOICE_SLOTS (SEQ_DS_CHANNELS + SEQ_OVERFLOW_CHANNELS)
 
-/* Setting audio_ds_voices (SYSTEM, default off, live): keep 16
+/* Setting audio_ds_voices (SYSTEM, default on, live): keep 16
  * hardware-mapped voices with the DS instrument channel restrictions
  * and priority order. A blocked effect can borrow an idle compatible
  * channel or replace a release tail outside its player mask. If the

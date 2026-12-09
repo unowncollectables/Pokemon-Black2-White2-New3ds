@@ -1,117 +1,254 @@
 # Pokémon Black 2 / White 2 for New 3DS
 
-A native port of Pokémon Black 2 and White 2 for the New Nintendo 3DS, built
-on the [pokebw2](https://github.com/fuddlesworth/pokebw2) decompilation
-(GPL-3.0). Not an emulator and not a ROM hack: the game's own decompiled C,
-compiled for the New 3DS and running on its hardware — 804 MHz ARM11, the
-PICA200 GPU, real stereoscopic 3D, and the SD card for storage.
+A native port of Pokémon Black 2 and White 2 to the New Nintendo 3DS. It is
+not an emulator and not a ROM hack: it is the game's own code, rebuilt from the
+[pokebw2](https://github.com/fuddlesworth/pokebw2) decompilation (GPL-3.0) and
+compiled for the New 3DS. It runs on the 804 MHz CPU and the 3DS GPU, uses
+real stereoscopic 3D, and keeps its files on the SD card.
 
-**Bring your own ROM.** Nothing in this repository is a cartridge image, and
-the patch contains no Nintendo assets. You supply your own US/EU dump; the
-builder extracts what it needs from it at build time.
+> **Community and bug reports:** the port's Reddit page is
+> **[REDDIT LINK GOES HERE]** <!-- TODO: put the subreddit URL here -->.
+> Post there, or open an issue on this repository.
 
-**The rule this port is built by:** the game, but better. The game's own
-design, timings and feel are untouched — no cheats, no fast-forward, no
-randomizer. Everything the port adds is a setting, and new settings start
-off.
+**You need your own game.** This repository has no Nintendo game data, no
+ROM and no installer. You must supply your own legally obtained copy of
+Black 2 or White 2; the builder reads what it needs from it on your PC.
 
-## Status
+**New 3DS and New 2DS XL only.** The original 3DS and 2DS are not supported.
 
-Playable on real New 3DS hardware, start to finish, and in active development
-(numbered builds, counted from the repository itself; the port log's first
-line reports the build you're running).
+## What you get
 
-What works:
+The game plays as it did on the DS: same story, same rules, same timings, no
+cheats, no fast-forward and no randomizer. Everything the port adds is a
+setting you can change, and a fresh install starts with the setup the port's
+author plays on every day.
 
-- **The full game** — both Black 2 and White 2 from one tree, with saves at
-  `sdmc:/3ds/black2_3ds/black2.sav` and `sdmc:/3ds/white2_3ds/white2.sav`.
-  Black 2 is the tested path; White 2 follows it, as HeartGold followed
-  SoulSilver.
-- **Stereoscopic 3D** — per-vertex parallax graded by depth (the same model
-  as the SoulSilver port), with a battle lock so battlers sit on their
-  platforms, and a strength setting in the menu. Slider at zero is exactly
-  the flat game.
-- **Following Pokémon** — Gen 5 never had them; this port does. All 649
-  species are covered in tiers: 546 use the game's own native overworld
-  sprites, the remaining 103 can use a credited fan-made sprite pack (see
-  below), and anything else falls back to a floor sprite derived from the
-  game's battle sprites. Followers react when you talk to them, find items,
-  hop to catch up, and follow the games' usual rules for bikes, surfing and
-  buildings.
-- **Visible wild Pokémon** (optional, off by default) — the game's own
-  encounter roll places that exact Pokémon on a free tile in the grass
-  instead of starting the battle; walk into it, or press A on it, to fight.
-  Repel and story-partner rules are honoured, and the sprites come from the
-  follower system.
-- **60 fps interpolation** (optional, off by default) — the field still
-  ticks 30 times a second, exactly as the game was written; the first of
-  each tick's two refreshes draws the 3D world halfway between the previous
-  tick and this one. The frame pacer presents each finished frame exactly
-  once.
-- **A GPU compositor** — the screens are composed on the 3DS's GPU by
-  default, including the encounter transition's captured frame; stereo
-  compose effects are arriving as opt-in settings. A worker-thread
-  renderer is in testing behind a setting.
-- **A settings menu** on **L+R+Y** — display, stereo, audio and system
-  options, laid out identically to the SoulSilver port (colours aside).
-  Includes an honest FPS counter (distinct frames, with average/worst
-  frame times) and an experimental zone prefetch that learns your routes
-  and stages files ahead of transitions.
-- **Audio on the driver's own terms** — music and sound effects follow the
-  Nitro driver's actual envelope, sustain, vibrato and portamento
-  behaviour, stepped from the audio clock only, never tied to frame rate.
-  The field music's drum layer gates on player movement, exactly as on the
-  DS. An optional CPU mixer renders with the DS sound chip's own math,
-  with a loudness limiter and a DS voice-limit setting beside it.
-- **Quality of life, kept honest** — optional settings only: the DS soft
-  reset, auto-run, text-advance options, a screenshot dump, and seasonal
-  date effects in the same style as the SoulSilver port.
+### Picture
 
-In progress:
+- **Widescreen 3D.** The overworld and battles draw out to the sides of the
+  wide top screen instead of sitting in a 4:3 box.
+- **Drawn on the 3DS GPU.** 3D scenes and the screen composition run on the
+  3DS's own graphics chip, with the DS's software path kept as a fallback for
+  anything the GPU path doesn't cover yet.
+- **60 fps overworld.** The game still runs at its own 30 steps a second; the
+  port draws an extra 3D picture halfway between each pair, so walking and the
+  camera look smoother. It rests by itself when an area runs slow.
+- **Stereoscopic 3D.** Real per-vertex depth when you raise the 3D slider, the
+  same model as the SoulSilver port, with a 2D depth mode, a strength setting,
+  and a battle lock that keeps Pokémon on their platforms. With the slider
+  down you get the flat game exactly.
+- **Sharp text and scaling.** Game text is drawn at the 3DS screen's own
+  resolution, and pixel edges stay crisp when the picture is scaled.
+- **Fit options.** Show the game at its original size, fit both screens to
+  the LCDs at 4:3, or fit only the top screen.
+- **Bottom screen fill.** The lower screen fills the whole bottom LCD.
+- **Rain and fog on the GPU**, so weather no longer drops the frame rate.
 
-- **Wi-Fi** — a staged plan (see [docs/WIRELESS.md](docs/WIRELESS.md)).
-  Step one has landed: an *Online check* setting runs the whole probe —
-  Wi-Fi state, DNS, the community WFC server, a connection test — and
-  writes it to the log. The transport that Mystery Gift and the GTS need
-  comes next. Nothing online is playable yet.
-- **The last frame-time gremlins** — the field holds 27–30 fps; the
-  remaining stutter frames are being split by subsystem in the log and
-  picked off one cause at a time.
+### Pokémon
 
-## Playing it
+- **Following Pokémon.** Gen 5 never had them; this port does. All 649
+  species are covered: 546 use the games' own overworld sprites, the other 103
+  can use an optional, credited fan sprite pack (see below), and anything left
+  falls back to a sprite made from the battle sprites. Followers react when you
+  talk to them, find items, hop to catch up, and follow the usual rules for
+  bikes, surfing and buildings. You can pick which party member follows.
+- **Overworld Pokémon.** Wild Pokémon appear in grass and water, chosen by the
+  game's own encounter tables. Walk into one, or press A on it, to battle.
+  They come in pairs and herds, take shelter in bad weather, and respect Repel
+  and story partners. WILD + TOWNS also adds local residents in towns.
 
-Use the **Pokemon 3DS Builder**
-([unowncollectables/patch-builder](https://github.com/unowncollectables/patch-builder))
-with your own dumps:
+### Hunting
 
-| Game | File | SHA1 |
+- **Hunt counter.** Counts wild encounters, shinies and soft resets in
+  `hunt.txt` on the SD card. It never writes to your save.
+- **Hunt page.** Press ZR in the overworld to see the current hunt's counts.
+- **Battle info.** Press Y in a wild battle for a read-only overlay with the
+  species, level and hunt counts.
+
+### Sound
+
+- **The DS sound driver.** Music and sound effects play through the game's own
+  sound driver code, mixed on the CPU with the DS sound chip's math, at the
+  DS's real sample clock. Notes start on time and keep their attack.
+- **Loudness.** ORIGINAL is the DS exactly. CLEAN (the default) keeps the DS
+  level but softens loud peaks instead of clipping. LOUD and MAX are louder.
+- **DS voice limit.** 16 channels and the DS's music priority rules, as on
+  the cartridge.
+
+### Quality of life
+
+- **Settings menu** on **L+R+Y**, or hold a finger on the top-left corner of
+  the touch screen.
+- **Soft reset** with L+R+START+SELECT, as on the DS.
+- **C-Stick as D-pad**, and ZL/ZR as L/R or as B (run) and Y (registered item).
+- **Text options:** fast text, hold B to skip, auto-advance. Off by default.
+- **Auto-run** with the running shoes. Off by default.
+- **Screenshots** with L+R+X+Y, saved as BMP files on the SD card.
+- **Save export** from the SYSTEM tab, and optional save backups.
+- **Low battery warning** on the top screen.
+- **Seasonal and birthday effects** in the overworld. Off by default.
+
+### Speed
+
+The port spreads its work over the New 3DS's cores: a 3D worker thread,
+split 2D drawing, split texture conversion, and file prefetch that learns
+your routes and loads the next area while the card is idle.
+
+## Installing
+
+1. Make your own dump of Black 2 or White 2 (US/EU). Check it against this
+   table:
+
+   | Game | SHA1 |
+   | --- | --- |
+   | Black 2 (US/EU, NDSi enhanced) | `e51e6dfb8678a3d19dcd2a10691b96a569ca0abb` |
+   | White 2 (US/EU, NDSi enhanced) | `b5d7490be7b415b8f1e672a53e978a9cc667e56a` |
+
+2. Run the **Pokemon 3DS Builder**
+   ([unowncollectables/patch-builder](https://github.com/unowncollectables/patch-builder))
+   with your dump. It builds the game for your 3DS.
+3. Put the result on your SD card the way the builder's instructions say,
+   and start the game on your New 3DS.
+
+The game keeps its files on the SD card:
+
+| File | Where |
+| --- | --- |
+| Save | `sdmc:/3ds/black2_3ds/black2.sav` (White 2: `white2_3ds/white2.sav`) |
+| Settings | `config.txt` in the same folder |
+| Log | `log.txt` in the same folder |
+| Hunt counts, screenshots | `hunt.txt`, `shot_*.bmp` in the same folder |
+
+The save is the cartridge's own format and only the game writes it.
+
+**Optional fan follower sprites.** 103 species have no overworld sprite in any
+DS game. If you give the builder the fan-made overworld pack (the same
+bring-your-own way as the game), those species use it instead of the fallback
+sprite. Only art whose authors allow free use with credit is included, and the
+builder writes a `FOLLOWER_CREDITS.txt` naming them (Unova Overworlds by
+csandoval/myumorph, shiny set by 2and2makes5, compiled by MissingLukey). A few
+forms are left out where an artist asks for permission first. The pack is
+never in this repository.
+
+## Settings
+
+Open the menu with **L+R+Y**. L and R switch tabs, up and down pick a row,
+A or right and X or left change it, and B, START or L+R+Y closes the menu; changes are saved to `config.txt`. A setting you have
+changed keeps your value when you update; settings you never touched take the
+new defaults. To go back to the defaults, delete `config.txt`.
+
+Rows marked *(exp.)* in the menu are experimental: they work on the author's
+console but may still have rough edges. If something looks wrong, turning one
+off is the first thing to try.
+
+### LOOK
+
+| Setting | Default | What it does |
 | --- | --- | --- |
-| Black 2 (US/EU, NDSi enhanced) | `orig/baserom_b2_us.nds` | `e51e6dfb8678a3d19dcd2a10691b96a569ca0abb` |
-| White 2 (US/EU, NDSi enhanced) | `orig/baserom_w2_us.nds` | `b5d7490be7b415b8f1e672a53e978a9cc667e56a` |
+| Scale | FIT | 1:1 original size, FIT both screens at 4:3, or TOP FIT. L+R+SELECT cycles it. |
+| Sharp scaling | On | Crisp pixel edges when scaling. |
+| Sharp game text | On | Game text at the LCD's own resolution. |
+| GPU geometry *(exp.)* | On | Draw 3D scenes on the 3DS GPU. |
+| GPU 3D without outlines | On | Skip polygon outlines so more scenes stay on the GPU. |
+| GPU async readback | On | Lets the GPU draw ahead; the 3D layer shows one frame late. |
+| Widescreen 3D | On | 3D scenes fill the wide top screen. |
+| Stereo parallax 3D *(exp.)* | On | Real depth with the 3D slider up. |
+| Stereo 2D depth | FOE DEEPER | Depth for flat layers in 3D: OFF, GENTLE or FOE DEEPER. |
+| 3D strength | 1X | How far the 3D slider separates the eyes. |
+| Sharp menu text | On | Draw this menu with the game's font. |
+| Bottom screen fill | On | Fill the bottom LCD. |
 
-The builder produces the installable game. This repository does not build or
-ship a CIA; `n3ds/cia/black2.rsf` and `n3ds/cia/white2.rsf` are the HOME Menu
-metadata (New 3DS, 804 MHz, L2 cache).
+### BATTLE
 
-| Game | Title ID | Product |
+| Setting | Default | What it does |
 | --- | --- | --- |
-| Black 2 | `000400000F7D4200` | `CTR-H-B23D` |
-| White 2 | `000400000F7D4300` | `CTR-H-W23D` |
+| Battle Y info | On | Y in a wild battle shows species, level and hunt counts. |
+| Hunt counter | On | Counts encounters, shinies and soft resets in `hunt.txt`. |
+| Hunt page (ZR) | On | ZR in the overworld shows the hunt's counts. |
 
-**Optional: fan follower sprites.** 103 species have no native overworld
-sprite in any DS game. A fan-made overworld pack covers them; if you supply
-it to the builder (same bring-your-own pattern as the ROM), those species
-walk in a credited fan tier instead of the floor sprite. Only art whose
-authors allow free use with credit is included — the builder writes a
-`FOLLOWER_CREDITS.txt` naming them (Unova Overworlds by csandoval/myumorph,
-shiny set by 2and2makes5, compiled by MissingLukey). A few forms are excluded
-where an artist's terms require permission. The pack is never in this repo.
+### PLAY
 
-New 3DS only — the old 3DS is not supported.
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Following Pokémon | On | Your Pokémon walks behind you. |
+| Follower slot | LEAD | Which party member follows. |
+| Overworld Pokémon | WILD + TOWNS | Wild Pokémon on the map; TOWNS adds residents. |
+| Overworld count | AUTO | How many wild Pokémon can be out at once (up to 5). |
+| ZL / ZR buttons | Off | ZL/ZR as L/R, or as B and Y. |
+| C-Stick | D-PAD | The C-Stick moves like the D-pad. |
+| Special date effects | Off | Holiday and birthday particles. |
+| Auto-run | Off | Run by default; B walks. |
+| Fast text | Off | FAST or INSTANT text. |
+| Hold B to skip text | Off | Hold B to finish and advance text boxes. |
+| Auto-advance text | Off | Text boxes continue on their own. |
+
+### SYSTEM
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Export save | | Copies the save to the `export` folder. |
+| Frame pacing | On | Shows each finished frame exactly once. |
+| Soft reset | On | L+R+START+SELECT restarts the game. |
+| Zone prefetch *(exp.)* | On | Learns your routes and loads the next area early. |
+| Boot prefetch *(exp.)* | On | Loads your last area while the title screen is up. |
+| DS pitch clock | On | Sound at the DS's true sample clock. |
+| Low notes in tune | On | Very low notes keep their true pitch. |
+| CPU sound mixer *(exp.)* | On | Mixes sound with the DS sound chip's math. |
+| Sound driver *(exp.)* | ORIGINAL | The game's own sound driver, or PORT for the port's older player. |
+| Loudness | CLEAN | ORIGINAL, CLEAN, LOUD or MAX. Needs the CPU mixer. |
+| DS voice limit | On | 16 channels with the DS's priority rules. |
+| 3DS sound limiter | Off | The 3DS's own limiter (older behaviour, for comparison). |
+| GPU compositor | DRAW | Compose the screens on the GPU. |
+| GPU compose windows / bottom | On | Also compose windowed scenes and the bottom screen on the GPU. |
+| GPU compose 3D *(exp.)* | On | Keep the top screen on the GPU with the 3D slider up. |
+| GPU compose 3D blends *(exp.)* | On | Also keep hazy or see-through 3D frames on the GPU. |
+| GPU compose effects *(exp.)* | On | Fades and battle dimming on the GPU. |
+| Fog on the GPU | On | Rain and haze on the GPU's fog unit. |
+| Readback / texture convert / 2D draw split | On | Share work across CPU cores. |
+| GX fast paths | On | Faster 3D command decoding. |
+| 3D worker thread *(exp.)* | ON | 3D transform on a second CPU core. |
+| 60 fps field *(exp.)* | On | In-between pictures in the overworld. |
+| 60 fps battles *(exp.)* | Off | Battles at the DS's full speed. See known issues. |
+| GPU present *(exp.)* | Off | Upscale the top screen on the GPU; shows a few frames late. |
+| C-Gear wireless | On | The C-Gear searches quietly instead of showing a wireless error. |
+| Online check (test) | On | At launch, tests Wi-Fi and the Nintendo WFC host names and writes the result to `log.txt`. |
+| Low battery warning | On | Shows LOW BATTERY when the battery is nearly empty. |
+
+**Hotkeys:** L+R+Y settings, L+R+SELECT scale, L+R+START FPS counter,
+L+R+X+Y screenshot, L+R+START+SELECT soft reset.
+
+## Known issues
+
+- **White 2 has not been tested on hardware yet.** It builds from the same
+  code as Black 2 and should play the same, but Black 2 is the tested game.
+- Busy areas can still drop below 30 fps, with an occasional hitch when you
+  enter an area.
+- The 3D worker thread has shown a single flipped frame about once a minute
+  in one test. If you see that, set *3D worker thread* to OFF and tell us.
+- *60 fps battles* is off by default while it is being tested.
+- **No online or local wireless play yet.** Trades, battles, the Union Room,
+  GTS and Mystery Gift do not work. The online check only writes a test
+  result to the log; it doesn't connect you to anything or touch your save.
+  You can turn it off in the SYSTEM tab.
+- Battle Y info has no catch odds, damage or trainer pages.
+
+## Reporting a bug
+
+Post on the Reddit page (**[REDDIT LINK GOES HERE]**) or open an issue here.
+Please include:
+
+1. Which game (Black 2 or White 2) and the **build number** (on the settings
+   menu card and on the first line of `log.txt`).
+2. What you were doing and where in the game.
+3. `log.txt` from the game's SD folder, right after it happens. The log is
+   saved every few seconds, so close the game normally if you can.
+4. Your `config.txt`, if you changed any settings.
+5. A screenshot (L+R+X+Y) if it's a picture problem.
 
 ## Building from source
 
-Without a ROM (the platform shell; both games link):
+For developers. You need devkitPro with `3ds-dev` and Python 3.11 or newer.
+This builds the 3DS program only; it doesn't read or need a game file.
 
 ```sh
 export DEVKITPRO=/opt/devkitpro
@@ -119,47 +256,34 @@ export DEVKITARM=$DEVKITPRO/devkitARM
 bash scripts/n3ds_build.sh
 ```
 
-That writes `n3ds/build/b2/black2_3ds.elf` / `.3dsx` and the White 2 pair.
-See [docs/BUILDING.md](docs/BUILDING.md) for the exact steps.
-
-The matching DS rebuild, from the decomp, needs your dumps at the paths in
-the table above:
-
-```sh
-python3 configure.py
-ninja
-```
-
-`configure.py` downloads the compiler tools (MWCC via wibo, dsd). `ninja`
-extracts the ROM locally, rebuilds both games, and checks the SHA1s.
-`orig/`, `extract/`, and `build/` are gitignored. Do not commit them.
-
-The decomp was imported at `345b790e6000869b481b79838bb5727309f832fb` with
-its history. At that commit, each `config/{b2,w2}_us/arm9/delinks.txt` named
-66 sources that had moved (`src/system/savedata/`, `src/system/iss/`,
-`src/pml/`); those paths now point at the files.
+That writes `n3ds/build/b2/black2_3ds.3dsx` and `n3ds/build/w2/white2_3ds.3dsx`
+(and their `.elf` files). Build from a full git clone so the build number is
+right. [docs/BUILDING.md](docs/BUILDING.md) has the details.
 
 ## Docs
 
 | Doc | What it is |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | Rules and file map for contributors and agents |
-| [docs/HANDOFF.md](docs/HANDOFF.md) | Port state and handoff notes |
-| [docs/PLAN.md](docs/PLAN.md) | Phases from boot through polish |
-| [docs/BUILDING.md](docs/BUILDING.md) | Commands, with and without a ROM |
+| [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) | What's new, for players |
+| [docs/CHANGELOG.md](docs/CHANGELOG.md) | Every change, for developers |
+| [docs/BUILDING.md](docs/BUILDING.md) | Build commands |
+| [docs/WIRELESS.md](docs/WIRELESS.md) | The plan for online and local wireless |
+| [docs/HANDOFF.md](docs/HANDOFF.md) | Port state and notes for contributors |
+| [AGENTS.md](AGENTS.md) | Rules for contributors |
 | [THIRD_PARTY.md](THIRD_PARTY.md) | Credits |
-| [docs/building.md](docs/building.md) | The decomp's own build notes |
 
 ## Credits
 
 The game code is the [pokebw2](https://github.com/fuddlesworth/pokebw2)
 decompilation of Pokémon Black 2 and White 2, by the pokebw2 project and its
-contributors (GPL-3.0). This repository's history was condensed into a single
-commit; the decomp's full history and author list live in the upstream
-repository. Other third-party code and references are listed in
-[n3ds/THIRD_PARTY.md](n3ds/THIRD_PARTY.md) and [THIRD_PARTY.md](THIRD_PARTY.md).
+contributors (GPL-3.0). The port is by unowncollectables, written with
+Claude (Anthropic); OpenAI's Codex and xAI's Grok helped with early work. Other third-party
+code and references are listed in [n3ds/THIRD_PARTY.md](n3ds/THIRD_PARTY.md)
+and [THIRD_PARTY.md](THIRD_PARTY.md).
+
+Pokémon is a trademark of Nintendo, Creatures and GAME FREAK. This is an
+unofficial fan project and is not affiliated with or endorsed by them.
 
 ## License
 
-[GNU GPL v3.0](LICENSE). The decomp's headers stay. New port files are GPL-3.0
-as well.
+[GNU GPL v3.0](LICENSE). New port files are GPL-3.0 as well.

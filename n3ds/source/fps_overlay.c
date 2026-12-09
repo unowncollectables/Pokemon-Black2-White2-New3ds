@@ -42,7 +42,7 @@ void FpsOverlay_Draw(void) {
 }
 
 /* Low-battery warning (SoulSilver/Platinum battery_warn; setting
- * battery_warn, SYSTEM tab, default off). The battery is read through
+ * battery_warn, SYSTEM tab, default on). The battery is read through
  * ptm:u once every ~10 s of presents (never per frame); while it is at
  * level 1 or below (of 5) and not charging, "LOW BATTERY" is painted
  * at the top-right of the top LCD after compose, like the FPS block,
@@ -54,7 +54,7 @@ void BatteryWarn_Draw(void) {
     /* The setting is re-read at each poll, so a change from the
      * Settings menu takes effect within ~10 s; no per-frame lookups. */
     if (s_poll++ % 600 == 0) {
-        s_on = PbW2_ConfigGetBool("battery_warn", false);
+        s_on = PbW2_ConfigGetBool("battery_warn", true);
         if (s_on && s_init < 0) s_init = R_SUCCEEDED(ptmuInit()) ? 1 : 0;
         if (!s_on || s_init != 1) {
             s_low = false;

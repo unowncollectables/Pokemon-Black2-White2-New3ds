@@ -20,6 +20,6 @@
 void FpsOverlay_Draw(void);
 
 /* Low-battery warning text at the top-right of the top screen, gated
- * by the "battery_warn" config key (SYSTEM tab, default off). Polls
+ * by the "battery_warn" config key (SYSTEM tab, default on). Polls
  * ptm:u about every 600 calls. */
 void BatteryWarn_Draw(void);

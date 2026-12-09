@@ -80,7 +80,7 @@ static unsigned wild_random(unsigned limit) {
 }
 
 static int wild_mode(void) {
-    int mode = PbW2_ConfigGetInt("wild_vis", 0);
+    int mode = PbW2_ConfigGetInt("wild_vis", 2);
     return mode == 1 || mode == 2 ? mode : 0;
 }
 

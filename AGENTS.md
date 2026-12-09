@@ -30,7 +30,9 @@ SoulSilver. The DS matching rebuild stays.
 4. Every new gameplay feature is a default-off toggle in the in-game Settings
    screen (L+R+Y). Risky features stay off until the user turns them on. As
    in SoulSilver, a toggle the owner has proven on hardware becomes the
-   default and may then be retired. No randomizer, cheats, or fast-forward.
+   default and may then be retired. The stock defaults (`kCfgDefaults` in
+   `n3ds/source/config.c`) are the owner's everyday config since 2026-12-09,
+   including following and overworld Pokémon; change them only when he asks. No randomizer, cheats, or fast-forward.
    The game never resets on its own; the soft-reset chord
    (L+R+START+SELECT, `soft_reset`, default on) is the player's own reset,
    as on the DS.

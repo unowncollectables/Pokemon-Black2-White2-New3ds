@@ -40,8 +40,10 @@ void PbW2_G3SetFastPaths(bool enabled);
  * thread; every command the rasterizer runs is recorded instead, with
  * the matrices, 3D registers and VRAMCNT it will read, and run later
  * at a drain point (the end of the frame, after the VBlank wait; a
- * VRAM upload; a full queue; any raster call from outside). 0 = off (direct, as before). 1 = deferred on the
- * game thread itself: no speed-up, but every frame takes the record
+ * VRAM upload; a full queue; any raster call from outside).
+ * 0 = off (direct, as before). 2 (ON, the default) = run on the
+ * worker thread on another core. 1 (CHECK) = deferred on the game
+ * thread itself: no speed-up, but every frame takes the record
  * path, so test-g3 and a hardware run can prove the records carry all
  * the raster reads. Applies at the next swap. */
 void PbW2_G3SetDeferMode(int mode);

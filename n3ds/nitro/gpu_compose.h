@@ -4,7 +4,7 @@
  * and presented on the GPU (gc_atlas.h, g3_pica.c). Port target:
  * SoulSilver/Platinum 3DS platform/gpucomp.c (GPL-3.0,
  * unowncollectables/soulsilver3ds and 3ds-platinum). Setting
- * gpu_compose (SYSTEM tab): 0 off (default), 1 census, 2 draw. */
+ * gpu_compose (SYSTEM tab): 0 off, 1 census, 2 draw (default). */
 #pragma once
 
 #include "types.h"
@@ -16,7 +16,7 @@ struct GcFrame;
 enum { GPUC_OFF = 0, GPUC_CENSUS = 1, GPUC_DRAW = 2 };
 void PbW2_GpuComposeSetLevel(int level);
 void PbW2_GpuComposeSetWindows(bool allowed);
-/* Setting gpu_compose_bright (SYSTEM, default off): brightness effects
+/* Setting gpu_compose_bright (SYSTEM, default on): brightness effects
  * (BLDCNT increase/decrease with BLDY > 0: the battle's 3D dimming,
  * 0x00c1, and field fades, 0x00c8) compose on the GPU, and the CPU
  * compose keeps the native top for them (ds2d_compose.c). Off: both

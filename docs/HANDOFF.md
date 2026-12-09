@@ -4,6 +4,25 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Stock defaults = the owner's config (claude/project-thread-c7nemg)
+
+2026-12-09, for the public release (the port now has a Reddit page): the
+owner asked that a fresh install be playable as he plays it, so
+`kCfgDefaults` (`n3ds/source/config.c`) now ships his everyday
+`config.txt`. Newly on: `lcd_fit`, `sharp_pixels`, `gpu_no_edges`,
+`stereo_parallax`, `stereo_2d`=2 (was already seeded), `gpu_compose_stereo`,
+`gpu_compose_stereo_blend`, `gpu_compose_bright`, `g3_thread`=2 (ON),
+`fps60`, `audio_mixer`, `audio_driver`=1 (ORIGINAL), `audio_loudness`=1
+(CLEAN), `audio_ds_voices`, `follower`, `wild_vis`=2 (WILD + TOWNS),
+`cstick_mode`=1 (D-pad), `catch_overlay`, `hunt_counter`, `hunt_stats`,
+`zone_prefetch`, `boot_prefetch`, `battery_warn`, `net_check`. Unchanged:
+`top_fit` 0, `battle60` 0, `gpu_fog` 1, `cgear_radio` 1, `gpu_present` 0,
+`zlzr_mode` 0, the text and auto-run options 0. Keys that were missing
+from the table (`stereo_parallax`, `stereo_2d`, `follower`, `wild_vis`,
+`zone_prefetch`, `boot_prefetch`) are in it now, and every caller's
+fallback literal was changed to the same value, so code, table and menu
+agree. A key already in a player's `config.txt` keeps its value.
+
 ## Settings menu "??" for é (grok/menu-e-acute)
 
 The Settings card (L+R+Y) draws labels with native game glyphs when
@@ -625,11 +644,14 @@ reset, the sound passes (#67-#69), the follower, hunt counter and catch
 overlay. White 2 builds from the same tree but has not been played on
 hardware yet (it follows Black 2, as HeartGold followed SoulSilver).
 
-**Defaults:** one table, `kCfgDefaults` in `n3ds/source/config.c`. Since the
-SoulSilver gap pass it ships the owner's proven build-47 setup: GPU geometry,
-widescreen 3D, sharp text, the GPU compositor on DRAW with windows and the
-bottom screen, split readback and texture convert, async readback, frame
-pacing. A key already in `config.txt` keeps its value. The texture-state
+**Defaults:** one table, `kCfgDefaults` in `n3ds/source/config.c`. Since
+2026-12-09 it ships the owner's everyday `config.txt` (see "Stock defaults"
+at the top): on top of the build-47 setup (GPU geometry, widescreen 3D,
+sharp text, the GPU compositor on DRAW with windows and the bottom screen,
+split readback and texture convert, async readback, frame pacing) it turns
+on fit + sharp scaling, stereo parallax, the compositor's 3D and effects
+paths, the 3D worker thread, 60 fps field, the CPU mixer and original sound
+driver, following and overworld Pokémon, the hunt tools and prefetch. A key already in `config.txt` keeps its value. The texture-state
 cache row was removed (9 hits per 100,000 triangles on hardware).
 
 **Speed today (owner's logs):** the game runs 30 ticks a second in the field
@@ -637,11 +659,12 @@ cache row was removed (9 hits per 100,000 triangles on hardware).
 `[SPIKE]` lines now split by subsystem (#66, #70); fixes so far: follower
 species reloads (#71), file reopen per cached read (#72), save pause (#73).
 The 3D worker thread (`g3_thread`, SYSTEM tab) gives 28-29 fps field and
-22-29 in the Center but stays default off: about once a minute one frame
-shows flipped.
+22-29 in the Center. It is on by default since 2026-12-09 (the owner's
+setup); the old report of one flipped frame about once a minute is not
+yet explained.
 
 **Open work (SoulSilver gap list, 2026-12-02), each its own thread and PR:**
-1. 3D worker thread: find the flipped frame, then default on.
+1. 3D worker thread: find the flipped frame (default on since 2026-12-09).
 2. Hand the 2D compose and present to another core while the game runs the
    next tick (about 20 ms of a 52 ms slow frame is on the game thread).
 3. 60 fps in-between field pictures, like SoulSilver's `fps60`

@@ -1497,7 +1497,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     }
     ObjScene objects;
     prepare_obj_scene(&objects, dc, is_sub);
-    /* GPU compositor stage 0 (setting gpu_compose, default off): count
+    /* GPU compositor stage 0 (setting gpu_compose, default DRAW): count
      * which frames the GPU path could take. Reads only; one branch
      * when off. */
     bool inkOnly = s_inkOnly && !is_sub;

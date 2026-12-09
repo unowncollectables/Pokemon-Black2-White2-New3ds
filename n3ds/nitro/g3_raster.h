@@ -117,7 +117,7 @@ void PbW2_G3RasterSetDepthPublish(bool enabled);
  * depth, so disparity is born at the vertex instead of reprojected
  * from a published picture. The right-eye frame is published beside
  * the live frame and PbW2_G3RasterCompositeStereo prefers it over
- * both the record/replay frame and the reprojection. Default OFF
+ * both the record/replay frame and the reprojection. Default on
  * (the stereo_parallax settings toggle); with it off, or with the
  * slider at zero, every frame takes the historical path unchanged.
  * SetParallaxEnabled / SetStereo2dMode are written by settings,

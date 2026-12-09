@@ -851,7 +851,7 @@ void PbW2_FollowerDraw(Field *field) {
      * per-frame check and an in-menu toggle lands the moment the
      * menu closes and writes the key through. */
     static int s_cfg = -1;
-    int cfg = PbW2_ConfigGetBool("follower", false) ? 1 : 0;
+    int cfg = PbW2_ConfigGetBool("follower", true) ? 1 : 0;
     if (cfg != s_cfg) {
         s_cfg = cfg;
         Log_Line("FOL", "follower=%d", s_cfg);
