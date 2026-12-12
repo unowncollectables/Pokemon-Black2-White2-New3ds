@@ -50,6 +50,7 @@ static const struct {
     { "audio_ds_voices", 1 },
     { "readback_split", 1 },
     { "upload_split", 1 },
+    { "tex_cache_plus", 0 },
     { "compose_split", 1 },
     { "gpu_fog", 1 },
     { "fps60", 1 },

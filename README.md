@@ -205,6 +205,7 @@ off is the first thing to try.
 | GPU compose effects *(exp.)* | On | Fades and battle dimming on the GPU. |
 | Fog on the GPU | On | Rain and haze on the GPU's fog unit. |
 | Readback / texture convert / 2D draw split | On | Share work across CPU cores. |
+| Bigger texture cache *(exp.)* | Off | Keeps more 3D textures loaded, so fewer are converted again while you walk. Same picture. |
 | GX fast paths | On | Faster 3D command decoding. |
 | 3D worker thread *(exp.)* | ON | 3D transform on a second CPU core. |
 | 60 fps field *(exp.)* | On | In-between pictures in the overworld. |
