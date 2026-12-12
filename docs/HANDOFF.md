@@ -4,6 +4,48 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Fewer 3D waits on VRAM writes (claude/project-thread-sm39kp-vramwait)
+
+2026-12-12, from the owner's build 110 log (hours on routes, `g3_thread`
+ON): the game thread's waits for the g3 worker are almost all `raster`
+drains, about 2 a frame, 0.63 ms a frame at the median of the 1,378
+`[G3THR]` windows, 1.8 ms at the 90th percentile and 7.7 ms at the 99th;
+`frame` and `begin` waits are near zero. A raster drain comes from
+`PbW2_G3RasterBeforeLcdcWrite`, which every VRAM DMA copy, fill and
+`MI_` copy calls before writing (`vram_dma.c`, `mi_host.c`), so records
+queued before the write run on the bytes that were there when they were
+recorded. That is only needed for bytes a queued record can read.
+
+Host VRAM is flat: BG and OBJ memory (`s_bg`), palettes and OAM are
+separate arrays from the LCDC banks A-I (`s_lcdc`), and the 3D reads
+only the LCDC banks (textures and texture palettes, the clear image).
+`PbW2_VramLcdcBankMask` is 0 for a write outside banks A-G.
+
+- Setting `g3_vram_skip` (SYSTEM "Fewer 3D waits (exp.)", off by
+  default). `PbW2_G3DeferVramWrite(banks)` in `g3_intercept.c`, called
+  first by `PbW2_G3RasterBeforeLcdcWrite`: with records queued, on the
+  recording thread, it returns true (no drain) when the write's banks
+  miss `s_deferTexBanks` and the live VRAMCNT's 3D banks.
+- `s_deferTexBanks` is set in `defer_reserve` when the queue goes from
+  clean to dirty (the worker is idle then) to the raster's GPU frame
+  source banks (`PbW2_G3RasterGpuSourceBanks`) and the live VRAMCNT's
+  3D banks (MST 3 with the enable bit: texture image A-D, texture
+  palette E-G), then widened by each VRAMCNT record's and each BEGIN
+  register record's 3D banks. It only grows until the next drain.
+- The CPU-replay check after the drain (`s_gpuSourceBanks & banks`)
+  cannot fire for a skipped write: the GPU frame's source banks are in
+  `s_deferTexBanks`.
+- Off: every write drains, as before; only the counting runs.
+- `[G3THR] 600 frames: VRAM writes with 3D queued: N to 2D memory, N
+  to banks the 3D does not use, N to 3D texture banks (waited); N went
+  ahead without waiting`. With the setting off, the first two counts
+  are the writes it would skip; compare the `raster` wait in the line
+  above it with the setting on and off.
+- Risk: a write that the 3D does read but the mask misses would show
+  old or new texture bytes for one frame. The masks cover every 3D
+  bank mapping the queue saw; turn the setting off if a 3D texture
+  flickers.
+
 ## Stock defaults = the owner's config (claude/project-thread-c7nemg)
 
 2026-12-09, for the public release (the port now has a Reddit page): the

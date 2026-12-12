@@ -3819,13 +3819,28 @@ void PbW2_G3RasterCapture(u16 *rgb555) {
     unlock_display();
 }
 
+u32 PbW2_G3RasterGpuSourceBanks(void) {
+#ifdef PBW2_GPU_GEOMETRY
+    return s_gpuSourceBanks;
+#else
+    return 0;
+#endif
+}
+
 void PbW2_G3RasterBeforeLcdcWrite(u32 address, u32 bytes) {
+#ifdef PBW2_GPU_GEOMETRY
+    u32 banks = PbW2_VramLcdcBankMask(address, bytes);
+    /* g3_vram_skip: a write to memory no queued record can read (2D
+     * graphics, or banks the 3D does not map) needs no drain, and the
+     * check below could not fire for it either: the GPU frame's source
+     * banks are among the banks the queue may read. */
+    if (PbW2_G3DeferVramWrite(banks)) return;
+#endif
     PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
 #ifdef PBW2_GPU_GEOMETRY
     /* The CPU backend samples at submission. Resolve queued geometry while
      * its original texture bytes are still present. */
-    if (!s_pendingSwap && s_frameStarted && s_gpuFrame && s_gpuCount &&
-        (s_gpuSourceBanks & PbW2_VramLcdcBankMask(address, bytes))) {
+    if (!s_pendingSwap && s_frameStarted && s_gpuFrame && s_gpuCount && (s_gpuSourceBanks & banks)) {
         replay_on_cpu();
     }
 #else

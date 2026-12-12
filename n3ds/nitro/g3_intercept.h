@@ -51,6 +51,14 @@ int PbW2_G3DeferMode(void);
 /* Run every recorded command now (game thread; no-op when nothing is
  * queued or while a drain is already running). */
 void PbW2_G3DeferDrain(void);
+/* Before a VRAM write (game thread): banks is the write's mask of
+ * banks A-G (bit 0 = A, 0 for BG, OBJ, palette or OAM memory). True
+ * when 3D work is queued, setting g3_vram_skip is on and nothing
+ * queued can read those banks: the write goes ahead without waiting
+ * for the queue. False: drain first, as always. Counts every write
+ * made with 3D work queued, for the [G3THR] line. */
+bool PbW2_G3DeferVramWrite(u32 banks);
+void PbW2_G3SetVramWriteSkip(bool enabled);
 /* PbW2_G3RasterDeferSwap's g3_thread side (game thread). Opening the
  * swap window (true) is recorded when deferring, and then returns true:
  * the runner applies it in order. Closing it (false) runs the queue and

@@ -370,6 +370,23 @@ static u64 s_deferWaitTotal;
 /* Microseconds the worker spent running records (it adds, the game
  * thread reads and clears at the log line). */
 static u32 s_deferBusyUs;
+/* VRAM writes while 3D work is queued (setting g3_vram_skip, off by
+ * default). A write normally drains the whole queue first, so records
+ * recorded before it never see its bytes. Most writes in a field
+ * VBlank are 2D graphics (BG and OBJ memory, outside banks A-G) or go
+ * to banks the 3D does not map, which no record can read; with the
+ * setting on those go ahead while the worker keeps running, and the
+ * frame's own drain waits for it later, as before.
+ * s_deferTexBanks holds every bank A-G a queued record may read: set
+ * when the queue goes from empty to busy (the worker is idle then) to
+ * the GPU frame's source banks and the 3D banks of the live VRAMCNT,
+ * then widened by the 3D banks of each VRAMCNT and frame register
+ * record. Game thread only. */
+static unsigned char s_vramSkip;
+static u32 s_deferTexBanks;
+static struct {
+    unsigned outside, other, texture, skipped;
+} s_vramWrites;
 /* The runner's matrices: the last DEFER_MTX it ran. */
 static MtxFx44 s_runClip, s_runTexture, s_runVector;
 /* Mode 2: work and completion events with one waiter per direction. */
@@ -385,6 +402,29 @@ static __thread bool t_deferRunning;
  * drain from another thread waits on a head that the recorder keeps
  * moving past (the settings-menu freeze of 2026-12-03). */
 static __thread bool t_deferRecorder;
+
+/* Banks A-G (bit 0 = A) that VRAMCNT maps for the 3D: MST 3 is the
+ * texture image for A-D and the texture palette for E-G. */
+static u32 vramcnt_3d_banks(const u8 *vramcnt) {
+    u32 banks = 0;
+    for (unsigned bank = 0; bank < 7; ++bank) {
+        unsigned value = vramcnt[bank], mst = value & (bank < 2 ? 3u : 7u);
+        if ((value & 0x80) && mst == 3) banks |= 1u << bank;
+    }
+    return banks;
+}
+
+static u32 live_3d_banks(void) {
+    u8 vramcnt[7];
+    for (unsigned bank = 0; bank < 7; ++bank) vramcnt[bank] = PBW2_VU8(0x04000240 + bank);
+    return vramcnt_3d_banks(vramcnt);
+}
+
+void PbW2_G3SetVramWriteSkip(bool enabled) {
+    unsigned char was = __atomic_exchange_n(&s_vramSkip, enabled ? 1 : 0, __ATOMIC_RELAXED);
+    if (was != (enabled ? 1 : 0))
+        Log_Line("G3THR", "fewer 3D waits on VRAM writes: %s (setting g3_vram_skip, SYSTEM tab)", enabled ? "on" : "off");
+}
 
 void PbW2_G3SetDeferMode(int mode) {
     if (mode < 0 || mode > 2) mode = 0;
@@ -544,6 +584,23 @@ void PbW2_G3DeferDrain(void) {
     defer_drain(DRAIN_RASTER);
 }
 
+bool PbW2_G3DeferVramWrite(u32 banks) {
+    /* Nothing queued (the drain is a no-op), or not the recording
+     * thread: the old path. */
+    if (!s_defer || t_deferRunning || !t_deferRecorder || !s_deferDirty || s_deferDraining) return false;
+    /* The live mapping too: a record that ran on the live registers
+     * (no VRAMCNT record since they last matched) can read those. */
+    if (banks & (s_deferTexBanks | live_3d_banks())) {
+        ++s_vramWrites.texture;
+        return false;
+    }
+    if (banks) ++s_vramWrites.other;
+    else ++s_vramWrites.outside;
+    if (!__atomic_load_n(&s_vramSkip, __ATOMIC_RELAXED)) return false;
+    ++s_vramWrites.skipped;
+    return true;
+}
+
 /* Space for one record of 1 + words, contiguous. A full queue waits
  * for the runner (mode 1 runs it here); the raster keeps the recorded
  * inputs, since the records after it still need them. */
@@ -565,6 +622,9 @@ static u32 *defer_reserve(unsigned kind, unsigned opcode, unsigned words) {
     }
     u32 *record = s_deferQueue + pos;
     record[0] = kind | (opcode << 8) | (words << 16);
+    /* The first record since the queue ran empty: the runner is idle,
+     * so the raster's GPU frame can be read here. */
+    if (!s_deferDirty) s_deferTexBanks = PbW2_G3RasterGpuSourceBanks() | live_3d_banks();
     s_deferDirty = true;
     return record + 1;
 }
@@ -595,6 +655,7 @@ static void defer_inputs(u32 opcode) {
         if (!s_deferVramSent || memcmp(vramcnt, s_deferVramcnt, sizeof vramcnt)) {
             memcpy(s_deferVramcnt, vramcnt, sizeof vramcnt);
             u32 *out = defer_reserve(DEFER_VRAMCNT, 0, 2);
+            s_deferTexBanks |= vramcnt_3d_banks(vramcnt);
             out[0] = out[1] = 0;
             memcpy(out, vramcnt, sizeof vramcnt);
             defer_publish(2);
@@ -607,6 +668,8 @@ static void defer_inputs(u32 opcode) {
         if (!s_deferRegsSent || memcmp(&regs, &s_deferRegs, sizeof regs)) {
             s_deferRegs = regs;
             u32 *out = defer_reserve(DEFER_REGS, 0, DEFER_REGS_WORDS);
+            /* start_frame may read the clear image from the live mapping. */
+            s_deferTexBanks |= live_3d_banks();
             memcpy(out, &regs, sizeof regs);
             defer_publish(DEFER_REGS_WORDS);
             s_deferRegsSent = true;
@@ -771,6 +834,16 @@ static void defer_frame_end(void) {
                  n[DRAIN_SWAP], defer_us(t[DRAIN_SWAP]), n[DRAIN_BEGIN], defer_us(t[DRAIN_BEGIN]), n[DRAIN_RASTER],
                  defer_us(t[DRAIN_RASTER]), n[DRAIN_FULL], defer_us(t[DRAIN_FULL]),
                  __atomic_exchange_n(&s_deferBusyUs, 0, __ATOMIC_RELAXED));
+        /* VRAM writes made while 3D work was queued: to memory outside
+         * banks A-G (2D graphics), to banks the queue cannot read, and
+         * to banks it can (those always wait). With g3_vram_skip on, the
+         * first two kinds went ahead without waiting. */
+        Log_Line("G3THR",
+                 "%u frames: VRAM writes with 3D queued: %u to 2D memory, %u to banks the 3D does not use, "
+                 "%u to 3D texture banks (waited); %u went ahead without waiting (setting g3_vram_skip %s)",
+                 frames, s_vramWrites.outside, s_vramWrites.other, s_vramWrites.texture, s_vramWrites.skipped,
+                 __atomic_load_n(&s_vramSkip, __ATOMIC_RELAXED) ? "on" : "off");
+        memset(&s_vramWrites, 0, sizeof s_vramWrites);
         frames = 0;
         memset(&s_deferStats, 0, sizeof s_deferStats);
     }
