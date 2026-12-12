@@ -5,6 +5,13 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-12
+
+- Fewer 3D waits on VRAM writes: with the 3D worker thread on, a VRAM write that no queued 3D record can read
+  (2D graphics, or a bank the 3D does not map) goes ahead without draining the queue first; writes to the 3D
+  texture banks still wait. Setting `g3_vram_skip`, SYSTEM "Fewer 3D waits (exp.)", off by default. New
+  `[G3THR]` line counts, in both modes, the writes made with 3D queued by kind and how many went ahead.
+
 ## 2026-12-09
 
 - Stock defaults are now the owner's everyday config, for the public release: fit + sharp scaling, stereo
