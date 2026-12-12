@@ -25,6 +25,7 @@
 #ifdef PBW2_N3DS
 #include "btl_prof.h"
 #include "fs_prefetch.h"
+#include "g3_intercept.h"
 #include "g3_raster.h"
 #include "host.h"
 #include "log.h"
@@ -128,6 +129,10 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
         u64 updWin[UPD_COUNT], updWorst[UPD_COUNT];
         u32 readCalls, readBytes, readUsec;
         u32 worstReadCalls, worstReadBytes, worstReadUsec;
+        /* Map drawing (claude/map-draw): main-loop iterations that drew
+         * the field map, and the longest one's map draw time. */
+        u32 mapDraws;
+        u64 mapWorst;
     } profile;
     /* Counter values at the end of the previous frame. */
     static u64 lastWait, lastUncompress;
@@ -151,6 +156,11 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
     profile.readUsec += frameReadUsec;
     for (unsigned i = 0; i < UPD_COUNT; ++i)
         profile.updWin[i] += PbW2_UpdProf[i];
+    if (PbW2_UpdProf[UPD_D_MAP]) {
+        ++profile.mapDraws;
+        if (PbW2_UpdProf[UPD_D_MAP] > profile.mapWorst)
+            profile.mapWorst = PbW2_UpdProf[UPD_D_MAP];
+    }
     static PbW2_G3ProfCounters gxSnap;
     if (!profile.samples) {
         profile.start = start;
@@ -251,6 +261,26 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                      (unsigned)((now->estCmdVtxTicks - gxSnap.estCmdVtxTicks) / 268ull / n),
                      (unsigned)((now->estCmdOtherTicks - gxSnap.estCmdOtherTicks) / 268ull / n),
                      (now->fastScreenHits - gxSnap.fastScreenHits) / n, (now->trisIn - gxSnap.trisIn) / n);
+            /* Map drawing cost (claude/map-draw), for comparing the 3D
+             * queue fast path off and on: the field map's draw time per
+             * frame that drew it (average and worst, in tenths of a ms),
+             * the 3D commands per such frame, and the game thread's
+             * time per 3D command in the FIFO decoder. */
+            if (profile.mapDraws) {
+                u32 draws = profile.mapDraws;
+                u64 avg = profile.updWin[UPD_D_MAP] / draws / 26811ull; /* system ticks to 0.1 ms */
+                u64 worst = profile.mapWorst / 26811ull;
+                u32 cmds = (now->fifoCmds - gxSnap.fifoCmds) + (now->directCmds - gxSnap.directCmds);
+                u32 fifoCmds = now->fifoCmds - gxSnap.fifoCmds;
+                u64 fifoTicks = now->fifoTicks - gxSnap.fifoTicks;
+                Log_Line("PERF",
+                         "map draw 4 s: %u draws, avg %u.%u ms, worst %u.%u ms; 3D commands %u per draw, %u ns each "
+                         "on the game thread (3D queue fast path %s)",
+                         (unsigned)draws, (unsigned)(avg / 10), (unsigned)(avg % 10), (unsigned)(worst / 10),
+                         (unsigned)(worst % 10), (unsigned)(cmds / draws),
+                         fifoCmds ? (unsigned)(fifoTicks * 1000ull / 268ull / fifoCmds) : 0u,
+                         PbW2_G3QueueFast() ? "on" : "off");
+            }
         }
         /* Report frames that exceed the two-VBlank field cadence by
          * at least one edge. The fill details belong to that frame. */
@@ -289,6 +319,8 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
         profile.samples = 0;
         memset(profile.updWin, 0, sizeof profile.updWin);
         profile.readCalls = profile.readBytes = profile.readUsec = 0;
+        profile.mapDraws = 0;
+        profile.mapWorst = 0;
     }
 }
 #endif

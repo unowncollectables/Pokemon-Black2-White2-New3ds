@@ -4,6 +4,49 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## 3D queue fast path for map drawing (claude/project-thread-sm39kp-mapdraw)
+
+2026-12-12, from the owner's build 110 log (hours on routes, 24-29 fps):
+the field map's draw (`alt draw [map ...]` in `[PERF2] update split`)
+took about 8 ms per drawn frame, and almost all of it was the GX decoder
+recording about 8,200 records a frame for the 3D worker (`g3_thread`=2),
+about 1 us per record on the game thread. Reading the queue code, every
+record moved the queue's cache line between the two cores: `s_qHead`,
+`s_qPub` and `s_qTail` shared one line, the game thread wrote the head
+and read the tail (with a barrier) on every record, the worker wrote the
+tail (with a barrier) after every record and polled the published head
+while idle, and `PbW2_G3Prof` mixed decoder-written and raster-written
+counters on the same lines.
+
+What changed (`n3ds/nitro/g3_intercept.c`, `btl_prof.h`):
+
+- Always (layout only, no behaviour change): the counters are `s_q.head`
+  (+ `tailSeen`), `s_q.pub` and `s_q.tail` (+ the worker's `busyUs`),
+  each on its own 64-byte line; the runner's matrices `s_run` are on
+  lines of their own; `PbW2_G3ProfCounters` is regrouped by writer, the
+  rasterizer's counters starting on their own line (all access is by
+  field name; struct copies still work).
+- Setting `g3_queue_fast` (SYSTEM "3D queue fast path (exp.)", default
+  0, read live): `defer_reserve` reads `s_q.tail` only when the free space
+  last seen (`tailSeen`, which only lags) is too small; `defer_run_until`
+  publishes the tail every `DEFER_TAIL_BATCH` (2048) words and at the end
+  of the run, which is all `defer_wait_empty` waits for; the per-vertex
+  VRAMCNT check reads 0x240 and 0x244 as two words (0x247 WRAMCNT masked)
+  instead of seven byte reads and a `memcmp`. Records, order and payloads
+  are identical, so the picture is the same. Off runs the old code.
+- New quiet-mode line every 4 s (`src/system/main.c`):
+  `[PERF] map draw 4 s: N draws, avg X ms, worst Y ms; 3D commands C per
+  draw, Z ns each on the game thread (3D queue fast path on|off)`.
+  Compare a stretch of the same route with the setting off and on.
+
+Not built in the cloud (no devkitARM); syntax-checked with clang for
+ARM, and the queue logic was stress-tested in a host model
+(producer/consumer threads, wrap and full queue, fast path toggled every
+round). Unmeasured on hardware: the gain is a guess until the owner's
+log shows the `[PERF] map draw` line both ways. Separate from PR 108
+(`core_layout`); both touch `settings.c`, `config.c` and these docs, so
+whichever merges second needs a small conflict fix.
+
 ## Stock defaults = the owner's config (claude/project-thread-c7nemg)
 
 2026-12-09, for the public release (the port now has a Reddit page): the
