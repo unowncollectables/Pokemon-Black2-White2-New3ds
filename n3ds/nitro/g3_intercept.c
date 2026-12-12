@@ -710,9 +710,11 @@ static bool defer_start_worker(void) {
         Log_Line("G3THR", "completion event unavailable; polling the worker");
     }
     /* Core 2, below the compositor (0x30): the worker takes the time
-     * the presenter leaves, and never delays a present. 64 KiB stack,
-     * as the game thread has, for the rasterizer's software paths. */
-    return Workers_StartStack("g3", defer_worker_main, 0x31, 2, 64 * 1024, &s_deferWorker);
+     * the presenter leaves, and never delays a present. With
+     * core_layout GAME CORE 2 it runs on core 0, below the present
+     * loop, so the game thread has core 2 alone. 64 KiB stack, as the
+     * game thread has, for the rasterizer's software paths. */
+    return Workers_StartStack("g3", defer_worker_main, 0x31, Workers_G3Core(), 64 * 1024, &s_deferWorker);
 }
 
 /* Apply a requested mode (init, and every swap). */
@@ -737,8 +739,12 @@ static void defer_apply(void) {
         __atomic_store_n(&s_qPub, s_qHead, __ATOMIC_RELEASE);
         s_mtxSent = s_deferVramSent = s_deferRegsSent = false;
         s_deferSwapHeld = PbW2_G3RasterSwapPending();
-        static const char *const names[] = {"direct", "deferred on the game thread", "on the g3 worker, core 2"};
-        Log_Line("G3THR", "g3_thread=%d active (%s)", s_defer, names[s_defer]);
+        static const char *const names[] = {"direct", "deferred on the game thread", "on the g3 worker"};
+        if (s_defer == 2) {
+            Log_Line("G3THR", "g3_thread=%d active (%s, core %d)", s_defer, names[s_defer], Workers_G3Core());
+        } else {
+            Log_Line("G3THR", "g3_thread=%d active (%s)", s_defer, names[s_defer]);
+        }
     }
 }
 

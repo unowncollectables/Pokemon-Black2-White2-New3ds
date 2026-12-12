@@ -4,6 +4,54 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Core layout for field stutter (claude/project-thread-sm39kp)
+
+2026-12-12. The owner's build 110 log (commit 0a36fdafd, stock config,
+verbose, several hours of play) showed routes at 24-29 fps with about 1,100
+`[SPIKE]` frames of 50 ms or more. In those frames the work was the same as
+in normal ones (same 3D command counts, no SD fills, no LZ, ~1 KiB VRAM, 3D
+worker waits ~0), but the game thread took 2-3 times as long: median spike
+update 17-21 ms and map draw 16-19 ms against 4 ms and 3 ms normally. The
+boot probe in the same log says why the game's own core is the suspect: core
+3, where the game thread has always run, is ~15% slower than cores 0 and 2
+on the same jobs and loses 18.6 ms of every 200 ms (73 gaps, longest 1.9 ms)
+to other threads at priority 0x30; cores 0 and 2 lose nothing. Core 3 is
+shared with the 3DS system. SoulSilver runs its game on core 0.
+
+Setting `core_layout` (SYSTEM "Core layout (exp.)", default **0 CLASSIC**,
+takes effect at next launch; `n3ds/source/workers.c`):
+- CLASSIC (0): unchanged. Game thread core 3; 3D worker and every helper
+  (audio, io, prefetch, compose, rowsplit, readback, texconv2) core 2;
+  texconv0 and netcheck core 0.
+- GAME CORE 2 (1): the game thread runs alone on core 2 (falls back to core 3
+  if refused). The 3D worker (`g3`, 0x31) moves to core 0, below the present
+  loop, which sleeps in `gspWaitForVBlank`. Audio, io, prefetch, compose,
+  rowsplit, readback and the first texture lane (named `texconv3`) move to
+  core 3. Under `PBW2_N3DS` the DS sound thread runs inline, and only the
+  network libraries create real DS OS threads (core 0, 0x31-0x3F), so
+  nothing offline competes with the 3D worker on core 0.
+- `Workers_GameCore` / `Workers_HelperCore` / `Workers_G3Core` read the key
+  once (first call is `PbW2_SpeedCheck` in `main()`, after `Settings_Init`).
+  Every worker creation site asks them instead of a literal core.
+- Locks between the moved threads are LightLocks (build 98), so they are
+  safe across cores; no thread assumes it shares a core with another.
+
+Logs to compare CLASSIC against GAME CORE 2 (tag `PERF`, so quiet mode
+keeps them):
+- `[3DS] core layout ...: game thread core N, 3D worker core N, other helpers
+  core N` once at boot, and `[3DS] worker ... on core N` for each worker.
+- `[PERF] game ticks 4 s: A on time, B one VBlank late, C two or more late;
+  longest X ms (game thread core N)` every 4 s from `LogFramePhases`
+  (`src/system/main.c`): main-loop iterations by VBlanks taken (16.715 ms
+  each, rounded). B and C are the stutter.
+- `[PERF] GX swaps` fps; verbose only: `[PERF2] main-loop` update/render,
+  `[SPIKE]` count, `[FPS60]` frames over 36 ms and resting.
+
+Unknowns: whether core 3's steal hurts audio (0x20, highest there) or the
+compose/readback helpers the game waits on; whether the 3D worker keeps up
+on core 0 next to texconv0 and the present loop. If GAME CORE 2 proves
+better on hardware, the owner can make it the default.
+
 ## Stock defaults = the owner's config (claude/project-thread-c7nemg)
 
 2026-12-09, for the public release (the port now has a Reddit page): the

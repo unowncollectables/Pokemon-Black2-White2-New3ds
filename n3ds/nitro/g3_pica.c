@@ -701,7 +701,10 @@ static void upload_split_ensure(void) {
     if (s_uploadTried) return;
     s_uploadTried = true;
     static const ThreadFunc entry[UPLOAD_HELPERS] = {upload_helper_core2, upload_helper_core0};
-    static const int core[UPLOAD_HELPERS] = {2, 0};
+    /* The helper core (2, or 3 with core_layout GAME CORE 2) and core 0. */
+    const int core[UPLOAD_HELPERS] = {Workers_HelperCore(), 0};
+    static const char *const name[UPLOAD_HELPERS] = {"texconv2", "texconv0"};
+    static const char *const name3[UPLOAD_HELPERS] = {"texconv3", "texconv0"};
     unsigned started = 0;
     for (unsigned i = 0; i < UPLOAD_HELPERS; ++i) {
         if (R_FAILED(svcCreateEvent(&s_uploadKick[i], RESET_ONESHOT)) ||
@@ -710,7 +713,7 @@ static void upload_split_ensure(void) {
         /* The readback split's priority: above the compose (0x30) and
          * 3D (0x31) workers, below audio (0x20) and IO (0x28). The game
          * thread is waiting on these conversions. */
-        if (Workers_Start(i ? "texconv0" : "texconv2", entry[i], 0x2C, core[i], &s_uploadWorker[i])) ++started;
+        if (Workers_Start(core[0] == 3 ? name3[i] : name[i], entry[i], 0x2C, core[i], &s_uploadWorker[i])) ++started;
     }
     Log_Line("GPU", "upload split: %u of %u helper threads started", started, UPLOAD_HELPERS);
 }
@@ -1119,7 +1122,7 @@ static bool split_ensure(void) {
     }
     /* Above the compose worker (0x30) on the same core: the game
      * thread is waiting on this half. */
-    if (!Workers_Start("readback", split_worker_main, 0x2C, 2, &s_splitWorker)) {
+    if (!Workers_Start("readback", split_worker_main, 0x2C, Workers_HelperCore(), &s_splitWorker)) {
         Log_Line("GPU", "readback split: worker start failed, convert stays on one thread");
         return false;
     }

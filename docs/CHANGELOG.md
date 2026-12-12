@@ -5,6 +5,14 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-12
+
+- Field stutter: new setting `core_layout` (SYSTEM "Core layout (exp.)", off by default, next launch). GAME CORE 2
+  runs the game thread alone on core 2 instead of core 3, which the 3DS system shares (build 110: core 3 lost
+  ~9% to other threads and hitch frames ran the same work 2-3x slower); the 3D worker moves to core 0 and the other
+  helpers to core 3. New `[PERF] game ticks` line every 4 s counts main-loop ticks that ran one or more VBlanks
+  late, and `[3DS] core layout` at boot says which core runs what.
+
 ## 2026-12-09
 
 - Stock defaults are now the owner's everyday config, for the public release: fit + sharp scaling, stereo

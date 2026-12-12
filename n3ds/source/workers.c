@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "workers.h"
 
+#include "config.h"
 #include "log.h"
 #include "pbw2_port.h"
 
@@ -58,6 +59,30 @@ bool Workers_StartStack(const char *name, ThreadFunc fn, int prio, int core, siz
     Log_Line("3DS", "worker %s on core %d (%d threads, budget %d)", name, worker->core, s_count + 1,
              PBW2_THREAD_BUDGET);
     return true;
+}
+
+static int s_layout = -1;
+
+int Workers_CoreLayout(void) {
+    /* First called from main() before any worker or the game thread
+     * starts, so the cache is set before a second thread can read it. */
+    if (s_layout < 0) {
+        int layout = PbW2_ConfigGetInt("core_layout", 0);
+        s_layout = (layout == 1) ? 1 : 0;
+    }
+    return s_layout;
+}
+
+int Workers_GameCore(void) {
+    return Workers_CoreLayout() == 1 ? 2 : 3;
+}
+
+int Workers_HelperCore(void) {
+    return Workers_CoreLayout() == 1 ? 3 : 2;
+}
+
+int Workers_G3Core(void) {
+    return Workers_CoreLayout() == 1 ? 0 : 2;
 }
 
 bool Worker_Run(Worker *worker) {
