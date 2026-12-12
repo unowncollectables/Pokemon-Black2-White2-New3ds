@@ -255,6 +255,7 @@ static const RowDef s_systemRows[] = {
     { "Fog on the GPU", "gpu_fog", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw rain and haze fog with the 3DS GPU's own fog unit. Off draws fog frames in software, as before (very slow in the rain)." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "2D draw split", "compose_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw the screen's 2D layers on two CPU cores at once, top half and bottom half. Same picture, faster menus and 2D screens." },
+    { "3D queue fast path (exp.)", "g3_queue_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D worker thread ON, hand 3D commands to the worker with less back and forth between the two CPU cores. Same picture, cheaper map drawing. Off works as before." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "3D worker thread (exp.)", "g3_thread", kG3ThreadLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "ON moves the 3D transform to a second CPU core, like SoulSilver. Same picture, faster field. CHECK takes the same path on one core, for comparison." },
     { "C-Gear wireless", "cgear_radio", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "ON: the game sees wireless as allowed and the DS radio as there with nobody in range, so the C-Gear turns on and searches quietly instead of showing a wireless error. Playing with other 3DS consoles comes later. Never touches the save." },
@@ -438,6 +439,7 @@ static void apply_display(void) {
     PbW2_G3RasterSetTexStateCache(false);
     PbW2_G3RasterSetGpuFog(PbW2_ConfigGetBool("gpu_fog", true));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
+    PbW2_G3SetQueueFast(PbW2_ConfigGetBool("g3_queue_fast", false));
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 2));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 2));
     PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", true));

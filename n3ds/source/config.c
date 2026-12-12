@@ -56,6 +56,7 @@ static const struct {
     { "battle60", 0 },
     { "battery_warn", 1 },
     { "gx_fast", 1 },
+    { "g3_queue_fast", 0 },
     { "g3_thread", 2 },
     { "zlzr_mode", 0 },
     { "cstick_mode", 1 },

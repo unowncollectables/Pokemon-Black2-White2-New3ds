@@ -5,6 +5,14 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-12
+
+- 3D queue fast path: with the 3D worker thread ON, the game thread and the worker stop taking the queue's
+  counters from each other on every 3D command (own cache lines, tail read and published in batches), and the
+  vertex's VRAM bank check reads two words. Same picture. Setting `g3_queue_fast`, SYSTEM "3D queue fast path
+  (exp.)", off by default. New `[PERF] map draw 4 s` line: map draw time per drawn frame and game-thread time
+  per 3D command, to compare off and on.
+
 ## 2026-12-09
 
 - Stock defaults are now the owner's everyday config, for the public release: fit + sharp scaling, stereo
