@@ -16,4 +16,16 @@ bool Worker_Run(Worker *worker);
 void Workers_Shutdown(void);
 int Workers_Count(void);
 
+/* Which CPU core each thread runs on (setting core_layout, read once at
+ * the first call; it takes effect at the next launch).
+ *   0 CLASSIC:     game thread on core 3; the 3D worker and every other
+ *                  helper on core 2. The layout of every build to 110.
+ *   1 GAME CORE 2: game thread alone on core 2; the 3D worker on core 0
+ *                  (below the present loop); the other helpers on core 3,
+ *                  the core the 3DS system shares. */
+int Workers_CoreLayout(void);
+int Workers_GameCore(void);
+int Workers_HelperCore(void);
+int Workers_G3Core(void);
+
 #endif

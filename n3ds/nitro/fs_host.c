@@ -1133,7 +1133,7 @@ static void pf_worker_main(void *arg) {
 
 void PbW2_PrefetchStart(void) {
     if (!PbW2_ConfigGetBool("zone_prefetch", true)) return;
-    if (!Workers_Start("prefetch", pf_worker_main, 0x3F, 2, NULL)) {
+    if (!Workers_Start("prefetch", pf_worker_main, 0x3F, Workers_HelperCore(), NULL)) {
         Log_Line("FS", "zone prefetch: worker refused; feature off");
     }
 }

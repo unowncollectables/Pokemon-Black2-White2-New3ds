@@ -28,7 +28,7 @@ static void Io_Thread(void *arg) {
 }
 
 void Io_Start(void) {
-    if (Workers_Start("io", Io_Thread, 0x28, 2, NULL)) {
+    if (Workers_Start("io", Io_Thread, 0x28, Workers_HelperCore(), NULL)) {
         Log_Line("3DS", "IO worker running (save backup poll)");
     }
 }

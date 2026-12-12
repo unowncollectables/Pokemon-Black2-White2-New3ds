@@ -128,6 +128,11 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
         u64 updWin[UPD_COUNT], updWorst[UPD_COUNT];
         u32 readCalls, readBytes, readUsec;
         u32 worstReadCalls, worstReadBytes, worstReadUsec;
+        /* Main-loop iterations by how many VBlanks each took (field
+         * stutter, setting core_layout): one is on time, two is one
+         * VBlank late (a 30 fps field tick shown for 50 ms), three or
+         * more is a hitch the eye sees. */
+        u32 vblanks[3];
     } profile;
     /* Counter values at the end of the previous frame. */
     static u64 lastWait, lastUncompress;
@@ -166,6 +171,12 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
         u64 phases[5] = { updateEnd - start, swapEnd - updateEnd, waitEnd - swapEnd, transferEnd - waitEnd,
                           finish - transferEnd };
         u64 total = finish - start;
+        {
+            /* One 3DS VBlank is 16.715 ms (59.83 Hz). */
+            u64 period = OS_MilliSecondsToTicks(16715) / 1000;
+            u64 vblanks = (total + period / 2) / period;
+            profile.vblanks[vblanks <= 1 ? 0 : vblanks == 2 ? 1 : 2]++;
+        }
         if (total > profile.worstTotal) {
             profile.worstTotal = total;
             for (unsigned i = 0; i < 5; ++i)
@@ -252,6 +263,15 @@ static void LogFramePhases(u64 start, u64 updateEnd, u64 swapEnd, u64 waitEnd, u
                      (unsigned)((now->estCmdOtherTicks - gxSnap.estCmdOtherTicks) / 268ull / n),
                      (now->fastScreenHits - gxSnap.fastScreenHits) / n, (now->trisIn - gxSnap.trisIn) / n);
         }
+        /* Main-loop ticks by VBlanks taken, in the quiet log too (tag
+         * PERF): the number to compare between core_layout CLASSIC
+         * and GAME CORE 2. */
+        Log_Line("PERF",
+                 "game ticks 4 s: %u on time, %u one VBlank late, %u two or more late; longest %u ms (game thread "
+                 "core %d)",
+                 (unsigned)profile.vblanks[0], (unsigned)profile.vblanks[1], (unsigned)profile.vblanks[2],
+                 (unsigned)(OS_TicksToMicroSeconds(profile.worstTotal) / 1000), GameThread_Core());
+        profile.vblanks[0] = profile.vblanks[1] = profile.vblanks[2] = 0;
         /* Report frames that exceed the two-VBlank field cadence by
          * at least one edge. The fill details belong to that frame. */
         {

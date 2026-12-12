@@ -375,7 +375,7 @@ void Audio_Start(void) {
     apply_clipping();
     ndspSetMasterVol((float)s_masterVolume / 127.0f);
     LightLock_Init(&s_request.lock);
-    s_request.ready = Workers_Start("audio", Audio_Thread, 0x20, 2, NULL);
+    s_request.ready = Workers_Start("audio", Audio_Thread, 0x20, Workers_HelperCore(), NULL);
     if (!s_request.ready && s_origDriver) {
         Log_Error("AUDIO", "audio worker did not start; original sound driver off, port driver used");
         s_origDriver = false;

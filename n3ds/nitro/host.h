@@ -64,6 +64,9 @@ void Pbw2_FramePaceFrameDone(void);
 void Pbw2_HostGamePhaseSet(int phase);
 int Pbw2_HostGamePhase(void);
 const char *Pbw2_HostGamePhaseName(int phase);
+/* The CPU core the game thread runs on (game_thread.c; setting
+ * core_layout), -1 before it starts. */
+int GameThread_Core(void);
 
 bool NitroHost_Nitrofs(void);
 uint32_t NitroHost_ProbeBytes(void);
