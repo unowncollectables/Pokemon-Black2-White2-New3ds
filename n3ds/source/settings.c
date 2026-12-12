@@ -191,7 +191,7 @@ enum {
      * with the 2D draw split and GPU present, checked below) and LOOK (ROWS display rows + Scale +
      * stereo_2d + 3D strength + sharp menu text); the old 8 silently aliased LOOK's rows past index 7 into the
      * next tab's stage cells. */
-    MAX_ROWS = 32,
+    MAX_ROWS = 40,
 };
 __attribute__((unused)) static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
 
@@ -254,6 +254,7 @@ static const RowDef s_systemRows[] = {
     { "Readback split", "readback_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert the 3D picture on two CPU cores at once. Same picture, less time on the game's thread." },
     { "Fog on the GPU", "gpu_fog", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw rain and haze fog with the 3DS GPU's own fog unit. Off draws fog frames in software, as before (very slow in the rain)." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
+    { "Bigger texture cache (exp.)", "tex_cache_plus", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Keep up to 4096 3D textures instead of 1024, found faster, and reuse one whose picture is already loaded. Fewer texture uploads while walking. Same picture." },
     { "2D draw split", "compose_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw the screen's 2D layers on two CPU cores at once, top half and bottom half. Same picture, faster menus and 2D screens." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "3D worker thread (exp.)", "g3_thread", kG3ThreadLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "ON moves the 3D transform to a second CPU core, like SoulSilver. Same picture, faster field. CHECK takes the same path on one core, for comparison." },
@@ -449,6 +450,7 @@ static void apply_display(void) {
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", true));
     PbW2_PicaSetUploadSplit(PbW2_ConfigGetBool("upload_split", true));
+    PbW2_PicaSetTextureCachePlus(PbW2_ConfigGetBool("tex_cache_plus", false));
     PbW2_Fps60SetMode(PbW2_ConfigGetBool("fps60", true));
     PbW2_Fps60SetBattle(PbW2_ConfigGetBool("battle60", false));
 #endif

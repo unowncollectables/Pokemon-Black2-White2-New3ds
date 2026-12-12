@@ -4,6 +4,48 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Bigger texture cache (claude/project-thread-sm39kp-texcache)
+
+2026-12-12, from the owner's build 110 log (hours on routes): every 4 s
+window uploaded 350-385 textures to the PICA cache and evicted exactly as
+many, with the cache at about 2.2 MiB of its 16 MiB budget. Every one of
+the 1024 slots was live, average texture about 2 KiB: slot-bound, the
+same picture the 256-slot cache showed before it was raised to 1024. The
+cache key (`texture_cache_key` in `g3_raster.c`) carries VRAM write
+stamps (`revision[0..3]`) as well as FNV hashes of the texel and palette
+bytes (`revision[4..5]`), so a texture whose VRAM is rewritten -- even
+with bytes it showed before, as animated tiles do -- gets a new key and
+is converted again. Uploads are about 0.4 ms of conversion per 3D frame
+plus a linear alloc/free each.
+
+Setting `tex_cache_plus` (SYSTEM "Bigger texture cache (exp.)", off by
+default), in `n3ds/nitro/g3_pica.c`:
+
+- Off: 1024 slots (`PICA_TEXTURE_SLOTS_STOCK`), the slot hint and scans,
+  the full key -- the same slots chosen as before. The arrays are sized
+  for 4096 (`PICA_TEXTURE_SLOTS`), about 0.5 MiB more BSS.
+- On: 4096 slots; lookups go through a hash index (`s_texBucket`, top
+  12 bits of the tag, chained through `s_texChain`), the lowest free
+  slot comes from a used-slot bitmap, and the least recently used
+  texture is the tail of a list ordered by last use (hits and uploads
+  move a slot to the head, so a pinned tail means all are pinned). The
+  key drops the write stamps and keeps the content hashes, param,
+  palette and bank mapping. The risk: two different pictures at the
+  same address, format and palette whose 32-bit texel (and palette)
+  hashes collide would share one cached texture.
+- Switching is applied at the next `PbW2_PicaBegin`: fence, evict all,
+  reset the index (`tex_plus_switch`, logged as `[GPU] bigger texture
+  cache: on/off`). One frame converts every texture again.
+- Both modes log `[GPU] texture misses this window`: misses, how many
+  were the same picture still cached under an older VRAM write (hits
+  with it on), and how many were textures evicted lately (a 512-entry
+  ring of content tags; hits with more slots). Compare a walk off and on
+  with the `uploads this window` line.
+- A host model of the index (hash, bitmap, list against brute-force
+  scans, both modes, pinned overflow) passed; not yet run on hardware.
+- `MAX_ROWS` in `settings.c` is 40 (was 32) so the SYSTEM tab has room
+  for this and the other open setting PRs.
+
 ## Stock defaults = the owner's config (claude/project-thread-c7nemg)
 
 2026-12-09, for the public release (the port now has a Reddit page): the
