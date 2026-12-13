@@ -14,7 +14,7 @@
  *   sed 's/"yield"/"pause"/' n3ds/nitro/g3_intercept.c > /tmp/g3i_host.c
  *   gcc -O2 -pthread -DPBW2_N3DS -DPBW2_LINK_GAME=1 -DG3I_SRC='"/tmp/g3i_host.c"' \
  *       -In3ds/tests/g3_handoff -In3ds/nitro -In3ds/source -Ilib/nitro/include -Ilib/twl/include \
- *       n3ds/tests/g3_handoff.c -o /tmp/g3_handoff && /tmp/g3_handoff
+ *       n3ds/tests/g3_handoff.c -o /tmp/g3_handoff && /tmp/g3_handoff [seeds] [frames] [fast]
  *
  * The stream: field-like frames of FIFO sends (whole packets, packets
  * split across sends, swaps and held-swap BEGINs inside a send) and
@@ -92,6 +92,8 @@ struct Worker {
     ThreadFunc fn;
     int run;
 };
+/* Set from the command line: every run with g3_queue_fast on. */
+static bool s_queueFastRuns;
 static Worker s_worker;
 static void *worker_entry(void *arg) {
     s_worker.fn(arg);
@@ -106,6 +108,9 @@ bool Workers_StartStack(const char *name, ThreadFunc fn, int prio, int core, siz
 }
 bool Worker_Run(Worker *w) {
     return __atomic_load_n(&w->run, __ATOMIC_ACQUIRE);
+}
+int Workers_G3Core(void) {
+    return 2;
 }
 void Workers_Shutdown(void) {
     __atomic_store_n(&s_worker.run, 0, __ATOMIC_RELEASE);
@@ -248,6 +253,9 @@ void PbW2_G3RasterQueuedSwap(u32 flags, bool capture) {
     __atomic_store_n(&s_swapPending, s_holdSwaps, __ATOMIC_RELEASE);
 }
 void PbW2_G3RasterPublishQueuedSwap(void) {}
+u32 PbW2_G3RasterGpuSourceBanks(void) {
+    return 0;
+}
 void PbW2_G3RasterDeferSwap(bool enabled) {
     log_put(0xDEF50000u | enabled);
 }
@@ -400,6 +408,7 @@ static void run(int handMode, u64 seed, const char *path, unsigned frames) {
     s_quiet = true;
     memset(pbw2_io, 0, sizeof pbw2_io);
     PbW2_G3SetDeferMode(2);
+    PbW2_G3SetQueueFast(s_queueFastRuns);
     PbW2_G3SetHandoff(handMode == 1);
     PbW2_G3InterceptInit();
     static u8 replayState[sizeof(InterceptState)];
@@ -497,6 +506,8 @@ static long compare(const char *a, const char *b) {
 int main(int argc, char **argv) {
     unsigned seeds = argc > 1 ? (unsigned)atoi(argv[1]) : 6;
     unsigned frames = argc > 2 ? (unsigned)atoi(argv[2]) : 400;
+    /* "fast": every run with the 3D queue fast path (g3_queue_fast) on. */
+    s_queueFastRuns = argc > 3 && !strcmp(argv[3], "fast");
     int fails = 0;
     for (unsigned s = 0; s < seeds; ++s) {
         u64 seed = 0x9e3779b97f4a7c15ull ^ ((u64)s * 0x100000001b3ull) ^ 1;
