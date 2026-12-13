@@ -5,6 +5,14 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-13
+
+- 3D hand-off: with the 3D worker thread on, the game thread follows only the matrix commands and box tests
+  and hands every FIFO send to the worker as it came (whole packets), instead of decoding and recording each
+  command with its matrices; the worker keeps its own copy of the matrix state, checked against the game
+  thread's every 32 records. Setting `g3_handoff`, SYSTEM "3D hand-off (exp.)", off by default; not used while
+  the 3D slider is up. New `[G3THR]` hand-off line. Host test `n3ds/tests/g3_handoff.c`.
+
 ## 2026-12-09
 
 - Stock defaults are now the owner's everyday config, for the public release: fit + sharp scaling, stereo

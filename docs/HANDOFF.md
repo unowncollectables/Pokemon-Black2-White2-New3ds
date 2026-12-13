@@ -4,6 +4,61 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## 3D hand-off to the worker (claude/project-thread-sm39kp-handoff)
+
+2026-12-13, from the owner's build 110 log (hours on routes, `g3_thread`
+ON): with the worker on, the game thread still decodes every 3D command
+and records it with its inputs, about 8 ms of a field frame's ticks
+(about 18 FIFO sends, 14k words) on the game core, while the worker is
+busy about 14 ms. The game thread only needs the matrix state for itself
+(`G3X_GetClipMtx`, `G3X_GetVectorMtx`, the box test's GXSTAT answer).
+
+- Setting `g3_handoff` (SYSTEM "3D hand-off (exp.)", off by default,
+  live). Active only with `g3_thread` ON (mode 2), and not while stereo
+  replay records or replays a frame (`s_recActive`, `s_replaying`): the
+  replay re-runs recorded commands on the game thread's state.
+- Game thread (`hand_fifo`, `hand_command` in `g3_intercept.c`): runs
+  only the matrix commands (0x10-0x1c) and BOX_TEST through
+  `g3_command_impl`; a FIFO send goes to the queue as `DEFER_HFIFO`
+  blocks of whole packets (at most 8,192 words), with the VRAMCNT and
+  frame register records before the block when it has a vertex or a
+  BEGIN; a direct command goes as `DEFER_HCMD`. A packet with
+  SWAP_BUFFERS, or a BEGIN while a swap is held, goes through
+  `PbW2_G3Command` as before; a packet a send ends inside of finishes
+  through `PbW2_G3FifoWord` (counted as split).
+- Runner: keeps its own `InterceptState` (`s_hand`) and runs every
+  command on it (`hand_run_command`, the matrix arithmetic of
+  `g3_command_impl` without the clip cache; the clip matrix is
+  `MTX_Concat44(position, projection)` on the first vertex after a
+  change, as `G3X_GetClipMtx` builds it).
+- Staying in step: `DEFER_HSYNC` copies the game thread's state into
+  `s_hand` whenever they may differ (first record, after the old path
+  ran a matrix command, after a replay's state restore, after init).
+  Every 32 hand-off records `DEFER_HCHECK` sends the game thread's four
+  matrices, mode and depth; a difference is counted and the next record
+  resends the state.
+- Off: the old path, unchanged; only the frame counter for the log line
+  runs.
+- `[G3THR] 600 frames: 3D hand-off on|off: N FIFO blocks (N words) and
+  N single commands handed over; N state copies, N checks, N mismatches;
+  N packets split across sends; N frames on the old path for the 3D
+  slider`. Mismatches should be 0. Compare the `[PERF2]` gx and
+  `[SPIKE]` lines with the setting off and on; `[PERF2]`'s fifo and
+  command counters only count the old path.
+- Host test `n3ds/tests/g3_handoff.c` (build line in its header): the
+  real intercept with a real worker thread, a random field-like stream
+  (FIFO sends with split packets, swaps and held-swap BEGINs inside
+  sends, direct commands, box tests, VRAMCNT and register changes, swap
+  windows, recorded and replayed frames) run with the hand-off off, on
+  and switched at random; every rasterizer call (opcode, arguments,
+  matrices read, VRAMCNT and frame registers in force) and every game
+  thread read must match. 20 seeds of 400 frames match with 0
+  mismatches; a one-character bug in the runner's PUSH is caught. On
+  the PC the game thread spent about a third of the time per FIFO word.
+- Risk: a 3D command whose result the game reads back that the game
+  thread no longer runs: none known. POS_TEST and VEC_TEST already ran
+  on the worker before this.
+
 ## Stock defaults = the owner's config (claude/project-thread-c7nemg)
 
 2026-12-09, for the public release (the port now has a Reddit page): the

@@ -57,6 +57,7 @@ static const struct {
     { "battery_warn", 1 },
     { "gx_fast", 1 },
     { "g3_thread", 2 },
+    { "g3_handoff", 0 },
     { "zlzr_mode", 0 },
     { "cstick_mode", 1 },
     { "stereo_strength", 0 },

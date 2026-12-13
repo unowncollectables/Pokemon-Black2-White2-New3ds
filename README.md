@@ -207,6 +207,7 @@ off is the first thing to try.
 | Readback / texture convert / 2D draw split | On | Share work across CPU cores. |
 | GX fast paths | On | Faster 3D command decoding. |
 | 3D worker thread *(exp.)* | ON | 3D transform on a second CPU core. |
+| 3D hand-off *(exp.)* | Off | With the 3D worker thread on, hand the field's 3D drawing to it whole, leaving the game more time each frame. |
 | 60 fps field *(exp.)* | On | In-between pictures in the overworld. |
 | 60 fps battles *(exp.)* | Off | Battles at the DS's full speed. See known issues. |
 | GPU present *(exp.)* | Off | Upscale the top screen on the GPU; shows a few frames late. |
