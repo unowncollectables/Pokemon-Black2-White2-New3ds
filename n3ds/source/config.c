@@ -57,6 +57,7 @@ static const struct {
     { "battle60", 0 },
     { "battery_warn", 1 },
     { "gx_fast", 1 },
+    { "g3_queue_fast", 0 },
     { "g3_thread", 2 },
     { "zlzr_mode", 0 },
     { "cstick_mode", 1 },
@@ -80,6 +81,7 @@ static const struct {
     { "wild_vis", 2 },
     { "zone_prefetch", 1 },
     { "boot_prefetch", 1 },
+    { "core_layout", 0 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };

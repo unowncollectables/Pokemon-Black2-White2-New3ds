@@ -170,6 +170,7 @@ typedef struct {
 static const char *const kBoolLabels[] = { "OFF", "ON" };
 static const char *const kGpuComposeLabels[] = { "OFF", "CENSUS", "DRAW" };
 static const char *const kG3ThreadLabels[] = { "OFF", "CHECK", "ON" };
+static const char *const kCoreLayoutLabels[] = { "CLASSIC", "GAME CORE 2" };
 static const char *const kLoudnessLabels[] = { "ORIGINAL", "CLEAN", "LOUD", "MAX" };
 static const char *const kSoundDriverLabels[] = { "PORT", "ORIGINAL" };
 static const char *const kWildLabels[] = { "OFF", "WILD", "WILD + TOWNS" };
@@ -256,8 +257,10 @@ static const RowDef s_systemRows[] = {
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "Bigger texture cache (exp.)", "tex_cache_plus", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Keep up to 4096 3D textures instead of 1024, found faster, and reuse one whose picture is already loaded. Fewer texture uploads while walking. Same picture." },
     { "2D draw split", "compose_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw the screen's 2D layers on two CPU cores at once, top half and bottom half. Same picture, faster menus and 2D screens." },
+    { "3D queue fast path (exp.)", "g3_queue_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D worker thread ON, hand 3D commands to the worker with less back and forth between the two CPU cores. Same picture, cheaper map drawing. Off works as before." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "3D worker thread (exp.)", "g3_thread", kG3ThreadLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "ON moves the 3D transform to a second CPU core, like SoulSilver. Same picture, faster field. CHECK takes the same path on one core, for comparison." },
+    { "Core layout (exp.)", "core_layout", kCoreLayoutLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "GAME CORE 2 gives the game its own CPU core, away from the one the 3DS system shares, for less field stutter. The 3D worker moves to core 0, other helpers to core 3. Takes effect at next launch." },
     { "C-Gear wireless", "cgear_radio", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "ON: the game sees wireless as allowed and the DS radio as there with nobody in range, so the C-Gear turns on and searches quietly instead of showing a wireless error. Playing with other 3DS consoles comes later. Never touches the save." },
     { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
@@ -439,6 +442,7 @@ static void apply_display(void) {
     PbW2_G3RasterSetTexStateCache(false);
     PbW2_G3RasterSetGpuFog(PbW2_ConfigGetBool("gpu_fog", true));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
+    PbW2_G3SetQueueFast(PbW2_ConfigGetBool("g3_queue_fast", false));
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 2));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 2));
     PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", true));
