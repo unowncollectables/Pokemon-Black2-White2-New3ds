@@ -228,7 +228,7 @@ static bool ComposeWorker_Ensure(void) {
         Log_Line("GX", "compose worker: event create failed, serial compose");
         return false;
     }
-    if (!Workers_Start("compose", Compose_WorkerMain, 0x30, 2, &s_composeWorker)) {
+    if (!Workers_Start("compose", Compose_WorkerMain, 0x30, Workers_HelperCore(), &s_composeWorker)) {
         Log_Line("GX", "compose worker: start failed, serial compose");
         return false;
     }
@@ -324,7 +324,7 @@ static bool RowSplit_Ensure(void) {
         Log_Line("PRES", "2D draw split: event create failed, one core");
         return false;
     }
-    if (!Workers_Start("rowsplit", RowSplit_WorkerMain, 0x2C, 2, &s_rowWorker)) {
+    if (!Workers_Start("rowsplit", RowSplit_WorkerMain, 0x2C, Workers_HelperCore(), &s_rowWorker)) {
         Log_Line("PRES", "2D draw split: helper start failed, one core");
         return false;
     }

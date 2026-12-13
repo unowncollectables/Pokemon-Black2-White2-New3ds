@@ -42,8 +42,11 @@ typedef enum {
  * with every one of the 256 slots live, evicting on EVERY upload.
  * The byte budget was never the binding constraint in the field;
  * the slot count was. Lookups check a slot hint first, then scan the
- * resident tags on a miss (see g3_pica.c). */
-enum { PICA_TEXTURE_SLOTS = 1024 };
+ * resident tags on a miss (see g3_pica.c).
+ * The bigger texture cache (setting tex_cache_plus, off by default)
+ * uses all PICA_TEXTURE_SLOTS; off keeps PICA_TEXTURE_SLOTS_STOCK, the
+ * 1024 slots above. PbW2_PicaTextureSlots says which is in use. */
+enum { PICA_TEXTURE_SLOTS = 4096, PICA_TEXTURE_SLOTS_STOCK = 1024 };
 
 enum {
     PICA_TEX_ALPHA_OPAQUE = 1u << 0,
@@ -81,6 +84,13 @@ enum { PICA_UPLOAD_LANES = 3 };
 void PbW2_PicaUploadBatchBegin(void);
 void PbW2_PicaUploadBatchEnd(void);
 void PbW2_PicaSetUploadSplit(bool enabled);
+/* Bigger texture cache (setting tex_cache_plus): 4096 slots found by
+ * a hash index and a use-ordered list, keyed by texture content rather
+ * than by when its VRAM was last written. Takes effect at the next
+ * frame begin, which empties the cache once. Logged on change. */
+void PbW2_PicaSetTextureCachePlus(bool enabled);
+/* Slots the texture cache uses now: 1024, or 4096 with the setting on. */
+unsigned PbW2_PicaTextureSlots(void);
 unsigned PbW2_PicaTextureAlpha(int texture);
 /* Diagnostics: how varied a resident texture's uploaded RGBA8 data is.
  * Returns the number of distinct texels in an even sample (capped at

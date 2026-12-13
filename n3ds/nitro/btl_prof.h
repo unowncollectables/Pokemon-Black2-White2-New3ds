@@ -47,25 +47,20 @@ extern uint64_t svcGetSystemTick(void);
  * each of its 3D draw phases. A phase's share is the difference of
  * two snapshots. Diagnostics only: nothing here feeds back into the
  * game or the picture. */
-typedef struct {
+typedef struct __attribute__((aligned(64))) {
+    /* Written on the game thread (the GX decoder, g3_intercept.c). */
     uint32_t active;
     uint64_t fifoTicks;
     uint32_t fifoCalls, fifoWords, fifoCmds, directCmds, matrixCmds;
-    uint32_t vertices, litNormals;
-    uint32_t trisIn, trisOffscreen, trisClipped, trisCulled, trisGpu, trisCpu;
-    /* Sampled split of fifoTicks (grok/mega-perf-2, verbose log mode
-     * only): one call in 64 of each kind is timed and charged x64, so
-     * the estimate costs ~1/64 of the tick reads a full split would. vtx = vertex transform and
-     * classify (emit_vertex before assembly), lit = NORMAL (lighting),
-     * mtx = matrix commands and clip-matrix rebuilds, tri = triangle
-     * submission (clip, viewport, parallax, batch), tex = the
-     * texture_state + gpu_material share of tri. */
-    uint64_t estVtxTicks, estLitTicks, estMtxTicks, estTriTicks, estTexTicks;
-    /* GX fast-path use (grok/mega-perf-3, setting gx_fast): packets
-     * dispatched whole, clip matrices reused on RESTORE / POP, lit
-     * normals served by the lighting memo, triangles whose material
-     * came from the material memo. Counts only. */
-    uint32_t fastPackets, fastClipHits, fastLitHits, fastMatHits, fastScreenHits, fastVtxHits;
+    /* GX fast-path use on the decoder side (grok/mega-perf-3, setting
+     * gx_fast): packets dispatched whole, clip matrices reused on
+     * RESTORE / POP. Counts only. */
+    uint32_t fastPackets, fastClipHits;
+    /* Sampled split (grok/mega-perf-2, verbose log mode only): one call
+     * in 64 of each kind is timed and charged x64, so the estimate
+     * costs ~1/64 of the tick reads a full split would. mtx = matrix
+     * commands and clip-matrix rebuilds (decoder side). */
+    uint64_t estMtxTicks;
     /* Command-level split of FIFO commands (grok/mega-perf-4, verbose
      * only, sampled like the est* stages): each FIFO command's whole
      * execution, by class - matrix (0x10-0x1c), vertex (0x23-0x28,
@@ -73,6 +68,22 @@ typedef struct {
      * other command. fifoTicks minus their sum is the decoder and
      * dispatch around the commands. */
     uint64_t estCmdMtxTicks, estCmdVtxTicks, estCmdOtherTicks;
+    /* Written by the rasterizer (g3_raster.c), which runs on the 3D
+     * worker with g3_thread ON: a cache line of their own, so the two
+     * cores do not take one line from each other on every command
+     * (claude/map-draw). */
+    uint32_t vertices __attribute__((aligned(64)));
+    uint32_t litNormals;
+    uint32_t trisIn, trisOffscreen, trisClipped, trisCulled, trisGpu, trisCpu;
+    /* Sampled split, rasterizer side: vtx = vertex transform and
+     * classify (emit_vertex before assembly), lit = NORMAL (lighting),
+     * tri = triangle submission (clip, viewport, parallax, batch), tex
+     * = the texture_state + gpu_material share of tri. */
+    uint64_t estVtxTicks, estLitTicks, estTriTicks, estTexTicks;
+    /* GX fast-path use, rasterizer side: lit normals served by the
+     * lighting memo, triangles whose material came from the material
+     * memo, screen and clip vertex reuse. Counts only. */
+    uint32_t fastLitHits, fastMatHits, fastScreenHits, fastVtxHits;
 } PbW2_G3ProfCounters;
 extern PbW2_G3ProfCounters PbW2_G3Prof;
 /* Frame split for the SPIKE line (src/system/main.c): cumulative
