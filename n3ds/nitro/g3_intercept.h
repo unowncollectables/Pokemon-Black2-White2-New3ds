@@ -48,6 +48,12 @@ void PbW2_G3SetFastPaths(bool enabled);
  * the raster reads. Applies at the next swap. */
 void PbW2_G3SetDeferMode(int mode);
 int PbW2_G3DeferMode(void);
+/* 3D hand-off (setting g3_handoff, off by default; g3_thread ON only):
+ * the game thread follows only the matrix and box test commands and
+ * hands the rest of the 3D command stream to the worker as it came,
+ * instead of recording every command with its matrices. Not while
+ * stereo replay records a frame (3D slider up). Game thread. */
+void PbW2_G3SetHandoff(bool enabled);
 /* Run every recorded command now (game thread; no-op when nothing is
  * queued or while a drain is already running). */
 void PbW2_G3DeferDrain(void);

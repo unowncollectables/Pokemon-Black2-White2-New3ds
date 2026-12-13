@@ -133,8 +133,30 @@ void PbW2_G3InterceptStateSave(void *dst) {
     state->clipDirty = s_clipDirty;
 }
 
+/* 3D hand-off (PbW2_G3SetHandoff). The game thread keeps its matrix
+ * state as always (G3X_GetClipMtx, G3X_GetVectorMtx and the box test
+ * read it) but runs only the matrix and box test commands; the queue
+ * carries the command stream itself, whole FIFO sends as one record,
+ * and the runner keeps its own copy of the matrix state (s_hand) and
+ * runs every command on it. The copy starts from a snapshot of the
+ * game thread's state (DEFER_HSYNC) whenever the two may differ, and
+ * every HAND_CHECK_EVERY records the game thread sends its matrices
+ * for the runner to compare (DEFER_HCHECK); a difference is counted
+ * and the next record resends the snapshot. */
+static unsigned char s_handWanted;  /* setting g3_handoff */
+static bool s_handSynced;           /* game thread: s_hand matches the game thread's state */
+static unsigned s_handSinceCheck;   /* game thread */
+static unsigned char s_handResync;  /* the runner sets it after a failed check */
+static unsigned s_handMismatches;   /* the runner adds, the log line reads and clears */
+static InterceptState s_hand;       /* the runner's copy */
+static struct {
+    unsigned blocks, blockWords, commands, syncs, checks, splitPackets, stereoFrames;
+} s_handStats;
+enum { HAND_SYNC_WORDS = (sizeof(InterceptState) + 3) / 4, HAND_CHECK_WORDS = 64 + 2, HAND_CHECK_EVERY = 32 };
+
 void PbW2_G3InterceptStateRestore(const void *src) {
     const InterceptState *state = src;
+    s_handSynced = false;
     memcpy(s_matrix, state->matrix, sizeof s_matrix);
     memcpy(s_positionStack, state->positionStack, sizeof s_positionStack);
     memcpy(s_vectorStack, state->vectorStack, sizeof s_vectorStack);
@@ -164,6 +186,7 @@ void PbW2_G3InterceptReplayEnd(void) {
 
 void PbW2_G3InterceptInit(void) {
     memset(&s_packet, 0, sizeof s_packet);
+    s_handSynced = false;
     for (unsigned i = 0; i < 4; ++i) {
         MTX_Identity44_(&s_matrix[i]);
     }
@@ -321,7 +344,25 @@ static void box_test(const u32 *params) {
  * publishes on the game thread at its next drain, since publish_swap
  * draws with citro3d. Capture frames and stereo replay frames keep the
  * synchronous swap. */
-enum { DEFER_CMD, DEFER_MTX, DEFER_VRAMCNT, DEFER_REGS, DEFER_SWAPMODE, DEFER_SWAP, DEFER_WRAP };
+/* Hand-off records (PbW2_G3SetHandoff), run on the runner's own matrix
+ * state s_hand:
+ *   DEFER_HSYNC    the game thread's InterceptState, copied into s_hand
+ *   DEFER_HFIFO    whole FIFO packets as the game sent them
+ *   DEFER_HCMD     one command, as PbW2_G3Command got it
+ *   DEFER_HCHECK   the game thread's four matrices, mode and depth */
+enum {
+    DEFER_CMD,
+    DEFER_MTX,
+    DEFER_VRAMCNT,
+    DEFER_REGS,
+    DEFER_SWAPMODE,
+    DEFER_SWAP,
+    DEFER_HSYNC,
+    DEFER_HFIFO,
+    DEFER_HCMD,
+    DEFER_HCHECK,
+    DEFER_WRAP
+};
 enum { DEFER_WORDS = 1u << 18, DEFER_MASK = DEFER_WORDS - 1 }; /* 1 MiB: several frames of field geometry */
 enum { DEFER_REGS_WORDS = (sizeof(PbW2_G3FrameRegs) + 3) / 4 };
 /* Mode 2 hands records to the worker in batches of this many words,
@@ -397,6 +438,10 @@ int PbW2_G3DeferMode(void) {
 }
 
 /* Run records up to head (the runner only). */
+static void hand_run_command(u32 opcode, const u32 *p);
+static void hand_run_block(const u32 *p, unsigned words);
+static void hand_run_check(const u32 *p);
+
 static void defer_run_until(u32 head) {
     u32 tail = __atomic_load_n(&s_qTail, __ATOMIC_ACQUIRE);
     bool wasRunning = t_deferRunning;
@@ -429,6 +474,18 @@ static void defer_run_until(u32 head) {
             break;
         case DEFER_SWAP:
             PbW2_G3RasterQueuedSwap(payload[0], payload[1] != 0);
+            break;
+        case DEFER_HSYNC:
+            memcpy(&s_hand, payload, sizeof s_hand);
+            break;
+        case DEFER_HFIFO:
+            hand_run_block(payload, words);
+            break;
+        case DEFER_HCMD:
+            hand_run_command((header >> 8) & 0xff, payload);
+            break;
+        case DEFER_HCHECK:
+            hand_run_check(payload);
             break;
         case DEFER_WRAP:
             words = DEFER_WORDS - pos - 1;
@@ -579,6 +636,8 @@ static void defer_publish(unsigned words) {
  * changed since the last record. Matrices: every command that takes
  * them (vertex, normal, texcoord, light vector; the rest ignore the
  * pointers, and sending them is harmless). */
+static void defer_input_regs(u32 opcode);
+
 static void defer_inputs(u32 opcode) {
     if (!s_mtxSent) {
         u32 *out = defer_reserve(DEFER_MTX, 0, 48);
@@ -588,6 +647,12 @@ static void defer_inputs(u32 opcode) {
         defer_publish(48);
         s_mtxSent = true;
     }
+    defer_input_regs(opcode);
+}
+
+/* VRAMCNT before a vertex and the frame registers before a BEGIN, each
+ * only when it changed since the last record. */
+static void defer_input_regs(u32 opcode) {
     if (opcode >= G3OP_VTX_16 && opcode <= 0x28) {
         /* Triangles complete on a vertex and bind textures there. */
         u8 vramcnt[7];
@@ -761,6 +826,7 @@ static unsigned defer_us(u64 ticks) {
 static void defer_frame_end(void) {
     defer_apply();
     static unsigned frames;
+    if (s_defer == 2 && s_recActive && __atomic_load_n(&s_handWanted, __ATOMIC_RELAXED)) ++s_handStats.stereoFrames;
     if (s_defer && ++frames >= 600) {
         const unsigned *n = s_deferStats.drains;
         const u64 *t = s_deferStats.waitTicks;
@@ -771,6 +837,17 @@ static void defer_frame_end(void) {
                  n[DRAIN_SWAP], defer_us(t[DRAIN_SWAP]), n[DRAIN_BEGIN], defer_us(t[DRAIN_BEGIN]), n[DRAIN_RASTER],
                  defer_us(t[DRAIN_RASTER]), n[DRAIN_FULL], defer_us(t[DRAIN_FULL]),
                  __atomic_exchange_n(&s_deferBusyUs, 0, __ATOMIC_RELAXED));
+        /* 3D hand-off: what went to the worker as it came, the state
+         * copies and checks, and why commands took the old path. */
+        Log_Line("G3THR",
+                 "%u frames: 3D hand-off %s: %u FIFO blocks (%u words) and %u single commands handed over; "
+                 "%u state copies, %u checks, %u mismatches; %u packets split across sends; %u frames on the "
+                 "old path for the 3D slider",
+                 frames, __atomic_load_n(&s_handWanted, __ATOMIC_RELAXED) ? "on" : "off", s_handStats.blocks,
+                 s_handStats.blockWords, s_handStats.commands, s_handStats.syncs, s_handStats.checks,
+                 __atomic_exchange_n(&s_handMismatches, 0, __ATOMIC_RELAXED), s_handStats.splitPackets,
+                 s_handStats.stereoFrames);
+        memset(&s_handStats, 0, sizeof s_handStats);
         frames = 0;
         memset(&s_deferStats, 0, sizeof s_deferStats);
     }
@@ -790,6 +867,123 @@ static void concat_affine(const MtxFx44 *a, MtxFx44 *b) {
             if (r == 3) sum += (fx64)in.m[3][j] << FX32_SHIFT;
             b->m[r][j] = (fx32)(sum >> FX32_SHIFT);
         }
+    }
+}
+
+/* ---- 3D hand-off, the runner's side ----
+ * g3_command_impl's matrix commands on s_hand, written out again
+ * without the game thread's extras (clip cache, profiling, records):
+ * the same arithmetic in the same order, so the same bits. The clip
+ * matrix is rebuilt on the first vertex after a change, as
+ * G3X_GetClipMtx builds it (no replay eye shift: the hand-off is off
+ * while stereo replay records). */
+static void hand_store(unsigned index, int restore) {
+    unsigned mode = s_hand.mode;
+    if (restore) s_hand.clipDirty = 1;
+    if (mode == GX_MTXMODE_PROJECTION || mode == GX_MTXMODE_TEXTURE) {
+        MtxFx44 *saved = mode == GX_MTXMODE_PROJECTION ? &s_hand.projectionStack : &s_hand.textureStack;
+        if (restore) s_hand.matrix[mode] = *saved;
+        else *saved = s_hand.matrix[mode];
+    } else if (restore) {
+        s_hand.matrix[GX_MTXMODE_POSITION] = s_hand.positionStack[index];
+        s_hand.matrix[GX_MTXMODE_POSITION_VECTOR] = s_hand.vectorStack[index];
+    } else {
+        s_hand.positionStack[index] = s_hand.matrix[GX_MTXMODE_POSITION];
+        s_hand.vectorStack[index] = s_hand.matrix[GX_MTXMODE_POSITION_VECTOR];
+    }
+}
+
+static void hand_run_command(u32 opcode, const u32 *p) {
+    MtxFx44 matrix;
+    unsigned mode = s_hand.mode == GX_MTXMODE_POSITION_VECTOR ? GX_MTXMODE_POSITION : s_hand.mode;
+    int load = opcode <= G3OP_MTX_LOAD_4x3;
+    switch (opcode) {
+    case G3OP_MTX_MODE:
+        s_hand.mode = p[0] & 3;
+        return;
+    case G3OP_MTX_PUSH:
+        hand_store(s_hand.depth, 0);
+        if (mode == GX_MTXMODE_POSITION) s_hand.depth = (s_hand.depth + 1) & 31;
+        return;
+    case G3OP_MTX_POP:
+        if (mode == GX_MTXMODE_POSITION) {
+            int offset = (int)(p[0] & 63);
+            if (offset >= 32) offset -= 64;
+            s_hand.depth = (s_hand.depth - offset) & 31;
+        }
+        hand_store(s_hand.depth, 1);
+        return;
+    case G3OP_MTX_STORE:
+    case G3OP_MTX_RESTORE:
+        hand_store(p[0] & 31, opcode == G3OP_MTX_RESTORE);
+        return;
+    case G3OP_MTX_IDENTITY:
+        MTX_Identity44_(&matrix);
+        break;
+    case G3OP_MTX_LOAD_4x4:
+    case G3OP_MTX_MULT_4x4:
+        memcpy(&matrix, p, sizeof matrix);
+        break;
+    case G3OP_MTX_LOAD_4x3:
+    case G3OP_MTX_MULT_4x3:
+    case G3OP_MTX_MULT_3x3: {
+        unsigned rows = opcode == G3OP_MTX_MULT_3x3 ? 3 : 4;
+        MTX_Identity44_(&matrix);
+        for (unsigned i = 0; i < rows; ++i) {
+            memcpy(matrix.m[i], p + 3 * i, 3 * sizeof(u32));
+        }
+        break;
+    }
+    case G3OP_MTX_SCALE:
+    case G3OP_MTX_TRANS:
+        MTX_Identity44_(&matrix);
+        for (unsigned i = 0; i < 3; ++i) {
+            matrix.m[opcode == G3OP_MTX_SCALE ? i : 3][i] = (fx32)p[i];
+        }
+        break;
+    case G3OP_BOX_TEST:
+        return; /* the game thread answered it */
+    default:
+        if (opcode >= G3OP_VTX_16 && opcode <= 0x28 && s_hand.clipDirty) {
+            MTX_Concat44(&s_hand.matrix[GX_MTXMODE_POSITION], &s_hand.matrix[GX_MTXMODE_PROJECTION], &s_hand.clip);
+            s_hand.clipDirty = 0;
+        }
+        PbW2_G3RasterCommand(opcode, p, &s_hand.clip, &s_hand.matrix[GX_MTXMODE_TEXTURE],
+                            &s_hand.matrix[GX_MTXMODE_POSITION_VECTOR]);
+        return;
+    }
+    if (mode != GX_MTXMODE_TEXTURE) s_hand.clipDirty = 1;
+    if (load) s_hand.matrix[mode] = matrix;
+    else if (opcode != G3OP_MTX_MULT_4x4) concat_affine(&matrix, &s_hand.matrix[mode]);
+    else MTX_Concat44(&matrix, &s_hand.matrix[mode], &s_hand.matrix[mode]);
+
+    if (s_hand.mode == GX_MTXMODE_POSITION_VECTOR && opcode != G3OP_MTX_SCALE && opcode != G3OP_MTX_TRANS) {
+        for (unsigned i = 0; i < 3; ++i) {
+            matrix.m[3][i] = matrix.m[i][3] = 0;
+        }
+        matrix.m[3][3] = FX32_ONE;
+        MtxFx44 *vector = &s_hand.matrix[GX_MTXMODE_POSITION_VECTOR];
+        if (load) *vector = matrix;
+        else concat_affine(&matrix, vector);
+    }
+}
+
+/* Whole packets only: the game thread cut the block at packet ends. */
+static void hand_run_block(const u32 *p, unsigned words) {
+    for (unsigned i = 0; i < words;) {
+        u32 ops = p[i++];
+        for (unsigned k = 0; k < 4; ++k, ops >>= 8) {
+            u32 op = ops & 255;
+            hand_run_command(op, p + i);
+            i += op < sizeof s_arguments ? s_arguments[op] : 0;
+        }
+    }
+}
+
+static void hand_run_check(const u32 *p) {
+    if (memcmp(p, s_hand.matrix, sizeof s_hand.matrix) || p[64] != s_hand.mode || p[65] != s_hand.depth) {
+        __atomic_fetch_add(&s_handMismatches, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_handResync, 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -882,6 +1076,136 @@ static void g3_command_impl(u32 opcode, const u32 *p) {
     }
 }
 
+/* ---- 3D hand-off, the game thread's side ---- */
+void PbW2_G3SetHandoff(bool enabled) {
+    unsigned char was = __atomic_exchange_n(&s_handWanted, enabled ? 1 : 0, __ATOMIC_RELAXED);
+    if (was != (enabled ? 1 : 0))
+        Log_Line("G3THR", "3D hand-off: %s (setting g3_handoff, SYSTEM tab; works with 3D worker thread ON)",
+                 enabled ? "on" : "off");
+}
+
+/* Only on the worker (the game thread would gain nothing in mode 1),
+ * and not while stereo replay records or replays: the replay re-runs
+ * the recorded commands on the game thread's state. */
+static bool hand_active(void) {
+    return s_defer == 2 && !s_replaying && !s_recActive && !t_deferRunning &&
+           __atomic_load_n(&s_handWanted, __ATOMIC_RELAXED);
+}
+
+/* Before the game thread runs any command of a new hand-off record:
+ * the runner's copy is brought up to date first, so the snapshot holds
+ * the state before the record's commands. Never with a block open. */
+static void hand_prepare(void) {
+    if (__atomic_exchange_n(&s_handResync, 0, __ATOMIC_ACQUIRE)) s_handSynced = false;
+    if (!s_handSynced) {
+        u32 *out = defer_reserve(DEFER_HSYNC, 0, HAND_SYNC_WORDS);
+        PbW2_G3InterceptStateSave(out);
+        defer_publish(HAND_SYNC_WORDS);
+        s_handSynced = true;
+        s_handSinceCheck = 0;
+        ++s_handStats.syncs;
+    }
+    /* Records of the old path after these resend their matrices. */
+    s_mtxSent = false;
+}
+
+static void hand_after_record(void) {
+    if (++s_handSinceCheck < HAND_CHECK_EVERY) return;
+    s_handSinceCheck = 0;
+    u32 *out = defer_reserve(DEFER_HCHECK, 0, HAND_CHECK_WORDS);
+    memcpy(out, s_matrix, sizeof s_matrix);
+    out[64] = s_mode;
+    out[65] = s_depth;
+    defer_publish(HAND_CHECK_WORDS);
+    ++s_handStats.checks;
+}
+
+/* The game thread's own part of a command: the matrices (for G3X_Get*
+ * and later box tests) and the box test's answer in GXSTAT. */
+static inline bool hand_game_side(u32 opcode) {
+    return (opcode >= 0x10 && opcode <= 0x1c) || opcode == G3OP_BOX_TEST;
+}
+
+static void hand_command(u32 opcode, const u32 *p) {
+    hand_prepare();
+    if (hand_game_side(opcode)) g3_command_impl(opcode, p);
+    if (opcode == G3OP_BOX_TEST) return;
+    defer_input_regs(opcode);
+    unsigned argc = opcode < sizeof s_arguments ? s_arguments[opcode] : 0;
+    u32 *out = defer_reserve(DEFER_HCMD, opcode, argc);
+    memcpy(out, p, argc * sizeof(u32));
+    defer_publish(argc);
+    ++s_handStats.commands;
+    hand_after_record();
+}
+
+static void hand_emit_block(const u32 *p, unsigned words, bool vertex, bool begin) {
+    if (!words) return;
+    if (vertex) defer_input_regs(G3OP_VTX_16);
+    if (begin) defer_input_regs(G3OP_BEGIN);
+    u32 *out = defer_reserve(DEFER_HFIFO, 0, words);
+    memcpy(out, p, words * sizeof(u32));
+    defer_publish(words);
+    defer_flush();
+    ++s_handStats.blocks;
+    s_handStats.blockWords += words;
+    hand_after_record();
+}
+
+/* A FIFO send with the hand-off active: whole packets go over in
+ * blocks, after the game thread ran their matrix and box test
+ * commands. A packet with a SWAP_BUFFERS, or a BEGIN that publishes a
+ * held swap, runs through PbW2_G3Command as before, and a packet the
+ * send ends in the middle of waits word by word for the next send.
+ * Returns the words used; fewer than words when the hand-off turned
+ * off at a swap (the caller decodes the rest the old way). */
+enum { HAND_BLOCK_MAX = 8192 };
+
+static u32 hand_fifo(const u32 *p, u32 words) {
+    u32 i = 0;
+    while (i < words && s_packet.remaining) PbW2_G3FifoWord(p[i++]);
+    u32 start = i;
+    bool vertex = false, begin = false;
+    while (i < words) {
+        u32 ops = p[i];
+        unsigned need = 1;
+        bool special = false;
+        for (unsigned k = 0; k < 4; ++k) {
+            u32 op = (ops >> (8 * k)) & 255;
+            need += op < sizeof s_arguments ? s_arguments[op] : 0;
+            if (op == 0x50 || (op == G3OP_BEGIN && s_deferSwapHeld)) special = true;
+        }
+        if (need > words - i) break;
+        if (special || i - start + need > HAND_BLOCK_MAX) {
+            hand_emit_block(p + start, i - start, vertex, begin);
+            start = i;
+            vertex = begin = false;
+            if (special) {
+                for (unsigned j = 0; j < need; ++j) PbW2_G3FifoWord(p[i++]);
+                start = i;
+                if (!hand_active()) return i;
+                continue;
+            }
+        }
+        if (i == start) hand_prepare();
+        const u32 *a = p + i + 1;
+        for (unsigned k = 0; k < 4; ++k) {
+            u32 op = (ops >> (8 * k)) & 255;
+            if (hand_game_side(op)) g3_command_impl(op, a);
+            vertex |= op >= G3OP_VTX_16 && op <= 0x28;
+            begin |= op == G3OP_BEGIN;
+            a += op < sizeof s_arguments ? s_arguments[op] : 0;
+        }
+        i += need;
+    }
+    hand_emit_block(p + start, i - start, vertex, begin);
+    if (i < words) {
+        ++s_handStats.splitPackets;
+        while (i < words) PbW2_G3FifoWord(p[i++]);
+    }
+    return i;
+}
+
 /* The single GX command entry point — and the record/replay layer's
  * record point (see g3_replay.c for the audit). Commands are recorded
  * post-decoder, exactly as executed; SWAP_BUFFERS is the frame
@@ -890,7 +1214,10 @@ static void g3_command_impl(u32 opcode, const u32 *p) {
  * just-closed frame runs. Replayed commands enter here too (the
  * recorder feeds them) and skip both hooks. */
 void PbW2_G3Command(u32 opcode, const u32 *p) {
+    /* A matrix command the runner's copy does not see. */
+    bool matrixCmd = opcode >= 0x10 && opcode <= 0x1c;
     if (s_replaying) {
+        if (matrixCmd) s_handSynced = false;
         g3_command_impl(opcode, p);
         return;
     }
@@ -901,6 +1228,11 @@ void PbW2_G3Command(u32 opcode, const u32 *p) {
         s_recActive = PbW2_G3ReplayRecording();
         return;
     }
+    if (hand_active() && !(opcode == G3OP_BEGIN && s_deferSwapHeld)) {
+        hand_command(opcode, p);
+        return;
+    }
+    if (matrixCmd) s_handSynced = false;
     if (s_inFifo) ++PbW2_G3Prof.fifoCmds;
     else ++PbW2_G3Prof.directCmds;
     if (s_recActive)
@@ -955,7 +1287,9 @@ void PbW2_G3RecordFifo(const void *src, u32 words) {
      * from the buffer; a packet split across sends, and everything
      * with gx_fast off, goes through the word decoder as before. */
     bool fast = PbW2_G3Fast;
-    for (u32 i = 0; p && i < words;) {
+    u32 i = 0;
+    if (outer && p && hand_active()) i = hand_fifo(p, words);
+    while (p && i < words) {
         /* gx_fast: ask for the display list's cache line 128 bytes
          * ahead (PLD is a hint; no architectural effect). The lists are
          * built in FCRAM by the game just before the send. */
