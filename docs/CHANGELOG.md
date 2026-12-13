@@ -5,35 +5,11 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
-## 2026-12-12
-
-- Field stutter: new setting `core_layout` (SYSTEM "Core layout (exp.)", off by default, next launch). GAME CORE 2
-  runs the game thread alone on core 2 instead of core 3, which the 3DS system shares (build 110: core 3 lost
-  ~9% to other threads and hitch frames ran the same work 2-3x slower); the 3D worker moves to core 0 and the other
-  helpers to core 3. New `[PERF] game ticks` line every 4 s counts main-loop ticks that ran one or more VBlanks
-  late, and `[3DS] core layout` at boot says which core runs what.
-- 3D queue fast path: with the 3D worker thread ON, the game thread and the worker stop taking the queue's
-  counters from each other on every 3D command (own cache lines, tail read and published in batches), and the
-  vertex's VRAM bank check reads two words. Same picture. Setting `g3_queue_fast`, SYSTEM "3D queue fast path
-  (exp.)", off by default. New `[PERF] map draw 4 s` line: map draw time per drawn frame and game-thread time
-  per 3D command, to compare off and on.
-- Bigger texture cache: 4096 PICA texture slots instead of 1024, found through a hash index and a use-ordered
-  list instead of scans, and keyed by texture content, so a texture whose VRAM was written again with a
-  picture already loaded is reused instead of converted again. Setting `tex_cache_plus`, SYSTEM "Bigger
-  texture cache (exp.)", off by default. New `[GPU] texture misses this window` line says, in both modes, how
-  many uploads were the same picture under an older VRAM write and how many were textures evicted lately.
-- Fewer 3D waits on VRAM writes: with the 3D worker thread on, a VRAM write that no queued 3D record can read
-  (2D graphics, or a bank the 3D does not map) goes ahead without draining the queue first; writes to the 3D
-  texture banks still wait. Setting `g3_vram_skip`, SYSTEM "Fewer 3D waits (exp.)", off by default. New
-  `[G3THR]` line counts, in both modes, the writes made with 3D queued by kind and how many went ahead.
-
 ## 2026-12-13
 
-- 3D hand-off: with the 3D worker thread on, the game thread follows only the matrix commands and box tests
-  and hands every FIFO send to the worker as it came (whole packets), instead of decoding and recording each
-  command with its matrices; the worker keeps its own copy of the matrix state, checked against the game
-  thread's every 32 records. Setting `g3_handoff`, SYSTEM "3D hand-off (exp.)", off by default; not used while
-  the 3D slider is up. New `[G3THR]` hand-off line. Host test `n3ds/tests/g3_handoff.c`.
+- Reverted PRs 108-112 (core layout, 3D queue fast path, bigger texture cache, fewer 3D waits, 3D hand-off):
+  main built with them did not boot on the owner's New 3DS and wrote no log, with every new setting off. The
+  code is back to the 2026-12-09 tree (#107). The five come back one PR at a time, each checked for boot.
 
 ## 2026-12-09
 
