@@ -7,6 +7,11 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
 ## 2026-12-12
 
+- Field stutter: new setting `core_layout` (SYSTEM "Core layout (exp.)", off by default, next launch). GAME CORE 2
+  runs the game thread alone on core 2 instead of core 3, which the 3DS system shares (build 110: core 3 lost
+  ~9% to other threads and hitch frames ran the same work 2-3x slower); the 3D worker moves to core 0 and the other
+  helpers to core 3. New `[PERF] game ticks` line every 4 s counts main-loop ticks that ran one or more VBlanks
+  late, and `[3DS] core layout` at boot says which core runs what.
 - 3D queue fast path: with the 3D worker thread ON, the game thread and the worker stop taking the queue's
   counters from each other on every 3D command (own cache lines, tail read and published in batches), and the
   vertex's VRAM bank check reads two words. Same picture. Setting `g3_queue_fast`, SYSTEM "3D queue fast path

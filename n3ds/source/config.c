@@ -80,6 +80,7 @@ static const struct {
     { "wild_vis", 2 },
     { "zone_prefetch", 1 },
     { "boot_prefetch", 1 },
+    { "core_layout", 0 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };
