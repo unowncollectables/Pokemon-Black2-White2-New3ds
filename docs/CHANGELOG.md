@@ -17,6 +17,11 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
   vertex's VRAM bank check reads two words. Same picture. Setting `g3_queue_fast`, SYSTEM "3D queue fast path
   (exp.)", off by default. New `[PERF] map draw 4 s` line: map draw time per drawn frame and game-thread time
   per 3D command, to compare off and on.
+- Bigger texture cache: 4096 PICA texture slots instead of 1024, found through a hash index and a use-ordered
+  list instead of scans, and keyed by texture content, so a texture whose VRAM was written again with a
+  picture already loaded is reused instead of converted again. Setting `tex_cache_plus`, SYSTEM "Bigger
+  texture cache (exp.)", off by default. New `[GPU] texture misses this window` line says, in both modes, how
+  many uploads were the same picture under an older VRAM write and how many were textures evicted lately.
 
 ## 2026-12-09
 
