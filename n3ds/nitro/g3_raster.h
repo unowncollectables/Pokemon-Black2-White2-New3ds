@@ -73,6 +73,10 @@ void PbW2_G3RasterUseVramcnt(const u8 *vramcnt);
 /* A swap held by DeferSwap, or by the g3_thread runner, and not yet
  * published. */
 bool PbW2_G3RasterSwapPending(void);
+/* Banks A-G (bit 0 = A) whose texture bytes the GPU frame being built
+ * still reads at publish; 0 without GPU geometry. Read it only while
+ * the raster is idle (no g3 worker run in progress). */
+u32 PbW2_G3RasterGpuSourceBanks(void);
 /* SWAP_BUFFERS run by the g3_thread runner (never publishes), and the
  * game thread's publish of one that the direct path would have
  * published at once (after every drain). */

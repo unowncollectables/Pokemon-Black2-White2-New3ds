@@ -22,6 +22,10 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
   picture already loaded is reused instead of converted again. Setting `tex_cache_plus`, SYSTEM "Bigger
   texture cache (exp.)", off by default. New `[GPU] texture misses this window` line says, in both modes, how
   many uploads were the same picture under an older VRAM write and how many were textures evicted lately.
+- Fewer 3D waits on VRAM writes: with the 3D worker thread on, a VRAM write that no queued 3D record can read
+  (2D graphics, or a bank the 3D does not map) goes ahead without draining the queue first; writes to the 3D
+  texture banks still wait. Setting `g3_vram_skip`, SYSTEM "Fewer 3D waits (exp.)", off by default. New
+  `[G3THR]` line counts, in both modes, the writes made with 3D queued by kind and how many went ahead.
 
 ## 2026-12-09
 
