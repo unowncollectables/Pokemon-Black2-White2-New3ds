@@ -50,17 +50,13 @@ static const struct {
     { "audio_ds_voices", 1 },
     { "readback_split", 1 },
     { "upload_split", 1 },
-    { "tex_cache_plus", 0 },
     { "compose_split", 1 },
     { "gpu_fog", 1 },
     { "fps60", 1 },
     { "battle60", 0 },
     { "battery_warn", 1 },
     { "gx_fast", 1 },
-    { "g3_queue_fast", 0 },
     { "g3_thread", 2 },
-    { "g3_vram_skip", 0 },
-    { "g3_handoff", 0 },
     { "zlzr_mode", 0 },
     { "cstick_mode", 1 },
     { "stereo_strength", 0 },
@@ -83,7 +79,6 @@ static const struct {
     { "wild_vis", 2 },
     { "zone_prefetch", 1 },
     { "boot_prefetch", 1 },
-    { "core_layout", 0 },
 };
 
 enum { MAX_LINES = 1024, CACHE_ENTRIES = 64 };

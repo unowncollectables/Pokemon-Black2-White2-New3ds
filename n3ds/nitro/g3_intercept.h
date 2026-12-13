@@ -48,31 +48,9 @@ void PbW2_G3SetFastPaths(bool enabled);
  * the raster reads. Applies at the next swap. */
 void PbW2_G3SetDeferMode(int mode);
 int PbW2_G3DeferMode(void);
-/* 3D queue fast path (setting g3_queue_fast, SYSTEM tab, default off;
- * claude/map-draw): with g3_thread on, the game thread and the worker
- * touch each other's queue counters far less often (the tail is read
- * only when the free space runs out and published every few thousand
- * words), and the VRAM bank check per vertex reads two words. Same
- * records, same order, same picture. Any thread may set it. */
-void PbW2_G3SetQueueFast(bool enabled);
-bool PbW2_G3QueueFast(void);
-/* 3D hand-off (setting g3_handoff, off by default; g3_thread ON only):
- * the game thread follows only the matrix and box test commands and
- * hands the rest of the 3D command stream to the worker as it came,
- * instead of recording every command with its matrices. Not while
- * stereo replay records a frame (3D slider up). Game thread. */
-void PbW2_G3SetHandoff(bool enabled);
 /* Run every recorded command now (game thread; no-op when nothing is
  * queued or while a drain is already running). */
 void PbW2_G3DeferDrain(void);
-/* Before a VRAM write (game thread): banks is the write's mask of
- * banks A-G (bit 0 = A, 0 for BG, OBJ, palette or OAM memory). True
- * when 3D work is queued, setting g3_vram_skip is on and nothing
- * queued can read those banks: the write goes ahead without waiting
- * for the queue. False: drain first, as always. Counts every write
- * made with 3D work queued, for the [G3THR] line. */
-bool PbW2_G3DeferVramWrite(u32 banks);
-void PbW2_G3SetVramWriteSkip(bool enabled);
 /* PbW2_G3RasterDeferSwap's g3_thread side (game thread). Opening the
  * swap window (true) is recorded when deferring, and then returns true:
  * the runner applies it in order. Closing it (false) runs the queue and
