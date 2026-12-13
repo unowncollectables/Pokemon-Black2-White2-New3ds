@@ -40,6 +40,11 @@ bool Log_Verbose(void) { return false; }
 int Pbw2_HostGameParkCount(void) { return 0; }
 int Pbw2_HostGameParkRequested(void) { return 0; }
 void Pbw2_HostParkPoint(void) {}
+/* workers.c reads core_layout; the suite keeps the default (CLASSIC). */
+int PbW2_ConfigGetInt(const char *key, int fallback) {
+    (void)key;
+    return fallback;
+}
 
 static void cmd(u32 op, u32 param) {
     PbW2_G3Command(op, &param);

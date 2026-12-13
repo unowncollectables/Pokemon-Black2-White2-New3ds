@@ -7,6 +7,7 @@
 
 #include "config.h"
 #include "log.h"
+#include "workers.h"
 
 typedef struct SpeedJob {
     int kind;                /* 0 integer, 1 64-bit multiply, 2 double divide */
@@ -96,8 +97,8 @@ void PbW2_SpeedCheck(void) {
         Log_Line("PERF", "speed-up (804 MHz + L2): asked for and accepted");
 
     /* Timing: integer job is 4M rounds of ~7 cycles: ~35 ms at 804 MHz, ~105 ms at 268 MHz.
-     * Core 0 first (the shell's own core), then core 2 (the worker core), then core 3 (the game
-     * thread's core; it was never measured before). */
+     * Core 0 first (the shell's own core), then core 2, then core 3. With core_layout CLASSIC core 2
+     * runs the workers and core 3 the game thread; GAME CORE 2 swaps them (workers.h). */
     s32 prio = 0x2F;
     double ms[3][3] = {{0}};
     int used = 0;
@@ -109,7 +110,11 @@ void PbW2_SpeedCheck(void) {
         used += snprintf(line + used, sizeof line - (size_t)used, "%score %d: %.1f / %.1f / %.1f", i ? "; " : "", core, ms[i][0], ms[i][1], ms[i][2]);
         if (used >= (int)sizeof line) break;
     }
-    Log_Line("PERF", "core speed, ms for the same jobs (integer / 64-bit mul / double div; integer ~35 ms at 804 MHz, ~105 at 268; -1 = no thread; core 3 runs the game thread): %s", line);
+    Log_Line("PERF", "core speed, ms for the same jobs (integer / 64-bit mul / double div; integer ~35 ms at 804 MHz, ~105 at 268; -1 = no thread; core %d runs the game thread): %s", Workers_GameCore(), line);
+    /* Which core runs what (setting core_layout, next launch). */
+    Log_Line("3DS", "core layout %s: game thread core %d, 3D worker core %d, other helpers core %d",
+             Workers_CoreLayout() == 1 ? "GAME CORE 2" : "CLASSIC", Workers_GameCore(), Workers_G3Core(),
+             Workers_HelperCore());
 
     /* Steal probe on the cores the port runs on, at the game thread's
      * priority: how much of each core other threads take while the
