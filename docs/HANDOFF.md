@@ -4,6 +4,19 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Build fix for main.c after PRs 108-112 (claude/project-thread-sm39kp-buildfix)
+
+- Symptom: the Builder stopped at `game-objects` with game 1217/1218 for both games and
+  `build/n3ds/<game>/obj/src/system/game_main.o` missing (that is `src/system/main.c`).
+- Cause: PR 109 made `src/system/main.c` call `PbW2_G3QueueFast()` for the `[PERF] map draw 4 s` line, but
+  `n3ds/nitro/g3_intercept.h` declared it inside `#if defined(PBW2_LINK_GAME)`. `scripts/n3ds_game_objects.py`
+  compiles the game's C without `PBW2_LINK_GAME`, so GCC 14 refused the implicit declaration. The cloud clang
+  checks compiled with the n3ds flags, which define it, so they missed this.
+- Fix: the declaration moved above the block. The definition in `g3_intercept.c` stays where it was; game
+  objects are linked only into the `PBW2_LINK_GAME` build.
+- Check for successors: compile any `src/` file you change with the game-objects flags (no `PBW2_LINK_GAME`,
+  `-std=c99`, the include list from `n3ds_game_objects.py`), not only the n3ds ones.
+
 ## Core layout for field stutter (claude/project-thread-sm39kp)
 
 2026-12-12. The owner's build 110 log (commit 0a36fdafd, stock config,
