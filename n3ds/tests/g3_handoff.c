@@ -283,6 +283,9 @@ void PbW2_G3ReplayRecord(u32 opcode, const u32 *args, unsigned argc) {
 void PbW2_G3ReplayFrameSwapped(void) {
     s_recording = s_recordNext;
 }
+unsigned PbW2_G3ReplayTakeSkipped(void) {
+    return 0;
+}
 
 /* ---- The stream ---- */
 static u64 s_rng;

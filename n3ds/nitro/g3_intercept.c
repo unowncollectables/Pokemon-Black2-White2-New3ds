@@ -990,11 +990,11 @@ static void defer_frame_end(void) {
         Log_Line("G3THR",
                  "%u frames: 3D hand-off %s: %u FIFO blocks (%u words) and %u single commands handed over; "
                  "%u state copies, %u checks, %u mismatches; %u packets split across sends; %u frames on the "
-                 "old path for the 3D slider",
+                 "old path for the 3D slider, %u slider frames not recorded (setting stereo_fast)",
                  frames, __atomic_load_n(&s_handWanted, __ATOMIC_RELAXED) ? "on" : "off", s_handStats.blocks,
                  s_handStats.blockWords, s_handStats.commands, s_handStats.syncs, s_handStats.checks,
                  __atomic_exchange_n(&s_handMismatches, 0, __ATOMIC_RELAXED), s_handStats.splitPackets,
-                 s_handStats.stereoFrames);
+                 s_handStats.stereoFrames, PbW2_G3ReplayTakeSkipped());
         memset(&s_handStats, 0, sizeof s_handStats);
         frames = 0;
         memset(&s_deferStats, 0, sizeof s_deferStats);
