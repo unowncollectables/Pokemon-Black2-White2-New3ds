@@ -32,6 +32,13 @@ void PbW2_G3ReplayInit(void);
  * with, because the live frame serves as the left eye). */
 void PbW2_G3ReplaySetArmed(bool armed);
 void PbW2_G3ReplaySetShiftPx(int px);
+/* Faster 3D slider (setting stereo_fast, off by default): record a
+ * frame only when the last publish could have been replayed, so GPU
+ * frames keep the 3D hand-off and the queued swap with the slider up.
+ * Any thread may set it. TakeSkipped returns and clears the count of
+ * frames left unrecorded (game thread, for the [G3THR] line). */
+void PbW2_G3ReplaySetSkipGpu(bool enabled);
+unsigned PbW2_G3ReplayTakeSkipped(void);
 
 /* Game-thread hooks. Record is called by the intercept for every
  * command while a frame is being recorded; FrameSwapped is called

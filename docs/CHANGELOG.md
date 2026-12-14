@@ -5,6 +5,15 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-14
+
+- Faster 3D slider: with the 3D slider up, the stereo recorder used to record every frame for a right-eye replay that
+  only CPU-drawn frames can use, and while a frame records the 3D hand-off and the queued swap stand down, so the
+  game waited for the 3D worker at every swap (build 116: map draw 14-18 ms instead of ~3, most ticks 2+ VBlanks
+  late). New setting `stereo_fast` (SYSTEM "Faster 3D slider (exp.)", off by default): a frame records only when
+  the last publish could have been replayed. The `[G3THR]` hand-off line counts the slider frames not recorded.
+  Host test `n3ds/tests/stereo_fast.c`.
+
 ## 2026-12-12
 
 - Field stutter: new setting `core_layout` (SYSTEM "Core layout (exp.)", off by default, next launch). GAME CORE 2

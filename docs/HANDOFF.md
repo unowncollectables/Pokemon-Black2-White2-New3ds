@@ -4,6 +4,25 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Faster 3D slider (claude/project-thread-sm39kp-stereo)
+
+- Symptom (build 116 log, 3D slider up in the field): the `[G3THR]` hand-off line counted frames "on the old path
+  for the 3D slider", map draw went from ~3 ms to 14-18 ms, the game waited on the 3D worker's frame 733 times in
+  600 frames (8.3 s), and most game ticks ran two or more VBlanks late. `record/replay active` never appeared in
+  any log: no frame was ever replayed.
+- Cause: present.c arms `g3_replay.c` whenever the slider is up, and the recorder records every frame. Only a
+  synchronous, CPU-drawn, non-reused, non-capture publish can be replayed (`g3_raster.c`, `replayEligible`); with
+  GPU geometry on, field frames are GPU frames. While a frame records, `g3_intercept.c` keeps the 3D hand-off off
+  (`hand_active`) and does not queue the swap (`defer_queue_swap`), so the game thread waits for the worker.
+- Fix, setting `stereo_fast` (SYSTEM "Faster 3D slider (exp.)", off by default, applies at once): `NotePublish`
+  remembers whether the last publish was replay-eligible, and `FrameSwapped` opens the next recording only if it
+  was. After a GPU publish nothing records until a CPU publish; that first CPU frame shows its right eye by the
+  reprojection every GPU frame already uses, and the frames after it record and replay as before.
+- Off: exactly the old behaviour. The `[G3THR]` hand-off line now ends with "N slider frames not recorded".
+- Host tests: `n3ds/tests/stereo_fast.c` (the gate, off and on) and `n3ds/tests/g3_handoff.c` (stub added) both pass.
+- To check on hardware: slider up on a route with `g3_handoff` and `stereo_fast` on; the old-path count should
+  fall to about 0 and `[PERF] map draw` should stay near the slider-down figure.
+
 ## Build fix for main.c after PRs 108-112 (claude/project-thread-sm39kp-buildfix)
 
 - Symptom: the Builder stopped at `game-objects` with game 1217/1218 for both games and

@@ -129,6 +129,31 @@ static bool s_loggedActive;
 static unsigned char s_armed;  /* present thread writes, game thread reads */
 static int s_shiftPx;          /* present thread writes, game thread reads */
 
+/* Faster 3D slider (setting stereo_fast, off by default). A GPU frame
+ * is never replayed (see the conditions above), yet recording it costs
+ * the game thread the whole fast path: the 3D hand-off and the queued
+ * swap both stand down while a frame records, so with the slider up
+ * the game waits for the 3D worker at every swap. With this on, a
+ * frame records only when the last publish could have been replayed;
+ * after a GPU publish recording stops until a CPU publish comes back.
+ * The first CPU frame after GPU frames then shows its right eye by
+ * reprojection, as every GPU frame already does. */
+static unsigned char s_skipGpu;     /* settings write, game thread reads */
+static unsigned char s_lastEligible = 1; /* publisher writes, game thread reads */
+static unsigned s_skippedFrames;    /* game thread: frames not recorded */
+
+void PbW2_G3ReplaySetSkipGpu(bool enabled) {
+    unsigned char was = __atomic_exchange_n(&s_skipGpu, enabled ? 1 : 0, __ATOMIC_RELAXED);
+    if (was != (enabled ? 1 : 0))
+        Log_Line("GX", "faster 3D slider: %s (setting stereo_fast, SYSTEM tab)", enabled ? "on" : "off");
+}
+
+unsigned PbW2_G3ReplayTakeSkipped(void) {
+    unsigned n = s_skippedFrames;
+    s_skippedFrames = 0;
+    return n;
+}
+
 void PbW2_G3ReplayInit(void) {
     if (PbW2_G3InterceptStateSize() > STATE_BYTES_INTERCEPT ||
         PbW2_G3RasterStateSize() > STATE_BYTES_RASTER) {
@@ -181,6 +206,7 @@ void PbW2_G3ReplayRecord(u32 opcode, const u32 *args, unsigned argc) {
 }
 
 void PbW2_G3ReplayNotePublish(bool eligible, bool afterVBlank) {
+    __atomic_store_n(&s_lastEligible, (eligible && !afterVBlank) ? 1 : 0, __ATOMIC_RELAXED);
     if (afterVBlank) {
         /* A deferred publish re-snapshots registers into the raster
          * mid-frame; the open frame's start snapshot no longer
@@ -258,6 +284,11 @@ void PbW2_G3ReplayFrameSwapped(void) {
     next->valid = true;
     next->startValid = false;
     s_frameOpen = !s_disabled && replay_armed();
+    if (s_frameOpen && __atomic_load_n(&s_skipGpu, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&s_lastEligible, __ATOMIC_RELAXED)) {
+        s_frameOpen = false;
+        ++s_skippedFrames;
+    }
     if (s_frameOpen) {
         PbW2_G3InterceptStateSave(s_startIntercept[s_write]);
         PbW2_G3RasterStateSave(s_startRaster[s_write]);

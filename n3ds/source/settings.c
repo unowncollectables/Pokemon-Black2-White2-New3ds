@@ -14,6 +14,7 @@
 #include "wave_out.h"
 #include "seq_player.h"
 #include "g3_intercept.h"
+#include "g3_replay.h"
 #include "g3_raster.h"
 #endif
 #include "save_backup.h"
@@ -262,7 +263,8 @@ static const RowDef s_systemRows[] = {
     { "3D worker thread (exp.)", "g3_thread", kG3ThreadLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "ON moves the 3D transform to a second CPU core, like SoulSilver. Same picture, faster field. CHECK takes the same path on one core, for comparison." },
     { "Core layout (exp.)", "core_layout", kCoreLayoutLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "GAME CORE 2 gives the game its own CPU core, away from the one the 3DS system shares, for less field stutter. The 3D worker moves to core 0, other helpers to core 3. Takes effect at next launch." },
     { "Fewer 3D waits (exp.)", "g3_vram_skip", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D worker thread on, let 2D graphics loads go ahead while the 3D is still drawing, instead of waiting for it. Loads into 3D textures still wait. Same picture, less waiting each frame." },
-    { "3D hand-off (exp.)", "g3_handoff", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Needs 3D worker thread ON. The game hands the field's 3D drawing commands to the worker core whole instead of sorting them first, so the game core has more time each frame. Same picture. Not used while the 3D slider is up." },
+    { "3D hand-off (exp.)", "g3_handoff", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Needs 3D worker thread ON. The game hands the field's 3D drawing commands to the worker core whole instead of sorting them first, so the game core has more time each frame. Same picture. With the slider up it needs Faster 3D slider." },
+    { "Faster 3D slider (exp.)", "stereo_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D slider up, keep the 3D worker's fast paths for frames the GPU draws, so the field stutters less. The 3D picture is the same, except one frame may use the flat-depth 3D when the game switches drawing method." },
     { "C-Gear wireless", "cgear_radio", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "ON: the game sees wireless as allowed and the DS radio as there with nobody in range, so the C-Gear turns on and searches quietly instead of showing a wireless error. Playing with other 3DS consoles comes later. Never touches the save." },
     { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
@@ -448,6 +450,7 @@ static void apply_display(void) {
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 2));
     PbW2_G3SetVramWriteSkip(PbW2_ConfigGetBool("g3_vram_skip", false));
     PbW2_G3SetHandoff(PbW2_ConfigGetBool("g3_handoff", false));
+    PbW2_G3ReplaySetSkipGpu(PbW2_ConfigGetBool("stereo_fast", false));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 2));
     PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", true));
     PbW2_GpuComposeSetBright(PbW2_ConfigGetBool("gpu_compose_bright", true));
