@@ -29,6 +29,9 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
 ## 2026-12-13
 
+- Build fix: main from PRs 108-112 stopped compiling `src/system/main.c` (Builder: game 1217/1218, missing
+  `game_main.o`), because the game's C is compiled without `PBW2_LINK_GAME` and `PbW2_G3QueueFast()` was declared
+  only inside that block of `g3_intercept.h`. Its declaration now sits outside the block. No behaviour change.
 - 3D hand-off: with the 3D worker thread on, the game thread follows only the matrix commands and box tests
   and hands every FIFO send to the worker as it came (whole packets), instead of decoding and recording each
   command with its matrices; the worker keeps its own copy of the matrix state, checked against the game

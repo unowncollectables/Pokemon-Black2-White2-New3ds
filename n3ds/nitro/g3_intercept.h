@@ -9,6 +9,12 @@
 void PbW2_G3FifoWord(u32 word);
 void PbW2_G3Command(u32 opcode, const u32 *params);
 
+/* Whether the 3D queue fast path (setting g3_queue_fast) is on; see
+ * PbW2_G3SetQueueFast below. Declared outside the PBW2_LINK_GAME block
+ * because src/system/main.c reads it for its [PERF] map draw line, and
+ * the game's C is compiled without PBW2_LINK_GAME. */
+bool PbW2_G3QueueFast(void);
+
 #if defined(PBW2_LINK_GAME)
 
 void PbW2_G3InterceptInit(void);
@@ -55,7 +61,6 @@ int PbW2_G3DeferMode(void);
  * words), and the VRAM bank check per vertex reads two words. Same
  * records, same order, same picture. Any thread may set it. */
 void PbW2_G3SetQueueFast(bool enabled);
-bool PbW2_G3QueueFast(void);
 /* 3D hand-off (setting g3_handoff, off by default; g3_thread ON only):
  * the game thread follows only the matrix and box test commands and
  * hands the rest of the 3D command stream to the worker as it came,
