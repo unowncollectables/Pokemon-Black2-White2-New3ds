@@ -112,7 +112,7 @@ void PbW2_SpeedCheck(void) {
     }
     Log_Line("PERF", "core speed, ms for the same jobs (integer / 64-bit mul / double div; integer ~35 ms at 804 MHz, ~105 at 268; -1 = no thread; core %d runs the game thread): %s", Workers_GameCore(), line);
     /* Which core runs what (setting core_layout, next launch). */
-    Log_Line("3DS", "core layout %s: game thread core %d, 3D worker core %d, other helpers core %d",
+    Log_Line("3DS", "core layout %s: game thread core %d, 3D worker and audio core %d, other helpers core %d",
              Workers_CoreLayout() == 1 ? "GAME CORE 2" : "CLASSIC", Workers_GameCore(), Workers_G3Core(),
              Workers_HelperCore());
 

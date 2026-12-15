@@ -5,6 +5,14 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-15
+
+- Core layout GAME CORE 2 moved the audio worker to core 3 with the other helpers, and the 3DS system takes about
+  20% of core 3 in gaps up to 7 ms (boot `[PERF] core steal`). Build 117 logs: the mixer's slowest block grew from
+  1-2 ms (CLASSIC, audio on core 2) to 9-23 ms, and up to 12% of the 10-second blocks came late, which Nathan
+  heard as a small audio stutter. The audio worker now runs with the 3D worker in both layouts (core 2 CLASSIC,
+  core 0 GAME CORE 2). CLASSIC is unchanged.
+
 ## 2026-12-14
 
 - Faster 3D slider: with the 3D slider up, the stereo recorder used to record every frame for a right-eye replay that
