@@ -5,6 +5,15 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-15
+
+- 3D frame draw timing and faster triangle setup: the game thread draws each GPU 3D frame after the VBlank wait,
+  and in the Floccesy Pokémon Center (about 1,250 GPU triangles a frame, routes 250-290) the main loop's render
+  time was 10-14 ms against 4-6 on routes while the 3D worker's wait stayed the same (build 117). New `[PERF]`
+  line every 240 drawn frames: setup, textures, triangle walk and finish time per frame. New setting
+  `gpu_walk_fast` (SYSTEM "Faster triangle setup (exp.)", off by default): the walk multiplies by reciprocals
+  instead of doing five of its six float divisions per vertex.
+
 ## 2026-12-14
 
 - Faster 3D slider: with the 3D slider up, the stereo recorder used to record every frame for a right-eye replay that

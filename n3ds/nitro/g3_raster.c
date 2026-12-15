@@ -375,6 +375,21 @@ void PbW2_G3RasterSetGpuFog(bool enabled) {
         Log_Line("GPU", "fog on the GPU: %s (setting gpu_fog, SYSTEM tab)", enabled ? "on" : "off");
 }
 
+/* Faster triangle walk (setting gpu_walk_fast, SYSTEM tab, off by
+ * default): render_eye_with_pica's walk builds three PICA vertices per triangle
+ * with six float divisions each (1/W, the two viewport scales and the
+ * three colour channels). With it on, five become multiplications by
+ * reciprocals computed once an eye; only 1/W stays a division. The
+ * results can differ from the divisions in the last bit of a 32-bit
+ * float, which the GPU's 24-bit vertex floats do not keep. */
+static bool s_walkFast;
+
+void PbW2_G3RasterSetWalkFast(bool enabled) {
+    if (enabled != __atomic_load_n(&s_walkFast, __ATOMIC_RELAXED))
+        Log_Line("GPU", "faster triangle walk: %s (setting gpu_walk_fast, SYSTEM tab)", enabled ? "on" : "off");
+    __atomic_store_n(&s_walkFast, enabled, __ATOMIC_RELAXED);
+}
+
 #ifdef PBW2_GPU_GEOMETRY
 /* One line per new fog setup (the first eight of a boot) and a count
  * every 600 GPU fog frames, so a log shows when rain or haze is up. */
@@ -2135,8 +2150,52 @@ static bool refuse_pica(int fallback) {
 /* pairRole: 0 = an ordinary eye (its own submission), 1 = the left
  * eye of a stereo pair being staged for pair-async, 2 = the right
  * eye, whose finish submits the staged pair as one pending unit. */
+/* Game-thread cost of drawing one 3D frame with the GPU, by part
+ * (build 117: in the Floccesy Pokemon Center, with about 1,250 GPU
+ * triangles a frame against 250-290 on routes, the main loop's render
+ * time doubled while the 3D worker's wait did not). A tick read at
+ * each part's edge, every frame; the [PERF] "3D frame draw" line
+ * gives the averages. */
+extern u64 svcGetSystemTick(void);
+static struct {
+    u64 upload, walk, finish;
+} s_drawCur;
+static struct {
+    u64 total, upload, walk, finish, tris;
+    unsigned frames;
+} s_drawProf;
+
+/* The GPU hand-over at the end of an eye, timed. */
+static bool draw_finished(u64 since, bool ok) {
+    s_drawCur.finish += svcGetSystemTick() - since;
+    return ok;
+}
+
+/* A drawn frame (render_with_pica's success): add it, and log the
+ * averages every 240 frames. */
+static void draw_prof_frame(u64 start) {
+    s_drawProf.total += svcGetSystemTick() - start;
+    s_drawProf.upload += s_drawCur.upload;
+    s_drawProf.walk += s_drawCur.walk;
+    s_drawProf.finish += s_drawCur.finish;
+    s_drawProf.tris += s_gpuCount;
+    if (++s_drawProf.frames < 240) return;
+    unsigned n = s_drawProf.frames;
+    u64 parts = s_drawProf.upload + s_drawProf.walk + s_drawProf.finish;
+    u64 setup = s_drawProf.total > parts ? s_drawProf.total - parts : 0;
+    Log_Line("PERF",
+             "3D frame draw on the game thread, %u frames: %u triangles avg, %u us a frame = setup %u + textures %u + "
+             "triangle walk %u + finish %u (setting gpu_walk_fast %s)",
+             n, (unsigned)(s_drawProf.tris / n), (unsigned)(s_drawProf.total / 268u / n),
+             (unsigned)(setup / 268u / n), (unsigned)(s_drawProf.upload / 268u / n),
+             (unsigned)(s_drawProf.walk / 268u / n), (unsigned)(s_drawProf.finish / 268u / n),
+             __atomic_load_n(&s_walkFast, __ATOMIC_RELAXED) ? "on" : "off");
+    memset(&s_drawProf, 0, sizeof s_drawProf);
+}
+
 static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *textures, bool wBuffer,
                                  float depthScale, float clearDepth, bool trace, int pairRole) {
+    u64 eyeStart = svcGetSystemTick();
     if (pairRole == 2 ? !PbW2_PicaBeginPairRight(s_alphaRef) : !PbW2_PicaBegin(s_alphaRef))
         return refuse_pica(pairRole ? PBW2_GPU_REFUSE_PAIR : PBW2_GPU_REFUSE_DISABLED);
     set_pica_fog();
@@ -2174,6 +2233,11 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
         materialAlpha[i] = PbW2_PicaTextureAlpha(gpuSlots[i]);
         if (trace && !materialAlpha[i]) ++blank;
     }
+    u64 walkStart = svcGetSystemTick();
+    s_drawCur.upload += walkStart - eyeStart;
+    /* gpu_walk_fast: the reciprocals the divisions below use. */
+    bool walkFast = __atomic_load_n(&s_walkFast, __ATOMIC_RELAXED);
+    const float scaleX = 2.0f / s_width, scaleY = 2.0f / HEIGHT, colorScale = 1.0f / 31.0f;
     /* 60 fps field (fps60.c): the in-between picture is a first walk of
      * the same triangles with each vertex moved halfway back to last
      * tick; the second walk is the real picture, as before. A failure
@@ -2209,6 +2273,16 @@ walk:
             float w = 1.0f / p->w;
             float px = p->x;
             if (s_frameStereoActive) px += eye ? tri->shR[j] : tri->shL[j];
+            if (walkFast) {
+                float wc = w * colorScale;
+                vertex[j] = (PicaVertex){
+                    (px * scaleX - 1.0f) * w, (p->y * scaleY - 1.0f) * w,
+                    wBuffer ? depthScale - w : -p->z * w, w,
+                    p->s * w * invWidth[material], p->t * w * invHeight[material],
+                    p->r * wc, p->g * wc, p->b * wc, alphaFloat,
+                };
+                continue;
+            }
             vertex[j] = (PicaVertex){
                 (px / (s_width / 2.0f) - 1.0f) * w, (p->y / (HEIGHT / 2.0f) - 1.0f) * w,
                 /* After division this gives depth 1 - scale / W. PICA
@@ -2313,6 +2387,8 @@ walk:
         mid = false;
         goto walk;
     }
+    u64 finishStart = svcGetSystemTick();
+    s_drawCur.walk += finishStart - walkStart;
     u32 clear = s_fog.gpu ? fogged_clear(s_clearColor) : s_clearColor;
     u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
                 | (((clear >> 10) & 31) * 255 / 31) << 8 | ((clear >> 16) & 31) * 255 / 31;
@@ -2371,8 +2447,12 @@ walk:
         Log_Line("GPU", "scene frame %u: %u of %u textured materials uploaded as a single colour",
                  s_sceneSwaps + 1, flat, textured);
     }
-    if (pairRole == 1) return PbW2_PicaStagePairLeft(color, clearDepth, target) || refuse(PBW2_GPU_REFUSE_PAIR);
-    if (pairRole == 2) return PbW2_PicaFinishPairRight(color, clearDepth, target) || refuse(PBW2_GPU_REFUSE_PAIR);
+    if (pairRole == 1)
+        return draw_finished(finishStart, PbW2_PicaStagePairLeft(color, clearDepth, target)) ||
+               refuse(PBW2_GPU_REFUSE_PAIR);
+    if (pairRole == 2)
+        return draw_finished(finishStart, PbW2_PicaFinishPairRight(color, clearDepth, target)) ||
+               refuse(PBW2_GPU_REFUSE_PAIR);
     /* GPU compositor stage 2 (gpu_compose = draw): a native frame whose
      * 2D state is in the GPU subset is composed on the GPU; the finish
      * then skips the readback and publish_swap publishes it as a
@@ -2394,7 +2474,8 @@ walk:
     if (s_gcStereo && eye == 1 && !PbW2_PicaGcStereoLeftDone()) s_gcStereo = false;
     if (s_gcStereo) PbW2_PicaArmGcStereo(&s_gcFrame, eye);
     else if (native && PbW2_GpuComposeBuildFrame(&s_gcFrame)) PbW2_PicaArmGc(&s_gcFrame);
-    return PbW2_PicaFinish(color, clearDepth, target) || refuse_pica(PBW2_GPU_REFUSE_FRAME_BEGIN);
+    return draw_finished(finishStart, PbW2_PicaFinish(color, clearDepth, target)) ||
+           refuse_pica(PBW2_GPU_REFUSE_FRAME_BEGIN);
 }
 
 /* Log names for the pair-async refusal codes (g3_pica.h), indexed
@@ -2424,6 +2505,8 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
     s_refuseReason = PBW2_GPU_REFUSE_NONE;
     (void)PbW2_PicaTakeRefusal(); /* drain a stale record */
     if (!s_gpuCount) return false;
+    u64 drawStart = svcGetSystemTick();
+    memset(&s_drawCur, 0, sizeof s_drawCur);
     PicaTextureKey textures[GPU_TEXTURES_MAX] = {0};
     /* Stereo frames render both eyes at DS resolution into the two
      * drawing buffers: the native frame is a single-viewpoint render
@@ -2566,6 +2649,7 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
     s_previousGpuFrame = true;
     s_previousFrame = frame;
     memcpy(s_previousTextures, textures, s_gpuMaterialCount * sizeof(*textures));
+    draw_prof_frame(drawStart);
     GpuTriangle *finished = s_gpuTriangles;
     s_gpuTriangles = s_previousTriangles;
     s_previousTriangles = finished;

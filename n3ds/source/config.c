@@ -53,6 +53,7 @@ static const struct {
     { "tex_cache_plus", 0 },
     { "compose_split", 1 },
     { "gpu_fog", 1 },
+    { "gpu_walk_fast", 0 },
     { "fps60", 1 },
     { "battle60", 0 },
     { "battery_warn", 1 },

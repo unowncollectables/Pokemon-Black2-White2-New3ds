@@ -205,6 +205,7 @@ off is the first thing to try.
 | GPU compose effects *(exp.)* | On | Fades and battle dimming on the GPU. |
 | Fog on the GPU | On | Rain and haze on the GPU's fog unit. |
 | Readback / texture convert / 2D draw split | On | Share work across CPU cores. |
+| Faster triangle setup *(exp.)* | Off | Prepares 3D triangles for the GPU with multiplications instead of slow divisions. Helps busy places like Pokémon Centers. |
 | 3D queue fast path *(exp.)* | Off | With the 3D worker thread ON, cheaper map drawing. Same picture. |
 | Bigger texture cache *(exp.)* | Off | Keeps more 3D textures loaded, so fewer are converted again while you walk. Same picture. |
 | GX fast paths | On | Faster 3D command decoding. |
