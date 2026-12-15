@@ -5,6 +5,14 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-15
+
+- Logger: every log begins "[LOG] previous run: <fate>", and the boot-time failure-keyword scan matched the word
+  "failed" in that line, so after one failed run every later run was classified failed and each boot moved a clean
+  log over `log_crash.txt` (build 117: seven runs that logged an error lost their logs). The scan now skips that
+  line, and error lines read `[TAG] ERROR: ...` so the line that failed a run can be found. No setting: it changes
+  only which file the previous log is kept in and the text of error lines. Host test `n3ds/tests/log_rotate.c`.
+
 ## 2026-12-14
 
 - Faster 3D slider: with the 3D slider up, the stereo recorder used to record every frame for a right-eye replay that
