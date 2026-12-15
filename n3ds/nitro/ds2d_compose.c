@@ -1355,6 +1355,11 @@ const u8 *PbW2_ComposeBlendedMask(void) {
  * the DS rendering (the 3D may cover it); layers in front of it get
  * native glyphs exactly as with the native top. */
 static bool s_inkOnly;
+/* Counts main-engine composes (any thread), so the ink pass's reuse
+ * (setting text_reuse) can tell that no other main compose ran since
+ * its own: the blend mask and extend gate a compose leaves behind are
+ * then still the ones its cached frame left. */
+static unsigned s_mainComposeSerial;
 
 /* The harness's record of which native top pixels the last main
  * compose brightened (NULL when it did not use native_brightness). */
@@ -1487,6 +1492,7 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     int bg;
     u32 i;
 
+    if (!is_sub) __atomic_add_fetch(&s_mainComposeSerial, 1, __ATOMIC_RELAXED);
     if ((dc & 0x80u) || (dc & REG_GX_DISPCNT_MODE_MASK) == 0) {
         memset(out, 0xff, 256u * 192u * sizeof(*out));
         return;
@@ -1887,16 +1893,22 @@ typedef struct {
     s32 stereo2d;
 } MainInputs;
 
-static struct {
+typedef struct {
     MainInputs inputs;
     u8 bg[MAIN_BG_CACHE_BYTES], obj[OBJ_VRAM_BYTES];
     u16 palette[512], oam[512], pixels[ENGINE_PIXELS];
     u32 ink[ENGINE_PIXELS];
     bool valid;
     unsigned cooldown, misses;
-} s_mainCache;
+    unsigned serial; /* ink cache only: s_mainComposeSerial after its compose */
+} ComposeCache;
 
-static bool main_inputs(MainInputs *in, const u8 *regs, bool hasText) {
+static ComposeCache s_mainCache;
+
+/* inkOnly: the inputs of the sharp-text ink pass, which treats the 3D
+ * layer as unknown (no raster, no native top, no side outputs), so the
+ * 3D layer is neither a reason to decline nor part of the key. */
+static bool main_inputs(MainInputs *in, const u8 *regs, bool hasText, bool inkOnly) {
     memset(in, 0, sizeof(*in));
     memcpy(in->regs, regs, sizeof in->regs);
     const u8 *snapshot = (const u8 *)in->regs;
@@ -1907,7 +1919,7 @@ static bool main_inputs(MainInputs *in, const u8 *regs, bool hasText) {
     if (dc & 0xc0000000u) return false; /* BG/OBJ extended palettes */
     if (reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK) return false; /* capture active */
     bool bg0_3d = (dc & REG_GX_DISPCNT_BG02D3D_MASK) != 0;
-    if (bg0_3d) {
+    if (bg0_3d && !inkOnly) {
         /* The wide/native path replaces the composed picture with
          * the renderer's native frame; a cache hit must never skip
          * producing it, so decline exactly when compose_engine
@@ -1950,13 +1962,25 @@ static bool main_inputs(MainInputs *in, const u8 *regs, bool hasText) {
     return true;
 }
 
-static bool same_main_inputs(const MainInputs *in) {
-    return !memcmp(in, &s_mainCache.inputs, sizeof(*in)) &&
-           !memcmp(s_mainCache.palette, live_vram_ptr(HW_BG_PLTT), 512) &&
-           !memcmp(s_mainCache.palette + 256, live_vram_ptr(HW_OBJ_PLTT), 512) &&
-           (!in->objAddress || (!memcmp(s_mainCache.oam, live_vram_ptr(HW_OAM), sizeof s_mainCache.oam) &&
-                                !memcmp(s_mainCache.obj, live_vram_ptr(in->objAddress), sizeof s_mainCache.obj))) &&
-           (!in->bgBytes || !memcmp(s_mainCache.bg, live_vram_ptr(in->bgAddress), in->bgBytes));
+static bool same_cache_inputs(const ComposeCache *cache, const MainInputs *in) {
+    return !memcmp(in, &cache->inputs, sizeof(*in)) &&
+           !memcmp(cache->palette, live_vram_ptr(HW_BG_PLTT), 512) &&
+           !memcmp(cache->palette + 256, live_vram_ptr(HW_OBJ_PLTT), 512) &&
+           (!in->objAddress || (!memcmp(cache->oam, live_vram_ptr(HW_OAM), sizeof cache->oam) &&
+                                !memcmp(cache->obj, live_vram_ptr(in->objAddress), sizeof cache->obj))) &&
+           (!in->bgBytes || !memcmp(cache->bg, live_vram_ptr(in->bgAddress), in->bgBytes));
+}
+
+/* The input snapshot a cached frame is validated against. */
+static void snapshot_inputs(ComposeCache *cache, const MainInputs *in) {
+    cache->inputs = *in;
+    memcpy(cache->palette, live_vram_ptr(HW_BG_PLTT), 512);
+    memcpy(cache->palette + 256, live_vram_ptr(HW_OBJ_PLTT), 512);
+    if (in->objAddress) {
+        memcpy(cache->oam, live_vram_ptr(HW_OAM), sizeof cache->oam);
+        memcpy(cache->obj, live_vram_ptr(in->objAddress), sizeof cache->obj);
+    }
+    if (in->bgBytes) memcpy(cache->bg, live_vram_ptr(in->bgAddress), in->bgBytes);
 }
 
 static void compose_main(const u8 *regs, u16 *out, u32 *ink) {
@@ -1966,12 +1990,12 @@ static void compose_main(const u8 *regs, u16 *out, u32 *ink) {
         compose_engine(regs, 0, out, ink);
         return;
     }
-    if (!main_inputs(&in, regs, ink != NULL)) {
+    if (!main_inputs(&in, regs, ink != NULL, false)) {
         s_mainCache.valid = false;
         compose_engine(regs, 0, out, ink);
         return;
     }
-    if (s_mainCache.valid && same_main_inputs(&in) &&
+    if (s_mainCache.valid && same_cache_inputs(&s_mainCache, &in) &&
         (!in.hasGeneration || in.generation == PbW2_G3PublishedGeneration()) &&
         (!ink || in.textRevision == PbW2_TextVramRevision())) {
         s_mainCache.misses = 0;
@@ -1987,26 +2011,108 @@ static void compose_main(const u8 *regs, u16 *out, u32 *ink) {
         compose_engine(regs, 0, out, ink);
         return;
     }
-    s_mainCache.inputs = in;
-    memcpy(s_mainCache.palette, live_vram_ptr(HW_BG_PLTT), 512);
-    memcpy(s_mainCache.palette + 256, live_vram_ptr(HW_OBJ_PLTT), 512);
-    if (in.objAddress) {
-        memcpy(s_mainCache.oam, live_vram_ptr(HW_OAM), sizeof s_mainCache.oam);
-        memcpy(s_mainCache.obj, live_vram_ptr(in.objAddress), sizeof s_mainCache.obj);
-    }
-    if (in.bgBytes) memcpy(s_mainCache.bg, live_vram_ptr(in.bgAddress), in.bgBytes);
+    snapshot_inputs(&s_mainCache, &in);
     compose_engine(regs, 0, out, ink);
     /* Cache only if a fresh input build still matches the snapshot
      * exactly — registers, spans, generation, text revision — i.e.
      * the inputs provably did not move while the frame composed. */
     MainInputs after;
-    if (main_inputs(&after, regs, ink != NULL) && !memcmp(&after, &in, sizeof in) &&
-        same_main_inputs(&in)) {
+    if (main_inputs(&after, regs, ink != NULL, false) && !memcmp(&after, &in, sizeof in) &&
+        same_cache_inputs(&s_mainCache, &in)) {
         memcpy(s_mainCache.pixels, out, sizeof s_mainCache.pixels);
         if (ink) memcpy(s_mainCache.ink, ink, sizeof s_mainCache.ink);
         s_mainCache.valid = true;
     } else {
         s_mainCache.valid = false;
+    }
+}
+
+/* Sharp-text ink pass reuse (setting text_reuse, SYSTEM tab, off by
+ * default). While a text box or menu shows over a GPU-composed field
+ * frame, every present ran the whole main-engine 2D compose again on
+ * the CPU for the ink and the DS picture the sharp glyphs take their
+ * colours from (2 to 6 ms a present in the Floccesy Pokemon Center,
+ * build 117), on the core the 3D worker shares in GAME CORE 2. The
+ * ink pass treats the 3D layer as unknown, so its output depends only
+ * on the 2D inputs the main cache already validates: registers, BG
+ * and OBJ VRAM, palettes, OAM and the text tile records. When all of
+ * them are byte-identical to the cached pass's, the cached ink and
+ * picture are the pass's output by construction. A hit also needs no
+ * other main compose to have run since (s_mainComposeSerial), so the
+ * blend mask and extend gate the pass leaves behind are still its
+ * own. As the main cache: a frame whose inputs move mid-compose is not
+ * cached, and an animated screen rests the cache for a few passes. */
+static bool s_inkReuse;
+static ComposeCache s_inkCache;
+static struct {
+    unsigned passes, hits, drawn;
+} s_inkStats;
+
+void PbW2_ComposeSetInkReuse(bool on) {
+    if (on != s_inkReuse) Log_Line("PRES", "sharp text reuse: %s (setting text_reuse, SYSTEM tab)", on ? "on" : "off");
+    s_inkReuse = on;
+    s_inkCache.valid = false;
+    s_inkCache.cooldown = s_inkCache.misses = 0;
+}
+
+static void ink_compose(u16 *out, u32 *ink) {
+    s_inkOnly = true;
+    compose_engine(pbw2_io, 0, out, ink);
+    s_inkOnly = false;
+    ++s_inkStats.drawn;
+}
+
+static void ink_pass_cached(u16 *out, u32 *ink) {
+    MainInputs in;
+    if (s_inkCache.cooldown) {
+        --s_inkCache.cooldown;
+        ink_compose(out, ink);
+        return;
+    }
+    if (!main_inputs(&in, pbw2_io, true, true)) {
+        s_inkCache.valid = false;
+        ink_compose(out, ink);
+        return;
+    }
+    if (s_inkCache.valid && s_inkCache.serial == __atomic_load_n(&s_mainComposeSerial, __ATOMIC_RELAXED) &&
+        same_cache_inputs(&s_inkCache, &in) && in.textRevision == PbW2_TextVramRevision()) {
+        s_inkCache.misses = 0;
+        memcpy(out, s_inkCache.pixels, sizeof s_inkCache.pixels);
+        memcpy(ink, s_inkCache.ink, sizeof s_inkCache.ink);
+        ++s_inkStats.hits;
+        return;
+    }
+    /* Give animated screens a few passes before trying to cache again. */
+    if (++s_inkCache.misses == 3) {
+        s_inkCache.misses = 0;
+        s_inkCache.cooldown = 6;
+        s_inkCache.valid = false;
+        ink_compose(out, ink);
+        return;
+    }
+    snapshot_inputs(&s_inkCache, &in);
+    ink_compose(out, ink);
+    MainInputs after;
+    if (main_inputs(&after, pbw2_io, true, true) && !memcmp(&after, &in, sizeof in) &&
+        same_cache_inputs(&s_inkCache, &in)) {
+        memcpy(s_inkCache.pixels, out, sizeof s_inkCache.pixels);
+        memcpy(s_inkCache.ink, ink, sizeof s_inkCache.ink);
+        s_inkCache.serial = __atomic_load_n(&s_mainComposeSerial, __ATOMIC_RELAXED);
+        s_inkCache.valid = true;
+    } else {
+        s_inkCache.valid = false;
+    }
+}
+
+/* The ink pass over a GPU-composed top: topInk and the DS picture. */
+static void ink_pass(u16 *out, u32 *ink) {
+    if (s_inkReuse) ink_pass_cached(out, ink);
+    else ink_compose(out, ink);
+    if (++s_inkStats.passes == 240) {
+        Log_Line("PRES",
+                 "sharp text over the GPU top: %u passes, %u reused, %u drawn (setting text_reuse %s, SYSTEM tab)",
+                 s_inkStats.passes, s_inkStats.hits, s_inkStats.drawn, s_inkReuse ? "on" : "off");
+        memset(&s_inkStats, 0, sizeof s_inkStats);
     }
 }
 
@@ -2064,11 +2170,7 @@ void PbW2_ComposeMainScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u3
             /* Sharp text over a GPU-composed top: the ink pass fills
              * topInk and the DS picture (top_rgb565, glyph colours) for
              * the present's native stamp. */
-            if (topInk && s_gcTopText) {
-                s_inkOnly = true;
-                compose_engine(pbw2_io, 0, top_rgb565, topInk);
-                s_inkOnly = false;
-            }
+            if (topInk && s_gcTopText) ink_pass(top_rgb565, topInk);
             return;
         }
         const u8 *regs = pbw2_io + 0;

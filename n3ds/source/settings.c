@@ -257,15 +257,19 @@ static const RowDef s_systemRows[] = {
     { "Fog on the GPU", "gpu_fog", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw rain and haze fog with the 3DS GPU's own fog unit. Off draws fog frames in software, as before (very slow in the rain)." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "Bigger texture cache (exp.)", "tex_cache_plus", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Keep up to 4096 3D textures instead of 1024, found faster, and reuse one whose picture is already loaded. Fewer texture uploads while walking. Same picture." },
+    { "Sharp text reuse (exp.)", "text_reuse", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "While a text box or menu shows over the field, reuse the last sharp-text drawing when nothing on the 2D layers changed, instead of drawing them all again for every screen refresh. Same picture, less CPU time in Pokémon Centers, marts and menus." },
     { "Faster triangle setup (exp.)", "gpu_walk_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "When the GPU draws a 3D frame, prepare each triangle with multiplications instead of slow divisions. Helps busy places with many triangles, like Pokémon Centers. The picture is the same to the GPU's precision." },
     { "2D draw split", "compose_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw the screen's 2D layers on two CPU cores at once, top half and bottom half. Same picture, faster menus and 2D screens." },
     { "3D queue fast path (exp.)", "g3_queue_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D worker thread ON, hand 3D commands to the worker with less back and forth between the two CPU cores. Same picture, cheaper map drawing. Off works as before." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
     { "3D worker thread (exp.)", "g3_thread", kG3ThreadLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "ON moves the 3D transform to a second CPU core, like SoulSilver. Same picture, faster field. CHECK takes the same path on one core, for comparison." },
-    { "Core layout (exp.)", "core_layout", kCoreLayoutLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "GAME CORE 2 gives the game its own CPU core, away from the one the 3DS system shares, for less field stutter. The 3D worker moves to core 0, other helpers to core 3. Takes effect at next launch." },
+    { "Core layout (exp.)", "core_layout", kCoreLayoutLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "GAME CORE 2 gives the game its own CPU core, away from the one the 3DS system shares, for less field stutter. The 3D worker and sound move to core 0, other helpers to core 3. Takes effect at next launch." },
     { "Fewer 3D waits (exp.)", "g3_vram_skip", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D worker thread on, let 2D graphics loads go ahead while the 3D is still drawing, instead of waiting for it. Loads into 3D textures still wait. Same picture, less waiting each frame." },
     { "3D hand-off (exp.)", "g3_handoff", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Needs 3D worker thread ON. The game hands the field's 3D drawing commands to the worker core whole instead of sorting them first, so the game core has more time each frame. Same picture. With the slider up it needs Faster 3D slider." },
     { "Faster 3D slider (exp.)", "stereo_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D slider up, keep the 3D worker's fast paths for frames the GPU draws, so the field stutters less. The 3D picture is the same, except one frame may use the flat-depth 3D when the game switches drawing method." },
+#ifdef PBW2_GPU_GEOMETRY
+    { "Slider-up 3D in one pass (exp.)", "stereo_one_pass", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D slider up and the GPU compositor on DRAW, draw both eyes' 3D in one go instead of drawing the left eye and waiting for it before the right. Same picture, less waiting each frame." },
+#endif
     { "C-Gear wireless", "cgear_radio", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "ON: the game sees wireless as allowed and the DS radio as there with nobody in range, so the C-Gear turns on and searches quietly instead of showing a wireless error. Playing with other 3DS consoles comes later. Never touches the save." },
     { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
@@ -464,12 +468,14 @@ static void apply_display(void) {
     PbW2_PicaSetReadbackSplit(PbW2_ConfigGetBool("readback_split", true));
     PbW2_PicaSetUploadSplit(PbW2_ConfigGetBool("upload_split", true));
     PbW2_PicaSetTextureCachePlus(PbW2_ConfigGetBool("tex_cache_plus", false));
+    PbW2_PicaSetStereoOnePass(PbW2_ConfigGetBool("stereo_one_pass", false));
     PbW2_Fps60SetMode(PbW2_ConfigGetBool("fps60", true));
     PbW2_Fps60SetBattle(PbW2_ConfigGetBool("battle60", false));
 #endif
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);
     PbW2_ComposeSetStereo2dMode(stereo2d);
+    PbW2_ComposeSetInkReuse(PbW2_ConfigGetBool("text_reuse", false));
 #endif
 }
 

@@ -4,6 +4,82 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Logger keeps the failed run's log (claude/project-thread-sm39kp-logfix)
+
+- Symptom (build 117 `log_health.txt`): seven runs ended `[exit] result=failed errors=1`, but every boot after
+  any failure reported `prev=failed`, and the `log_crash.txt` on the card held a clean run's log, so the error
+  lines were gone.
+- Cause: `rotate_previous` (`n3ds/source/log.c`) marks the previous log failed if any line contains a failure
+  keyword ("failed", "crash", "exception"). Each log's fourth line is the logger's own
+  `[LOG] previous run: failed (boot N)`, so once one run failed every later run matched, and each boot renamed a
+  clean log over `log_crash.txt`.
+- Fix: the scan skips lines that start with `[LOG] previous run:`. A run that logged an error (`log_failed.flag`)
+  or wrote a real failure keyword is still kept as `log_crash.txt`, and the clean runs after it go to
+  `log_prev.txt`. `Log_Error` lines now read `[TAG] ERROR: ...` (they were indistinguishable from info lines).
+- Risk: none to the game; no setting. Only the logger's choice of file name and the error lines' text change.
+- Host test: `n3ds/tests/log_rotate.c` (all checks pass for both games; the old `log.c` fails six of them).
+- To check on hardware: after a run that ends `result=failed` in `log_health.txt`, the next boot's
+  `log_health.txt` line says `prev=failed` once, the boot after says `prev=clean`, and `log_crash.txt` holds the
+  failed run with its `ERROR:` line.
+## Audio off the system core with GAME CORE 2 (claude/project-thread-sm39kp-audiocore)
+
+- Symptom (build 117 logs, `core_layout` GAME CORE 2, his report: "the audio also gained a tiny stutter after a
+  bit"): `[AUDIO] mixer 10s` "slowest block" was 9-23 ms and "blocks" fell from 1920 to as low as 1684 per 10 s;
+  the underrun count stayed 0-1. Build 116 (CLASSIC) had 1-2 ms and 1919-1921 every window.
+- Cause: `audio.c` started its worker on `Workers_HelperCore()`, which GAME CORE 2 sends to core 3. Boot
+  `[PERF] core steal` on that log: core 3 lost 39 ms of 200 in 65 gaps, longest 7.2 ms; cores 0 and 2 lost none.
+- Fix: new `Workers_AudioCore()` returns the 3D worker's core (2 CLASSIC, 0 GAME CORE 2), the pairing that ran
+  clean through build 116. The boot core-layout line names it ("3D worker and audio core N").
+- Risk: none with CLASSIC (the core is 2 as before). With GAME CORE 2 the audio worker (priority 0x20) shares core
+  0 with the present loop and the 3D worker; it takes a few percent of that core.
+- To check on hardware: with GAME CORE 2, `worker audio on core 0` at boot, "slowest block" back near 1-2 ms and
+  "blocks" near 1920 in every `[AUDIO] mixer 10s` line.
+## Slider-up 3D in one pass (claude/project-thread-sm39kp-stereo2)
+
+- Symptom (build 117 logs, Faster 3D slider and 3D hand-off on): with the slider up the route ran 21-25 fps
+  against ~30 down. `[G3THR]` worker busy was ~13.2-13.7 s per 600 frames with the slider up against
+  ~11.2-11.9 s down, and the game waited on the worker's frame ~3.8-4.3 s per 600 frames.
+- Cause: a GPU-composed stereo frame (`gpu_compose_stereo`) ran two full passes. `render_eye_with_pica` walked the
+  left eye, `PbW2_PicaFinish` drew and composed it, then `gc_stereo_left_wait` waited for the GPU to finish it
+  (the right eye's walk reuses the vertex arena and the held 3D texture), then the right eye began again: texture
+  bind loop, walk, finish.
+- Fix, setting `stereo_one_pass` (SYSTEM "Slider-up 3D in one pass (exp.)", off by default, applies at once): when
+  the left eye's walk stays composed, the raster calls `PbW2_PicaMarkRightEye` and walks the right eye straight
+  after it into the same arena (as the 60 fps in-between picture does before the real one: half the arena each,
+  a fresh batch at the split). `PbW2_PicaFinish` then draws the left eye's batches into the held texture,
+  composes them, draws the right eye's batches into the same texture and composes them into the same set's right
+  picture, all in one GPU frame. The GPU runs the list in order, the same sequence the in-between picture already
+  uses on hardware. No wait between the eyes, one texture pass, one frame begin.
+- Falls back to the old two passes, per frame, when the eyes would not fit half the arena each, when the left eye
+  is not taken as a composed eye (no free set, translucent 3D with `gpu_compose_stereo_blend` off), or when the
+  left eye's walk fails. A `[GPU]` window line counts "N frames drew both eyes at once, M took two passes".
+- Off: exactly the old behaviour. With the slider down nothing changes.
+- Checked in the cloud only: clang ARM syntax check of `g3_pica.c` (citro3d stubbed), `g3_raster.c`, `settings.c`
+  and `config.c` for both games, no new errors against main; `check_style.py` clean. No devkitARM here, so no full
+  build or emulator run.
+- To check on hardware: slider up on a route with this on. The window line should count nearly every slider-up
+  frame as one pass, `[G3THR]` worker busy should drop toward the slider-down figure, and the picture in each eye
+  should look the same as with it off.
+## Sharp text reuse (claude/project-thread-sm39kp-inkreuse)
+
+- Symptom (build 117 log, zone 443 = Floccesy Town Pokémon Center): 17-21 fps even with the slider down. Two
+  causes: about 2,600 visible triangles per scene frame (routes ~250-290), so the 3D worker is busy ~21 ms a frame,
+  and `[PRES2] compose split main=` at 2,230-6,025 us with 2D draw split runs on nearly every present (routes:
+  main about 3, runs 0) while GPUC says the frames were GPU-composed.
+- Cause of the second: with sharp text up (`s_gcTopText`), `PbW2_ComposeMainScreen` runs an ink-only
+  `compose_engine` of the whole main engine on the CPU at every present (about 40 a second) to fill `topInk`,
+  even when nothing on the 2D layers changed. The main compose cache (`s_mainCache`) does not cover it.
+- Fix, setting `text_reuse` (SYSTEM "Sharp text reuse (exp.)", off by default, applies at once): `ink_pass_cached`
+  in `ds2d_compose.c` snapshots the same inputs the main cache uses (`main_inputs`, now shared through
+  `ComposeCache`, `same_cache_inputs`, `snapshot_inputs`) plus the text revision and a serial that every main
+  `compose_engine` bumps, and reuses the last pixels and ink when all match. Inputs are checked again after the
+  draw; three misses in a row pause the cache for six passes.
+- Off: the ink pass draws every time, as before. The main compose cache behaves as before (refactor only). New
+  PRES line every 240 ink passes: "sharp text over the GPU top: N passes, N reused, N drawn".
+- Not fixed: the Pokémon Center's 3D load. The worker's per-triangle emit does several float divisions per vertex;
+  a cheaper path for dense scenes is a possible next step.
+- To check on hardware: in a Pokémon Center with a menu up, the PRES line should show most passes reused and
+  `compose split main=` should fall to a few microseconds.
 ## 3D frame draw timing and faster triangle setup (claude/project-thread-sm39kp-triemit)
 
 - Symptom (build 117 log, zone 443 = Floccesy Town Pokémon Center): `[PERF2] main-loop ... render=` 9.9-14.3 ms
