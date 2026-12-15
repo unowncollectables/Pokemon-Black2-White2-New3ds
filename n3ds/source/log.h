@@ -20,7 +20,7 @@
 
 /* True when the SD log target is usable. Rotates the previous run's
  * log.txt (to log_crash.txt when that run failed — flag or failure
- * keyword — else log_prev.txt) and appends this boot's line to both
+ * keyword outside the "[LOG] previous run:" line — else log_prev.txt) and appends this boot's line to both
  * health.txt ("boot N prev=...") and log_health.txt. */
 bool Log_Init(void);
 /* Flush, write the close marker and the run's health record. */

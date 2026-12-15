@@ -48,7 +48,8 @@
  * Stage 2b preservation, REQ-7 + REQ-15): Log_Error rewrites
  * log_failed.flag with the run's error count. At boot, the previous
  * log.txt is classified — failed (flag present, or a failure keyword
- * anywhere in the log), clean (reached "[LOG] close"), or dirty
+ * anywhere in the log but the logger's own "[LOG] previous run:"
+ * line), clean (reached "[LOG] close"), or dirty
  * (neither: killed, crashed or powered off) — and renamed to
  * log_crash.txt (failed) or log_prev.txt (clean/dirty) BEFORE anything
  * can overwrite it. Two append-only health records are kept:
@@ -327,7 +328,9 @@ enum LogLevel { LOG_INFO, LOG_ERROR };
 
 static void log_store_line(enum LogLevel level, const char *tag, const char *fmt, va_list ap) {
     char line[LOG_LINE_MAX];
-    int n = snprintf(line, sizeof line, "[%s] ", tag);
+    /* An error line says so after its tag, so the one line that
+     * marked a run failed can be found in log_crash.txt. */
+    int n = snprintf(line, sizeof line, level == LOG_ERROR ? "[%s] ERROR: " : "[%s] ", tag);
     if (n < 0) {
         n = 0;
     }
@@ -466,6 +469,11 @@ static const char *rotate_previous(unsigned *prev_errors) {
     bool closed = false, failure = flagged;
     char line[256];
     while (fgets(line, sizeof line, fp)) {
+        /* Skip this logger's own report on the run before: its word
+         * "failed" there would mark every later run failed too, and
+         * each such run would replace the real failure's log_crash.txt
+         * with a clean log. */
+        if (!strncmp(line, "[LOG] previous run:", 19)) continue;
         if (strstr(line, "[LOG] close")) closed = true;
         if (line_is_failure(line)) failure = true;
     }
