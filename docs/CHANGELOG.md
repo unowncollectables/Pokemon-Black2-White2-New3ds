@@ -12,6 +12,11 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
   log over `log_crash.txt` (build 117: seven runs that logged an error lost their logs). The scan now skips that
   line, and error lines read `[TAG] ERROR: ...` so the line that failed a run can be found. No setting: it changes
   only which file the previous log is kept in and the text of error lines. Host test `n3ds/tests/log_rotate.c`.
+- Core layout GAME CORE 2 moved the audio worker to core 3 with the other helpers, and the 3DS system takes about
+  20% of core 3 in gaps up to 7 ms (boot `[PERF] core steal`). Build 117 logs: the mixer's slowest block grew from
+  1-2 ms (CLASSIC, audio on core 2) to 9-23 ms, and up to 12% of the 10-second blocks came late, which Nathan
+  heard as a small audio stutter. The audio worker now runs with the 3D worker in both layouts (core 2 CLASSIC,
+  core 0 GAME CORE 2). CLASSIC is unchanged.
 
 ## 2026-12-14
 

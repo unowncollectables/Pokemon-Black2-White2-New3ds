@@ -85,6 +85,10 @@ int Workers_G3Core(void) {
     return Workers_CoreLayout() == 1 ? 0 : 2;
 }
 
+int Workers_AudioCore(void) {
+    return Workers_G3Core();
+}
+
 bool Worker_Run(Worker *worker) {
     return worker && worker->run;
 }

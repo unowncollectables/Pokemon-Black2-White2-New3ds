@@ -21,6 +21,19 @@ Short rules pointer: [AGENTS.md](../AGENTS.md).
 - To check on hardware: after a run that ends `result=failed` in `log_health.txt`, the next boot's
   `log_health.txt` line says `prev=failed` once, the boot after says `prev=clean`, and `log_crash.txt` holds the
   failed run with its `ERROR:` line.
+## Audio off the system core with GAME CORE 2 (claude/project-thread-sm39kp-audiocore)
+
+- Symptom (build 117 logs, `core_layout` GAME CORE 2, his report: "the audio also gained a tiny stutter after a
+  bit"): `[AUDIO] mixer 10s` "slowest block" was 9-23 ms and "blocks" fell from 1920 to as low as 1684 per 10 s;
+  the underrun count stayed 0-1. Build 116 (CLASSIC) had 1-2 ms and 1919-1921 every window.
+- Cause: `audio.c` started its worker on `Workers_HelperCore()`, which GAME CORE 2 sends to core 3. Boot
+  `[PERF] core steal` on that log: core 3 lost 39 ms of 200 in 65 gaps, longest 7.2 ms; cores 0 and 2 lost none.
+- Fix: new `Workers_AudioCore()` returns the 3D worker's core (2 CLASSIC, 0 GAME CORE 2), the pairing that ran
+  clean through build 116. The boot core-layout line names it ("3D worker and audio core N").
+- Risk: none with CLASSIC (the core is 2 as before). With GAME CORE 2 the audio worker (priority 0x20) shares core
+  0 with the present loop and the 3D worker; it takes a few percent of that core.
+- To check on hardware: with GAME CORE 2, `worker audio on core 0` at boot, "slowest block" back near 1-2 ms and
+  "blocks" near 1920 in every `[AUDIO] mixer 10s` line.
 
 ## Faster 3D slider (claude/project-thread-sm39kp-stereo)
 
