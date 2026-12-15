@@ -4,6 +4,24 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Logger keeps the failed run's log (claude/project-thread-sm39kp-logfix)
+
+- Symptom (build 117 `log_health.txt`): seven runs ended `[exit] result=failed errors=1`, but every boot after
+  any failure reported `prev=failed`, and the `log_crash.txt` on the card held a clean run's log, so the error
+  lines were gone.
+- Cause: `rotate_previous` (`n3ds/source/log.c`) marks the previous log failed if any line contains a failure
+  keyword ("failed", "crash", "exception"). Each log's fourth line is the logger's own
+  `[LOG] previous run: failed (boot N)`, so once one run failed every later run matched, and each boot renamed a
+  clean log over `log_crash.txt`.
+- Fix: the scan skips lines that start with `[LOG] previous run:`. A run that logged an error (`log_failed.flag`)
+  or wrote a real failure keyword is still kept as `log_crash.txt`, and the clean runs after it go to
+  `log_prev.txt`. `Log_Error` lines now read `[TAG] ERROR: ...` (they were indistinguishable from info lines).
+- Risk: none to the game; no setting. Only the logger's choice of file name and the error lines' text change.
+- Host test: `n3ds/tests/log_rotate.c` (all checks pass for both games; the old `log.c` fails six of them).
+- To check on hardware: after a run that ends `result=failed` in `log_health.txt`, the next boot's
+  `log_health.txt` line says `prev=failed` once, the boot after says `prev=clean`, and `log_crash.txt` holds the
+  failed run with its `ERROR:` line.
+
 ## Faster 3D slider (claude/project-thread-sm39kp-stereo)
 
 - Symptom (build 116 log, 3D slider up in the field): the `[G3THR]` hand-off line counted frames "on the old path
