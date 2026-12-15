@@ -29,6 +29,12 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
   (SYSTEM "Sharp text reuse (exp.)", off by default): when every 2D input (registers, palettes, VRAM banks, OAM,
   text revision) is the same as the last ink pass and the game composed nothing new, the last pixels and ink are
   reused. A PRES line every 240 ink passes counts passes, reuses and draws.
+- 3D frame draw timing and faster triangle setup: the game thread draws each GPU 3D frame after the VBlank wait,
+  and in the Floccesy Pokémon Center (about 1,250 GPU triangles a frame, routes 250-290) the main loop's render
+  time was 10-14 ms against 4-6 on routes while the 3D worker's wait stayed the same (build 117). New `[PERF]`
+  line every 240 drawn frames: setup, textures, triangle walk and finish time per frame. New setting
+  `gpu_walk_fast` (SYSTEM "Faster triangle setup (exp.)", off by default): the walk multiplies by reciprocals
+  instead of doing five of its six float divisions per vertex.
 
 ## 2026-12-14
 

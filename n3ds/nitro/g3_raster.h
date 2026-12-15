@@ -135,6 +135,10 @@ void PbW2_G3RasterSetTexStateCache(bool enabled);
 /* Setting gpu_fog (default on): fog frames draw on the PICA fog unit;
  * off sends them to the software rasterizer, as before. */
 void PbW2_G3RasterSetGpuFog(bool enabled);
+/* Faster triangle walk (setting gpu_walk_fast, SYSTEM tab, default off):
+ * reciprocal multiplications instead of five of the six float divisions
+ * per vertex when the GPU draws a 3D frame. */
+void PbW2_G3RasterSetWalkFast(bool enabled);
 bool PbW2_G3RasterParallaxEnabled(void);
 void PbW2_G3RasterSetStereoShift(int px);
 /* 2D-layer depth mode for the parallax model family (SoulSilver's

@@ -80,6 +80,25 @@ Short rules pointer: [AGENTS.md](../AGENTS.md).
   a cheaper path for dense scenes is a possible next step.
 - To check on hardware: in a Pokémon Center with a menu up, the PRES line should show most passes reused and
   `compose split main=` should fall to a few microseconds.
+## 3D frame draw timing and faster triangle setup (claude/project-thread-sm39kp-triemit)
+
+- Symptom (build 117 log, zone 443 = Floccesy Town Pokémon Center): `[PERF2] main-loop ... render=` 9.9-14.3 ms
+  against 2.5-7.7 ms on routes, while `[G3THR] waits frame` averaged 3.9 ms a frame there and 2.3-5.7 ms on routes,
+  and `worker busy` was about 20 ms a frame everywhere. `[PERF2] gx per frame ... gpu=` was 1,160-1,256 against
+  250-290 on routes. So the extra time is the game thread's own GPU draw of a frame with about 5x the triangles:
+  `publish_swap` -> `render_with_pica` -> `render_eye_with_pica` runs on the game thread after the VBlank wait.
+- Measurement: `render_with_pica` and `render_eye_with_pica` read the system tick at each part's edge and add a
+  drawn frame to `s_drawProf`. Every 240 drawn frames: `[PERF] 3D frame draw on the game thread, N frames: T
+  triangles avg, X us a frame = setup + textures + triangle walk + finish`. Setup is material binding, the reuse
+  check and W-buffer scan; textures is the upload batch; the walk includes the 60 fps in-between walk; finish is
+  the clear colour, compositor arming and `PbW2_PicaFinish` (or the pair stage).
+- Setting `gpu_walk_fast` (SYSTEM "Faster triangle setup (exp.)", off by default, applies at the next eye): the
+  walk's vertex build uses `2/width`, `2/HEIGHT` and `1/31` computed once an eye instead of dividing per vertex;
+  1/W stays a division. A host check of 6 million values: 27% differ in the last bit of a 32-bit float, 0.7% after
+  rounding to the GPU's 24-bit floats (by one step of 1/65536). A rare triangle edge pixel can differ.
+- Off: the walk is as before. New with it off too: the timing (a few tick reads a frame) and the `[PERF]` line.
+- To check on hardware: the `[PERF] 3D frame draw` line in a Pokémon Center with the setting off and on; if the
+  triangle walk is small, the cost is elsewhere in the line's parts.
 
 ## Faster 3D slider (claude/project-thread-sm39kp-stereo)
 

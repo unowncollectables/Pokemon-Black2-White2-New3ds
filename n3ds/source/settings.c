@@ -258,6 +258,7 @@ static const RowDef s_systemRows[] = {
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "Bigger texture cache (exp.)", "tex_cache_plus", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Keep up to 4096 3D textures instead of 1024, found faster, and reuse one whose picture is already loaded. Fewer texture uploads while walking. Same picture." },
     { "Sharp text reuse (exp.)", "text_reuse", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "While a text box or menu shows over the field, reuse the last sharp-text drawing when nothing on the 2D layers changed, instead of drawing them all again for every screen refresh. Same picture, less CPU time in Pokémon Centers, marts and menus." },
+    { "Faster triangle setup (exp.)", "gpu_walk_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "When the GPU draws a 3D frame, prepare each triangle with multiplications instead of slow divisions. Helps busy places with many triangles, like Pokémon Centers. The picture is the same to the GPU's precision." },
     { "2D draw split", "compose_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw the screen's 2D layers on two CPU cores at once, top half and bottom half. Same picture, faster menus and 2D screens." },
     { "3D queue fast path (exp.)", "g3_queue_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D worker thread ON, hand 3D commands to the worker with less back and forth between the two CPU cores. Same picture, cheaper map drawing. Off works as before." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
@@ -449,6 +450,7 @@ static void apply_display(void) {
      * that proved no gain goes, as in the SoulSilver port). */
     PbW2_G3RasterSetTexStateCache(false);
     PbW2_G3RasterSetGpuFog(PbW2_ConfigGetBool("gpu_fog", true));
+    PbW2_G3RasterSetWalkFast(PbW2_ConfigGetBool("gpu_walk_fast", false));
     PbW2_G3SetFastPaths(PbW2_ConfigGetBool("gx_fast", true));
     PbW2_G3SetQueueFast(PbW2_ConfigGetBool("g3_queue_fast", false));
     PbW2_G3SetDeferMode(PbW2_ConfigGetInt("g3_thread", 2));
