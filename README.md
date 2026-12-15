@@ -211,7 +211,7 @@ off is the first thing to try.
 | Bigger texture cache *(exp.)* | Off | Keeps more 3D textures loaded, so fewer are converted again while you walk. Same picture. |
 | GX fast paths | On | Faster 3D command decoding. |
 | 3D worker thread *(exp.)* | ON | 3D transform on a second CPU core. |
-| Core layout *(exp.)* | CLASSIC | GAME CORE 2 gives the game its own CPU core, for less overworld stutter. Sound stays off the core the 3DS system shares, so it doesn't stutter. Takes effect at next launch. |
+| Core layout *(exp.)* | CLASSIC | GAME CORE 2 gives the game its own CPU core, for less overworld stutter. Sound stays off the core the 3DS system shares, so it doesn't stutter. GAME+SOUND 2 is the same but puts sound beside the game instead of beside the 3D drawing, which may give the overworld more speed. Takes effect at next launch. |
 | Fewer 3D waits *(exp.)* | Off | 2D graphics loads go ahead while the 3D is still drawing. Same picture. |
 | 3D hand-off *(exp.)* | Off | With the 3D worker thread on, hand the field's 3D drawing to it whole, leaving the game more time each frame. |
 | Faster 3D slider *(exp.)* | Off | With the 3D slider up, keep the fast 3D paths running so the field stutters less. |

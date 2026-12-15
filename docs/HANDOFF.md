@@ -4,6 +4,26 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Core layout GAME+SOUND 2 (claude/project-thread-sm39kp-audiogame)
+
+- Symptom (build 122 log, GAME CORE 2): field frames ran ~20 fps on route zone 439 (1,600-1,900 triangles) and the
+  3D worker was busy ~31-39 ms a frame with ~16-25 ms of game-thread frame waits. Build 117 (also GAME CORE 2, audio
+  then on core 3) ran ~27 fps on zone 446 with 1,700-1,900 triangles, worker ~24 ms, waits ~8 ms. The only change
+  on core 0 between them is #117, which moved the audio worker (priority 0x20) beside the 3D worker (0x31) and the
+  present loop (0x30), so both higher-priority threads now preempt the worker there.
+- Fix: `core_layout` value 2, GAME+SOUND 2. Same as GAME CORE 2 except `Workers_AudioCore()` returns the game
+  thread's core 2. The game thread spends most of a field frame waiting on the 3D worker, so the audio worker
+  fits in its gaps, and core 2 is not the system-shared core 3 that made audio late in build 117.
+  `Workers_CoreLayoutName()` names the layout in the boot lines; the core layout line now prints the audio core.
+- Risk: CLASSIC (0) and GAME CORE 2 (1) behave exactly as before. GAME+SOUND 2 preempts the game thread for audio
+  blocks (~170 samples each, slowest ~2 ms in build 122), which can lengthen a game tick that is not waiting on
+  the 3D worker; if core 2 is refused, `Workers_Start` puts audio on core 0 as GAME CORE 2 does.
+- Inferred, not measured: that the worker's extra ~7 ms a frame in build 122 is the audio worker. The log has no
+  audio CPU total, only its slowest block.
+- To check on hardware: boot line `core layout GAME+SOUND 2: game thread core 2, 3D worker core 0, audio core 2`;
+  on a route compare `[G3THR] ... worker busy` per 600 frames and `GX swaps` fps against GAME CORE 2, and check the
+  `[AUDIO] mixer` "slowest block" stays near 2 ms with 0 underruns.
+
 ## Logger keeps the failed run's log (claude/project-thread-sm39kp-logfix)
 
 - Symptom (build 117 `log_health.txt`): seven runs ended `[exit] result=failed errors=1`, but every boot after
