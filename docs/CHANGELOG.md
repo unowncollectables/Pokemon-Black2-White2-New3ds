@@ -23,6 +23,12 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
   (SYSTEM "Slider-up 3D in one pass (exp.)", off by default): the right eye is walked straight after the left into
   the same vertex arena and one GPU frame draws and composes both, with no wait between the eyes. A `[GPU]` window
   line counts the frames that drew both eyes at once and the ones that took two passes.
+- Sharp text reuse: while sharp text is up over a GPU-composed field frame (nurse, mart or PC menus, text boxes),
+  the port drew the whole main-engine 2D again on the CPU at every present to get the text ink (build 117, Floccesy
+  Pokémon Center: 2-6 ms per present, on core 0 beside the 3D worker in GAME CORE 2). New setting `text_reuse`
+  (SYSTEM "Sharp text reuse (exp.)", off by default): when every 2D input (registers, palettes, VRAM banks, OAM,
+  text revision) is the same as the last ink pass and the game composed nothing new, the last pixels and ink are
+  reused. A PRES line every 240 ink passes counts passes, reuses and draws.
 
 ## 2026-12-14
 

@@ -60,6 +60,26 @@ Short rules pointer: [AGENTS.md](../AGENTS.md).
 - To check on hardware: slider up on a route with this on. The window line should count nearly every slider-up
   frame as one pass, `[G3THR]` worker busy should drop toward the slider-down figure, and the picture in each eye
   should look the same as with it off.
+## Sharp text reuse (claude/project-thread-sm39kp-inkreuse)
+
+- Symptom (build 117 log, zone 443 = Floccesy Town Pokémon Center): 17-21 fps even with the slider down. Two
+  causes: about 2,600 visible triangles per scene frame (routes ~250-290), so the 3D worker is busy ~21 ms a frame,
+  and `[PRES2] compose split main=` at 2,230-6,025 us with 2D draw split runs on nearly every present (routes:
+  main about 3, runs 0) while GPUC says the frames were GPU-composed.
+- Cause of the second: with sharp text up (`s_gcTopText`), `PbW2_ComposeMainScreen` runs an ink-only
+  `compose_engine` of the whole main engine on the CPU at every present (about 40 a second) to fill `topInk`,
+  even when nothing on the 2D layers changed. The main compose cache (`s_mainCache`) does not cover it.
+- Fix, setting `text_reuse` (SYSTEM "Sharp text reuse (exp.)", off by default, applies at once): `ink_pass_cached`
+  in `ds2d_compose.c` snapshots the same inputs the main cache uses (`main_inputs`, now shared through
+  `ComposeCache`, `same_cache_inputs`, `snapshot_inputs`) plus the text revision and a serial that every main
+  `compose_engine` bumps, and reuses the last pixels and ink when all match. Inputs are checked again after the
+  draw; three misses in a row pause the cache for six passes.
+- Off: the ink pass draws every time, as before. The main compose cache behaves as before (refactor only). New
+  PRES line every 240 ink passes: "sharp text over the GPU top: N passes, N reused, N drawn".
+- Not fixed: the Pokémon Center's 3D load. The worker's per-triangle emit does several float divisions per vertex;
+  a cheaper path for dense scenes is a possible next step.
+- To check on hardware: in a Pokémon Center with a menu up, the PRES line should show most passes reused and
+  `compose split main=` should fall to a few microseconds.
 
 ## Faster 3D slider (claude/project-thread-sm39kp-stereo)
 
