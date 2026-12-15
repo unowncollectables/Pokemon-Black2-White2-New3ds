@@ -5,6 +5,15 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-15
+
+- Slider-up 3D in one pass: with the 3D slider up and the GPU compositor on DRAW, the 3D worker drew and composed
+  the left eye, waited for the GPU to finish it, then walked and drew the right eye (build 117: worker busy
+  ~22 ms per frame with the slider up against ~19 ms down, routes 21-25 fps). New setting `stereo_one_pass`
+  (SYSTEM "Slider-up 3D in one pass (exp.)", off by default): the right eye is walked straight after the left into
+  the same vertex arena and one GPU frame draws and composes both, with no wait between the eyes. A `[GPU]` window
+  line counts the frames that drew both eyes at once and the ones that took two passes.
+
 ## 2026-12-14
 
 - Faster 3D slider: with the 3D slider up, the stereo recorder used to record every frame for a right-eye replay that
