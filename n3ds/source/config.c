@@ -52,6 +52,7 @@ static const struct {
     { "upload_split", 1 },
     { "tex_cache_plus", 0 },
     { "compose_split", 1 },
+    { "text_reuse", 0 },
     { "gpu_fog", 1 },
     { "fps60", 1 },
     { "battle60", 0 },

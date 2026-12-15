@@ -257,6 +257,7 @@ static const RowDef s_systemRows[] = {
     { "Fog on the GPU", "gpu_fog", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw rain and haze fog with the 3DS GPU's own fog unit. Off draws fog frames in software, as before (very slow in the rain)." },
     { "Texture convert split", "upload_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Convert new 3D textures on three CPU cores at once when entering an area. Same picture, shorter pause at doors." },
     { "Bigger texture cache (exp.)", "tex_cache_plus", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Keep up to 4096 3D textures instead of 1024, found faster, and reuse one whose picture is already loaded. Fewer texture uploads while walking. Same picture." },
+    { "Sharp text reuse (exp.)", "text_reuse", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "While a text box or menu shows over the field, reuse the last sharp-text drawing when nothing on the 2D layers changed, instead of drawing them all again for every screen refresh. Same picture, less CPU time in Pokémon Centers, marts and menus." },
     { "2D draw split", "compose_split", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw the screen's 2D layers on two CPU cores at once, top half and bottom half. Same picture, faster menus and 2D screens." },
     { "3D queue fast path (exp.)", "g3_queue_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D worker thread ON, hand 3D commands to the worker with less back and forth between the two CPU cores. Same picture, cheaper map drawing. Off works as before." },
     { "GX fast paths", "gx_fast", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster 3D command decoding with exactly the same picture. Off runs the reference code, for comparison." },
@@ -468,6 +469,7 @@ static void apply_display(void) {
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);
     PbW2_ComposeSetStereo2dMode(stereo2d);
+    PbW2_ComposeSetInkReuse(PbW2_ConfigGetBool("text_reuse", false));
 #endif
 }
 

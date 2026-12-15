@@ -45,6 +45,11 @@ void PbW2_ComposeSetEyeShift(int shiftPx);
  * and only while the rasterizer's parallax model is enabled and the
  * published frame is not a field frame. */
 void PbW2_ComposeSetStereo2dMode(int mode);
+/* Sharp-text reuse (setting text_reuse, SYSTEM tab, off by default):
+ * the ink pass over a GPU-composed top reuses its last output while
+ * every 2D input it reads is unchanged, instead of drawing the main
+ * engine's 2D again for each present. Same picture. */
+void PbW2_ComposeSetInkReuse(bool on);
 const u16 *PbW2_TopSides(void);
 const u16 *PbW2_NativeTop(void);
 /* Harness: which native top pixels (400x240) the last main compose

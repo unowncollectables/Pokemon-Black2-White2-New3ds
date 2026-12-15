@@ -5,6 +5,15 @@ request. Earlier work (before #50) is in the git history and in
 [archive/HANDOFF-2026-12-02.md](archive/HANDOFF-2026-12-02.md). Player-facing
 notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
+## 2026-12-15
+
+- Sharp text reuse: while sharp text is up over a GPU-composed field frame (nurse, mart or PC menus, text boxes),
+  the port drew the whole main-engine 2D again on the CPU at every present to get the text ink (build 117, Floccesy
+  Pokémon Center: 2-6 ms per present, on core 0 beside the 3D worker in GAME CORE 2). New setting `text_reuse`
+  (SYSTEM "Sharp text reuse (exp.)", off by default): when every 2D input (registers, palettes, VRAM banks, OAM,
+  text revision) is the same as the last ink pass and the game composed nothing new, the last pixels and ink are
+  reused. A PRES line every 240 ink passes counts passes, reuses and draws.
+
 ## 2026-12-14
 
 - Faster 3D slider: with the 3D slider up, the stereo recorder used to record every frame for a right-eye replay that
