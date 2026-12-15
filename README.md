@@ -247,7 +247,9 @@ Please include:
    menu card and on the first line of `log.txt`).
 2. What you were doing and where in the game.
 3. `log.txt` from the game's SD folder, right after it happens. The log is
-   saved every few seconds, so close the game normally if you can.
+   saved every few seconds, so close the game normally if you can. If a run
+   hit an error, the next launch keeps that run's log as `log_crash.txt`:
+   send that one too.
 4. Your `config.txt`, if you changed any settings.
 5. A screenshot (L+R+X+Y) if it's a picture problem.
 
