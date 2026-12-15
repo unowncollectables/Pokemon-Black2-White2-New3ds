@@ -68,6 +68,9 @@ static bool s_publishedGc;
  * gpu_compose_stereo): built in render_with_pica, dropped by the left
  * eye's walk on translucent 3D (see render_eye_with_pica). */
 static bool s_gcStereo;
+/* The last render_eye_with_pica drew both stereo eyes in one finish
+ * (setting stereo_one_pass). */
+static bool s_eyesOnePass;
 enum { NATIVE_BUFFERS = 3 };
 static u16 s_nativeFrames[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
 static u8 s_nativeAlpha[NATIVE_BUFFERS][PBW2_NATIVE_TOP_WIDTH * PBW2_NATIVE_TOP_HEIGHT];
@@ -2180,7 +2183,27 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
      * in the first walk only drops the in-between picture. */
     bool mid = eye == 0 && !pairRole && s_fps60Frame, midFailed = false;
     if (mid) PbW2_Fps60MidBegin();
+    u32 clear = s_fog.gpu ? fogged_clear(s_clearColor) : s_clearColor;
+    u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
+                | (((clear >> 10) & 31) * 255 / 31) << 8 | ((clear >> 16) & 31) * 255 / 31;
+    /* Store a premultiplied clear colour, like the blended PICA fragments. */
+    unsigned coverage = color & 255;
+    if (coverage != 255) {
+        unsigned r = (color >> 24) * coverage / 255;
+        unsigned g = ((color >> 16) & 255) * coverage / 255;
+        unsigned b = ((color >> 8) & 255) * coverage / 255;
+        color = (r << 24) | (g << 16) | (b << 8) | coverage;
+    }
+    /* Slider-up 3D in one pass (setting stereo_one_pass): a composed
+     * stereo frame walks the right eye straight after the left, into
+     * the same arena, and one finish draws both (see the end of the
+     * walk). walkEye is the eye the walk is building. */
+    bool onePass = eye == 0 && !pairRole && s_gcStereo && !s_fps60Frame && PbW2_PicaStereoOnePass();
+    int walkEye = eye;
+    bool stats;
+    s_eyesOnePass = false;
 walk:
+    stats = trace && !mid && walkEye == eye;
     for (unsigned i = 0; i < s_gpuCount; ++i) {
         const GpuTriangle *tri = &s_gpuTriangles[i];
         unsigned material = tri->material;
@@ -2192,7 +2215,7 @@ walk:
         bool decal = textured_decal(tex, polygon);
         /* Zero-alpha decal texels still draw the polygon colour. The
          * real-frame trace also measures geometry for invisible materials. */
-        if (!textureAlpha && !decal && !(trace && !mid)) continue;
+        if (!textureAlpha && !decal && !stats) continue;
         float alphaFloat = alpha / 31.0f;
         PicaVertex vertex[3];
         for (unsigned j = 0; j < 3; ++j) {
@@ -2208,7 +2231,7 @@ walk:
              * perspective division for colors and texture coordinates. */
             float w = 1.0f / p->w;
             float px = p->x;
-            if (s_frameStereoActive) px += eye ? tri->shR[j] : tri->shL[j];
+            if (s_frameStereoActive) px += walkEye ? tri->shR[j] : tri->shL[j];
             vertex[j] = (PicaVertex){
                 (px / (s_width / 2.0f) - 1.0f) * w, (p->y / (HEIGHT / 2.0f) - 1.0f) * w,
                 /* After division this gives depth 1 - scale / W. PICA
@@ -2221,7 +2244,7 @@ walk:
         /* Keep repeating coordinates nonnegative. Moving an entire
          * triangle by a whole repeat period preserves perspective and
          * the DS floor rule for texels at negative coordinates. */
-        if (trace && !mid) {
+        if (stats) {
             for (unsigned j = 0; j < 3; ++j) {
                 float as = fabsf(vertex[j].s), at = fabsf(vertex[j].t);
                 if (as > uvRaw) uvRaw = as;
@@ -2243,7 +2266,7 @@ walk:
                                        tex->param & (1u << 19) ? 2.0f : 1.0f);
             for (unsigned j = 0; j < 3; ++j) vertex[j].t += shift;
         }
-        if (trace && !mid) {
+        if (stats) {
             for (unsigned j = 0; j < 3; ++j) {
                 float as = fabsf(vertex[j].s), at = fabsf(vertex[j].t);
                 if (as > uvSent) uvSent = as;
@@ -2313,16 +2336,16 @@ walk:
         mid = false;
         goto walk;
     }
-    u32 clear = s_fog.gpu ? fogged_clear(s_clearColor) : s_clearColor;
-    u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
-                | (((clear >> 10) & 31) * 255 / 31) << 8 | ((clear >> 16) & 31) * 255 / 31;
-    /* Store a premultiplied clear colour, like the blended PICA fragments. */
-    unsigned coverage = color & 255;
-    if (coverage != 255) {
-        unsigned r = (color >> 24) * coverage / 255;
-        unsigned g = ((color >> 16) & 255) * coverage / 255;
-        unsigned b = ((color >> 8) & 255) * coverage / 255;
-        color = (r << 24) | (g << 16) | (b << 8) | coverage;
+    /* The left eye is walked: the right eye follows in the same arena
+     * when the frame stays composed (the check below that turns
+     * partial 3D alpha back to the CPU decides the same way after the
+     * second walk) and both eyes fit. Otherwise the left eye finishes
+     * alone and the caller walks the right eye, as before. */
+    if (onePass && walkEye == 0 &&
+        (PbW2_GpuComposeStereoBlend() || !(translucent3d || (coverage != 0 && coverage != 255))) &&
+        PbW2_PicaMarkRightEye()) {
+        walkEye = 1;
+        goto walk;
     }
     if (eye == 0 && s_nativeFrame) {
         lock_display();
@@ -2394,7 +2417,9 @@ walk:
     if (s_gcStereo && eye == 1 && !PbW2_PicaGcStereoLeftDone()) s_gcStereo = false;
     if (s_gcStereo) PbW2_PicaArmGcStereo(&s_gcFrame, eye);
     else if (native && PbW2_GpuComposeBuildFrame(&s_gcFrame)) PbW2_PicaArmGc(&s_gcFrame);
-    return PbW2_PicaFinish(color, clearDepth, target) || refuse_pica(PBW2_GPU_REFUSE_FRAME_BEGIN);
+    if (!PbW2_PicaFinish(color, clearDepth, target)) return refuse_pica(PBW2_GPU_REFUSE_FRAME_BEGIN);
+    s_eyesOnePass = walkEye == 1 && PbW2_PicaTakeBothEyes();
+    return true;
 }
 
 /* Log names for the pair-async refusal codes (g3_pica.h), indexed
@@ -2557,7 +2582,8 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
     if (!pairAsync) {
         if (!render_eye_with_pica(0, s_frameBuffers[0].color, textures, wBuffer, depthScale, clearDepth, trace, 0))
             return false;
-        if (s_frameStereoActive &&
+        /* A one-pass stereo frame already drew and composed its right eye. */
+        if (s_frameStereoActive && !s_eyesOnePass &&
             !render_eye_with_pica(1, s_frameBuffers[1].color, textures, wBuffer, depthScale, clearDepth, trace, 0)) {
             PbW2_PicaGcStereoCancel(); /* a composed left eye publishes nothing alone */
             return false;
