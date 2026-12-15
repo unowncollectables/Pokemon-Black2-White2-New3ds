@@ -244,6 +244,8 @@ static void gc_abandon(void);
 struct GcFrame;
 static const struct GcFrame *gc_take_armed(bool native, bool wideDs);
 static bool gc_stereo_left_wait(void);
+static int gc_taken_eye(void);
+static void gc_take_right_eye(void);
 static bool gc_emit(const struct GcFrame *frame);
 static void gc_emit_mid(const struct GcFrame *frame, C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
                         unsigned height, unsigned batches);
@@ -340,6 +342,17 @@ static bool s_pairForceNewBatch;
  * follow. Cleared by every PbW2_PicaBegin. */
 static bool s_midMarked;
 static unsigned s_midBatches;
+/* Slider-up 3D in one pass (setting stereo_one_pass, off by default):
+ * a GPU-composed stereo frame's walk drew the left eye's triangles
+ * first, in batches [0, s_eyeBatches), and the right eye's follow.
+ * PbW2_PicaFinish then draws and composes both eyes in one GPU frame
+ * instead of finishing the left eye and waiting for it before the
+ * right eye's walk. Cleared by every PbW2_PicaBegin. */
+static bool s_onePass;
+static bool s_eyeMarked;
+static unsigned s_eyeBatches;
+static bool s_eyesDone;
+static unsigned s_onePassFrames, s_onePassDeclined;
 static unsigned s_pairQueued;
 /* Last pair-path refusal (PBW2_PAIR_FAIL_*), for the raster's
  * degrade line. Written at each refusal below; drained and read
@@ -688,6 +701,7 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
     s_pairStage.staged = false;
     s_pairForceNewBatch = false;
     s_midMarked = false;
+    s_eyeMarked = false;
     set_alpha_ref(alphaRef);
     return true;
 }
@@ -703,6 +717,35 @@ bool PbW2_PicaFinishMid(bool complete) {
     }
     s_pairForceNewBatch = s_midMarked;
     return s_midMarked;
+}
+
+void PbW2_PicaSetStereoOnePass(bool enabled) {
+    bool was = __atomic_exchange_n(&s_onePass, enabled, __ATOMIC_RELAXED);
+    if (was != enabled)
+        Log_Line("GPU", "slider-up 3D in one pass: %s (setting stereo_one_pass, SYSTEM tab)", enabled ? "on" : "off");
+}
+
+bool PbW2_PicaStereoOnePass(void) {
+    return __atomic_load_n(&s_onePass, __ATOMIC_RELAXED);
+}
+
+bool PbW2_PicaMarkRightEye(void) {
+    /* Both walks build the same triangles, so the right eye needs as
+     * many vertices and batches as the left: both must fit. */
+    s_eyeMarked = !s_midMarked && s_batchCount && s_vertexCount <= VERTICES / 2 && s_batchCount <= BATCHES / 2;
+    if (s_eyeMarked) {
+        s_eyeBatches = s_batchCount;
+        s_pairForceNewBatch = true;
+    } else {
+        ++s_onePassDeclined;
+    }
+    return s_eyeMarked;
+}
+
+bool PbW2_PicaTakeBothEyes(void) {
+    bool both = s_eyesDone;
+    s_eyesDone = false;
+    return both;
 }
 
 static GPU_TEXTURE_WRAP_PARAM wrap(unsigned repeat, unsigned mirror) {
@@ -1392,6 +1435,11 @@ static void finish_stats(uint64_t ticks, uint64_t queueTicks, uint64_t resolveTi
             Log_Line("GPU", "stereo pair readback: %u pairs queued in window", s_pairQueued);
             s_pairQueued = 0;
         }
+        if (s_onePassFrames || s_onePassDeclined) {
+            Log_Line("GPU", "slider-up 3D in one pass: %u frames drew both eyes at once, %u took two passes "
+                     "(setting stereo_one_pass)", s_onePassFrames, s_onePassDeclined);
+            s_onePassFrames = s_onePassDeclined = 0;
+        }
         if (s_uploadsWindow || s_evictionsWindow || s_uploadFailWindow) {
             Log_Line("GPU", "uploads this window: %u (%u KiB), conversion total %u us, bulk %u, evictions %u, failures %u, cache %u KiB, sizes <16K %u <64K %u <256K %u big %u",
                      s_uploadsWindow, s_uploadBytesWindow / 1024,
@@ -2017,7 +2065,17 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     unsigned first = s_midMarked ? s_midBatches : 0;
     bool mid = s_midMarked && gcFrame && s_native != NULL && first > 0;
     s_midMarked = false;
-    if (s_batchCount <= first) {
+    /* Slider-up 3D in one pass: the left eye's batches end at
+     * s_eyeBatches and the right eye's follow. Both are drawn below
+     * only when the left eye was taken as a composed stereo eye;
+     * every other path draws the left eye alone, and the raster walks
+     * the right eye again as before. */
+    unsigned last = s_eyeMarked ? s_eyeBatches : s_batchCount;
+    bool bothEyes = s_eyeMarked && gcFrame && gc_taken_eye() == 0;
+    if (s_eyeMarked && !bothEyes) ++s_onePassDeclined;
+    s_eyeMarked = false;
+    s_eyesDone = false;
+    if (last <= first) {
         s_refusal = PBW2_GPU_REFUSE_NO_BATCHES;
         return false;
     }
@@ -2048,8 +2106,25 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
     GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
     if (mid) gc_emit_mid(gcFrame, target, clearColor, clearDepth, height, first);
-    emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, first, s_batchCount);
+    emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, first, last);
+    bool rightFailed = false;
     if (gcFrame && gc_emit(gcFrame)) {
+        if (bothEyes) {
+            /* The right eye, in the same frame: the GPU runs the
+             * command list in order, so its 3D layer draws into the
+             * held texture after the left eye's composed picture has
+             * been transferred out (as the 60 fps in-between picture
+             * does before the real one), then composes into the same
+             * set's right picture and queues the set. */
+            gc_take_right_eye();
+            emit_eye(target, clearColor, clearDepth, s_renderWidth, height, last, s_batchCount);
+            if (gc_emit(gcFrame)) {
+                s_eyesDone = true;
+                ++s_onePassFrames;
+            } else {
+                rightFailed = true;
+            }
+        }
         /* No readback: the frame's picture is the composed set, DONE
          * at the next fence; the raster publishes it as a GPU-composed
          * frame (PbW2_PicaTakeGcFinish). */
@@ -2057,8 +2132,17 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
         /* A stereo left eye: the right eye's walk refills the vertex
          * arena and the pass target, so wait for this pass first (the
-         * CPU stereo path force-syncs each eye the same way). */
+         * CPU stereo path force-syncs each eye the same way). A
+         * one-pass pair queued both eyes, so there is nothing to wait
+         * for. */
         if (!gc_stereo_left_wait()) {
+            s_refusal = PBW2_GPU_REFUSE_FRAME_BEGIN;
+            return false;
+        }
+        if (rightFailed) {
+            /* Never happens (the right eye reuses the left eye's set),
+             * but a half-built pair must not publish. */
+            PbW2_PicaGcStereoCancel();
             s_refusal = PBW2_GPU_REFUSE_FRAME_BEGIN;
             return false;
         }
@@ -2450,6 +2534,17 @@ static C3D_RenderTarget *gc_held_target(void) {
 
 static int gc_queued(void) {
     return s_gcr.queued;
+}
+
+static int gc_taken_eye(void) {
+    return s_gcr.takenEye;
+}
+
+/* Slider-up 3D in one pass: after a composed left eye, the same
+ * finish composes the right eye into the set the left eye left. */
+static void gc_take_right_eye(void) {
+    s_gcr.takenEye = 1;
+    s_gcr.claimed = s_gcr.stereoSet;
 }
 
 static void gc_note_finish(void) {

@@ -118,6 +118,18 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result);
  * finish draws only the real one. Return false and discard the first
  * walk if it was incomplete or if both pictures would not fit. */
 bool PbW2_PicaFinishMid(bool complete);
+/* Slider-up 3D in one pass (setting stereo_one_pass, off by default):
+ * for a GPU-composed stereo frame, the raster walks the left eye, calls
+ * MarkRightEye, then walks the right eye into the same arena; the next
+ * PbW2_PicaFinish draws and composes both eyes in one GPU frame with
+ * no wait between them. MarkRightEye returns false (walk nothing more)
+ * when both eyes would not fit. TakeBothEyes: whether the last finish
+ * drew both eyes; when false the raster walks the right eye itself, as
+ * before. */
+void PbW2_PicaSetStereoOnePass(bool enabled);
+bool PbW2_PicaStereoOnePass(void);
+bool PbW2_PicaMarkRightEye(void);
+bool PbW2_PicaTakeBothEyes(void);
 /* Async readback (Build 24, SoulSilver's gpu3d_async pattern): with the
  * gpu_async toggle on, PbW2_PicaFinish only queues the draw + display
  * transfer and returns; the fence, cache invalidate and CPU convert for

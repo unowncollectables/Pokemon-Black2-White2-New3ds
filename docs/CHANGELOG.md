@@ -17,6 +17,12 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
   1-2 ms (CLASSIC, audio on core 2) to 9-23 ms, and up to 12% of the 10-second blocks came late, which Nathan
   heard as a small audio stutter. The audio worker now runs with the 3D worker in both layouts (core 2 CLASSIC,
   core 0 GAME CORE 2). CLASSIC is unchanged.
+- Slider-up 3D in one pass: with the 3D slider up and the GPU compositor on DRAW, the 3D worker drew and composed
+  the left eye, waited for the GPU to finish it, then walked and drew the right eye (build 117: worker busy
+  ~22 ms per frame with the slider up against ~19 ms down, routes 21-25 fps). New setting `stereo_one_pass`
+  (SYSTEM "Slider-up 3D in one pass (exp.)", off by default): the right eye is walked straight after the left into
+  the same vertex arena and one GPU frame draws and composes both, with no wait between the eyes. A `[GPU]` window
+  line counts the frames that drew both eyes at once and the ones that took two passes.
 
 ## 2026-12-14
 

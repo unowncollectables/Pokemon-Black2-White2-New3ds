@@ -34,6 +34,32 @@ Short rules pointer: [AGENTS.md](../AGENTS.md).
   0 with the present loop and the 3D worker; it takes a few percent of that core.
 - To check on hardware: with GAME CORE 2, `worker audio on core 0` at boot, "slowest block" back near 1-2 ms and
   "blocks" near 1920 in every `[AUDIO] mixer 10s` line.
+## Slider-up 3D in one pass (claude/project-thread-sm39kp-stereo2)
+
+- Symptom (build 117 logs, Faster 3D slider and 3D hand-off on): with the slider up the route ran 21-25 fps
+  against ~30 down. `[G3THR]` worker busy was ~13.2-13.7 s per 600 frames with the slider up against
+  ~11.2-11.9 s down, and the game waited on the worker's frame ~3.8-4.3 s per 600 frames.
+- Cause: a GPU-composed stereo frame (`gpu_compose_stereo`) ran two full passes. `render_eye_with_pica` walked the
+  left eye, `PbW2_PicaFinish` drew and composed it, then `gc_stereo_left_wait` waited for the GPU to finish it
+  (the right eye's walk reuses the vertex arena and the held 3D texture), then the right eye began again: texture
+  bind loop, walk, finish.
+- Fix, setting `stereo_one_pass` (SYSTEM "Slider-up 3D in one pass (exp.)", off by default, applies at once): when
+  the left eye's walk stays composed, the raster calls `PbW2_PicaMarkRightEye` and walks the right eye straight
+  after it into the same arena (as the 60 fps in-between picture does before the real one: half the arena each,
+  a fresh batch at the split). `PbW2_PicaFinish` then draws the left eye's batches into the held texture,
+  composes them, draws the right eye's batches into the same texture and composes them into the same set's right
+  picture, all in one GPU frame. The GPU runs the list in order, the same sequence the in-between picture already
+  uses on hardware. No wait between the eyes, one texture pass, one frame begin.
+- Falls back to the old two passes, per frame, when the eyes would not fit half the arena each, when the left eye
+  is not taken as a composed eye (no free set, translucent 3D with `gpu_compose_stereo_blend` off), or when the
+  left eye's walk fails. A `[GPU]` window line counts "N frames drew both eyes at once, M took two passes".
+- Off: exactly the old behaviour. With the slider down nothing changes.
+- Checked in the cloud only: clang ARM syntax check of `g3_pica.c` (citro3d stubbed), `g3_raster.c`, `settings.c`
+  and `config.c` for both games, no new errors against main; `check_style.py` clean. No devkitARM here, so no full
+  build or emulator run.
+- To check on hardware: slider up on a route with this on. The window line should count nearly every slider-up
+  frame as one pass, `[G3THR]` worker busy should drop toward the slider-down figure, and the picture in each eye
+  should look the same as with it off.
 
 ## Faster 3D slider (claude/project-thread-sm39kp-stereo)
 
