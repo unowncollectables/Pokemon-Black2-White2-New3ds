@@ -2044,12 +2044,46 @@ static void compose_main(const u8 *regs, u16 *out, u32 *ink) {
  * cached, and an animated screen rests the cache for a few passes. */
 static bool s_inkReuse;
 static ComposeCache s_inkCache;
+/* Why a pass was drawn and not reused, so a log can show what moves. */
+enum {
+    INK_MISS_COOLDOWN, /* resting after 3 misses in a row */
+    INK_MISS_DECLINED, /* the screen's mode is one the cache never keeps */
+    INK_MISS_EMPTY,    /* no cached pass: the first, or the last one moved while drawn */
+    INK_MISS_SERIAL,   /* another main-engine compose ran since */
+    INK_MISS_REGS,     /* display registers, VRAM spans, eye shift */
+    INK_MISS_TEXT,     /* the text tile records changed */
+    INK_MISS_PALETTE,
+    INK_MISS_SPRITES,  /* OAM or OBJ VRAM */
+    INK_MISS_BG,       /* BG character or map VRAM */
+    INK_MISS_COUNT
+};
 static struct {
-    unsigned passes, hits, drawn;
+    unsigned passes, hits, drawn, moved;
+    unsigned miss[INK_MISS_COUNT];
+    u32 sameUploads;
 } s_inkStats;
+
+/* The first check of ink_pass_cached's hit test that fails. */
+static int ink_miss_reason(const MainInputs *in) {
+    if (!s_inkCache.valid) return INK_MISS_EMPTY;
+    if (s_inkCache.serial != __atomic_load_n(&s_mainComposeSerial, __ATOMIC_RELAXED)) return INK_MISS_SERIAL;
+    MainInputs key = *in;
+    key.textRevision = s_inkCache.inputs.textRevision;
+    if (memcmp(&key, &s_inkCache.inputs, sizeof key)) return INK_MISS_REGS;
+    if (in->textRevision != s_inkCache.inputs.textRevision || in->textRevision != PbW2_TextVramRevision())
+        return INK_MISS_TEXT;
+    if (memcmp(s_inkCache.palette, live_vram_ptr(HW_BG_PLTT), 512) ||
+        memcmp(s_inkCache.palette + 256, live_vram_ptr(HW_OBJ_PLTT), 512))
+        return INK_MISS_PALETTE;
+    if (in->objAddress && (memcmp(s_inkCache.oam, live_vram_ptr(HW_OAM), sizeof s_inkCache.oam) ||
+                           memcmp(s_inkCache.obj, live_vram_ptr(in->objAddress), sizeof s_inkCache.obj)))
+        return INK_MISS_SPRITES;
+    return INK_MISS_BG;
+}
 
 void PbW2_ComposeSetInkReuse(bool on) {
     if (on != s_inkReuse) Log_Line("PRES", "sharp text reuse: %s (setting text_reuse, SYSTEM tab)", on ? "on" : "off");
+    PbW2_TextSetKeepSameUploads(on);
     s_inkReuse = on;
     s_inkCache.valid = false;
     s_inkCache.cooldown = s_inkCache.misses = 0;
@@ -2066,11 +2100,13 @@ static void ink_pass_cached(u16 *out, u32 *ink) {
     MainInputs in;
     if (s_inkCache.cooldown) {
         --s_inkCache.cooldown;
+        ++s_inkStats.miss[INK_MISS_COOLDOWN];
         ink_compose(out, ink);
         return;
     }
     if (!main_inputs(&in, pbw2_io, true, true)) {
         s_inkCache.valid = false;
+        ++s_inkStats.miss[INK_MISS_DECLINED];
         ink_compose(out, ink);
         return;
     }
@@ -2082,6 +2118,7 @@ static void ink_pass_cached(u16 *out, u32 *ink) {
         ++s_inkStats.hits;
         return;
     }
+    ++s_inkStats.miss[ink_miss_reason(&in)];
     /* Give animated screens a few passes before trying to cache again. */
     if (++s_inkCache.misses == 3) {
         s_inkCache.misses = 0;
@@ -2101,6 +2138,7 @@ static void ink_pass_cached(u16 *out, u32 *ink) {
         s_inkCache.valid = true;
     } else {
         s_inkCache.valid = false;
+        ++s_inkStats.moved;
     }
 }
 
@@ -2112,7 +2150,21 @@ static void ink_pass(u16 *out, u32 *ink) {
         Log_Line("PRES",
                  "sharp text over the GPU top: %u passes, %u reused, %u drawn (setting text_reuse %s, SYSTEM tab)",
                  s_inkStats.passes, s_inkStats.hits, s_inkStats.drawn, s_inkReuse ? "on" : "off");
+        if (s_inkReuse) {
+            const unsigned *m = s_inkStats.miss;
+            u32 same = PbW2_TextSameUploads();
+            Log_Line("PRES",
+                     "sharp text drawn because: resting %u, screen mode %u, nothing cached %u (%u moved while drawn), "
+                     "other 2D compose %u, registers %u, text %u, palette %u, sprites %u, BG %u; "
+                     "%u text tiles uploaded unchanged",
+                     m[INK_MISS_COOLDOWN], m[INK_MISS_DECLINED], m[INK_MISS_EMPTY], s_inkStats.moved,
+                     m[INK_MISS_SERIAL], m[INK_MISS_REGS], m[INK_MISS_TEXT], m[INK_MISS_PALETTE],
+                     m[INK_MISS_SPRITES], m[INK_MISS_BG], same - s_inkStats.sameUploads);
+            s_inkStats.sameUploads = same;
+        }
+        u32 sameUploads = s_inkStats.sameUploads;
         memset(&s_inkStats, 0, sizeof s_inkStats);
+        s_inkStats.sameUploads = sameUploads;
     }
 }
 

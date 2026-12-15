@@ -3,6 +3,8 @@
 
 #include "gfl/bmp.h"
 
+#include <stdbool.h>
+
 void PbW2_TextMarkGlyph(const GFLBitmap *bitmap, const GFLBitmap *glyph, int x, int y, unsigned width, unsigned height);
 void PbW2_TextForgetBitmap(const GFLBitmap *bitmap);
 void PbW2_TextUpload(const GFLBitmap *bitmap, const void *base, unsigned first, unsigned size);
@@ -29,4 +31,9 @@ static inline unsigned PbW2_TextSourceCoordinate(unsigned lcd) {
 }
 
 u32 PbW2_TextVramRevision(void);
+/* Sharp text reuse (setting text_reuse): when on, a window upload whose
+ * text tile records come out byte-identical to the ones already held
+ * leaves the revision alone. PbW2_TextSameUploads counts those tiles. */
+void PbW2_TextSetKeepSameUploads(bool on);
+u32 PbW2_TextSameUploads(void);
 u8 PbW2_TextTileRow(const u8 *tile, const u8 *liveAddress, unsigned size, unsigned row, u32 details[8]);

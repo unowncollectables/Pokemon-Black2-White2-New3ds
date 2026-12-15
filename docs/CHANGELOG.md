@@ -7,6 +7,11 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
 ## 2026-12-15
 
+- Sharp text reuse never reused on hardware (build 122: every pass drawn, in Pokémon Centers and with a text box
+  resting on screen): the game re-sends the same window tiles every frame, and each upload with ink moved the
+  text revision the reuse is keyed on. With Sharp text reuse on, an upload identical to what that tile already
+  holds no longer moves the revision, and a second `[PRES]` line says why each drawn pass was drawn. Setting off:
+  no change.
 - Logger: every log begins "[LOG] previous run: <fate>", and the boot-time failure-keyword scan matched the word
   "failed" in that line, so after one failed run every later run was classified failed and each boot moved a clean
   log over `log_crash.txt` (build 117: seven runs that logged an error lost their logs). The scan now skips that
