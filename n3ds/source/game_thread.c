@@ -31,7 +31,8 @@ void GameThread_Start(void) {
     if (s_started || s_failed) {
         return;
     }
-    /* Core 3 (CLASSIC), or core 2 alone with core_layout GAME CORE 2.
+    /* Core 3 (CLASSIC), or core 2 with core_layout GAME CORE 2 (alone)
+     * or GAME+SOUND 2 (with the audio worker).
      * If the new layout's core is refused, fall back to core 3. */
     int core = Workers_GameCore();
     s_thread = threadCreate(GameThread, NULL, 0x10000, 0x30, core, false);
@@ -47,8 +48,7 @@ void GameThread_Start(void) {
         return;
     }
     s_core = core;
-    Log_Line("game", "thread created on core %d (core_layout %s)", core,
-             Workers_CoreLayout() == 1 ? "GAME CORE 2" : "CLASSIC");
+    Log_Line("game", "thread created on core %d (core_layout %s)", core, Workers_CoreLayoutName());
 }
 
 int GameThread_Core(void) {

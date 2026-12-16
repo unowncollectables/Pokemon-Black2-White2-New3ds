@@ -68,25 +68,34 @@ int Workers_CoreLayout(void) {
      * starts, so the cache is set before a second thread can read it. */
     if (s_layout < 0) {
         int layout = PbW2_ConfigGetInt("core_layout", 0);
-        s_layout = (layout == 1) ? 1 : 0;
+        s_layout = (layout == 1 || layout == 2) ? layout : 0;
     }
     return s_layout;
 }
 
+const char *Workers_CoreLayoutName(void) {
+    static const char *const names[] = { "CLASSIC", "GAME CORE 2", "GAME+SOUND 2" };
+    return names[Workers_CoreLayout()];
+}
+
 int Workers_GameCore(void) {
-    return Workers_CoreLayout() == 1 ? 2 : 3;
+    return Workers_CoreLayout() ? 2 : 3;
 }
 
 int Workers_HelperCore(void) {
-    return Workers_CoreLayout() == 1 ? 3 : 2;
+    return Workers_CoreLayout() ? 3 : 2;
 }
 
 int Workers_G3Core(void) {
-    return Workers_CoreLayout() == 1 ? 0 : 2;
+    return Workers_CoreLayout() ? 0 : 2;
 }
 
 int Workers_AudioCore(void) {
-    return Workers_G3Core();
+    /* GAME+SOUND 2: the game thread's core. It spends most of a field
+     * frame waiting on the 3D worker, so the audio worker (priority
+     * 0x20, above the game's 0x30) fits in its gaps there, and the 3D
+     * worker (0x31) keeps core 0 for itself and the present loop. */
+    return Workers_CoreLayout() == 2 ? Workers_GameCore() : Workers_G3Core();
 }
 
 bool Worker_Run(Worker *worker) {

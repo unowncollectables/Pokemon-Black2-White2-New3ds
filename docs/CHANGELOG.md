@@ -12,6 +12,11 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
   text revision the reuse is keyed on. With Sharp text reuse on, an upload identical to what that tile already
   holds no longer moves the revision, and a second `[PRES]` line says why each drawn pass was drawn. Setting off:
   no change.
+- Core layout: new value GAME+SOUND 2 for `core_layout` (SYSTEM "Core layout (exp.)", next launch). It is GAME CORE
+  2 with the audio worker on core 2 beside the game thread instead of on core 0 beside the 3D worker. Build 122
+  (GAME CORE 2, audio on core 0 since #117): routes ran ~20 fps with the 3D worker busy ~31 ms a frame, where
+  build 117 ran ~27 fps at ~24 ms with similar triangle counts. CLASSIC and GAME CORE 2 are unchanged; the boot
+  log's core layout line now names the audio core separately.
 - Logger: every log begins "[LOG] previous run: <fate>", and the boot-time failure-keyword scan matched the word
   "failed" in that line, so after one failed run every later run was classified failed and each boot moved a clean
   log over `log_crash.txt` (build 117: seven runs that logged an error lost their logs). The scan now skips that
