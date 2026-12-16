@@ -4,6 +4,22 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Sharp text reuse that reuses (claude/project-thread-sm39kp-inkmiss)
+
+- Symptom (build 122): with `text_reuse` on, every `[PRES] sharp text over the GPU top` line read
+  `240 passes, 0 reused, 240 drawn`, in the Floccesy Pokémon Center and with a text box resting for 30 s.
+- Cause (inferred from the code, not proven on hardware): `PbW2_TextUpload` (`n3ds/nitro/game_text.c`, called from
+  `BmpWin_FlushChar`) bumped `s_vramRevision` on every tile upload with ink, even when the tile was identical, and
+  the ink cache in `ds2d_compose.c` keys on that revision, so a window that re-flushes each frame (cursor, key-wait
+  arrow) misses every time.
+- Fix: `PbW2_TextSetKeepSameUploads(on)` (set with `PbW2_ComposeSetInkReuse`) makes an upload that matches the tile's
+  record (address, ink, signature, details) skip the record write and the revision bump; it is counted.
+- Diagnosis: with reuse on, every 240 passes a second line `[PRES] sharp text drawn because: ...` counts why each
+  drawn pass was drawn (resting cooldown, screen mode, nothing cached, other 2D compose, registers, text, palette,
+  sprites, BG) and how many text uploads were unchanged. If reuse still misses, that line names the input.
+- Setting off: nothing changes (the keep flag stays off, the new line is not logged). Save format unchanged.
+- Can it break: if two different glyph tiles ever had identical record fields, sharp text could show the old tile
+  until the next real change; the record includes the full details block, so this should not happen.
 ## Core layout GAME+SOUND 2 (claude/project-thread-sm39kp-audiogame)
 
 - Symptom (build 122 log, GAME CORE 2): field frames ran ~20 fps on route zone 439 (1,600-1,900 triangles) and the

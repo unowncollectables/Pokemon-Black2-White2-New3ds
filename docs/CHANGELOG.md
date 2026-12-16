@@ -7,6 +7,11 @@ notes: [RELEASE_NOTES.md](RELEASE_NOTES.md). Add a line here with every PR.
 
 ## 2026-12-15
 
+- Sharp text reuse never reused on hardware (build 122: every pass drawn, in Pokémon Centers and with a text box
+  resting on screen): the game re-sends the same window tiles every frame, and each upload with ink moved the
+  text revision the reuse is keyed on. With Sharp text reuse on, an upload identical to what that tile already
+  holds no longer moves the revision, and a second `[PRES]` line says why each drawn pass was drawn. Setting off:
+  no change.
 - Core layout: new value GAME+SOUND 2 for `core_layout` (SYSTEM "Core layout (exp.)", next launch). It is GAME CORE
   2 with the audio worker on core 2 beside the game thread instead of on core 0 beside the 3D worker. Build 122
   (GAME CORE 2, audio on core 0 since #117): routes ran ~20 fps with the 3D worker busy ~31 ms a frame, where

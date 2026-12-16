@@ -58,6 +58,25 @@ u32 PbW2_TextVramRevision(void) {
     return __atomic_load_n(&s_vramRevision, __ATOMIC_ACQUIRE);
 }
 
+/* Sharp text reuse (setting text_reuse, off by default). A text box
+ * that waits for a button still uploads its window, so every upload
+ * moved the revision and the ink pass cache, keyed on it, never hit
+ * (build 122: 0 reused in 240 passes, every time). With the setting
+ * on, a tile whose record would be written with the same address, ink,
+ * signature and details it already has is left as it is and the
+ * revision does not move: the records the compose reads are the same,
+ * and the tile's VRAM bytes are compared by the cache itself. */
+static bool s_keepSameUploads;
+static u32 s_sameUploads;
+
+void PbW2_TextSetKeepSameUploads(bool on) {
+    __atomic_store_n(&s_keepSameUploads, on, __ATOMIC_RELEASE);
+}
+
+u32 PbW2_TextSameUploads(void) {
+    return __atomic_load_n(&s_sameUploads, __ATOMIC_RELAXED);
+}
+
 static unsigned slot_for(const void *tile) {
     uintptr_t address = (uintptr_t)tile;
     return ((address >> 5) ^ (address >> 17)) & (TILE_RECORDS - 1);
@@ -141,7 +160,11 @@ void PbW2_TextUpload(const GFLBitmap *bitmap, const void *base, unsigned first, 
         if (source->address == (uintptr_t)tile) s_bitmapTiles[slot_for(tile)].ink = ink;
         u32 signature = ink ? tile_signature(tile, stride) : 0;
         vram_lock((uint32_t)(uintptr_t)__builtin_return_address(0));
-        if (ink) {
+        if (ink && __atomic_load_n(&s_keepSameUploads, __ATOMIC_ACQUIRE) && record->address == (uintptr_t)dest &&
+            record->ink == ink && record->signature == signature &&
+            !memcmp(record->details, source->details, sizeof record->details)) {
+            __atomic_add_fetch(&s_sameUploads, 1, __ATOMIC_RELAXED);
+        } else if (ink) {
             record->ink = ink;
             memcpy(record->details, source->details, sizeof record->details);
             record->signature = signature;
