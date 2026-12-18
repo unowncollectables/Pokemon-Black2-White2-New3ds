@@ -210,6 +210,8 @@ static RowDef s_lookRows[ROWS + 5];
 static const RowDef s_battleRows[] = {
     { "Battle Y info", "catch_overlay", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Press Y in a wild battle for a read-only info overlay (species, level, hunt counts). Catch odds, damage and trainer pages are not in this pack. Off = unchanged." },
     { "Hunt counter", "hunt_counter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Count wild encounters, shinies and soft resets in hunt.txt in the game SD directory. Never writes the save. Off = no file I/O." },
+    { "Hunt history", "hunt_history", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
+      "On the ZR hunt page use Left and Right to review other recorded species. A returns to the current hunt." },
     { "Hunt page (ZR)", "hunt_stats", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Press ZR in the field for the current hunt's counts. Ignored when ZL/ZR is remapped as L/R or B/Y. Off = ZR does nothing extra." },
 };
 static const RowDef s_playRows[] = {

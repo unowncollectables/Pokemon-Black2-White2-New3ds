@@ -4,6 +4,24 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Hunt history and persistence
+
+BATTLE > Hunt history (off) adds a read-only species browser to the
+ZR hunt page. Use Left and Right to move between recorded species, A to
+return to the active target. The cursor never changes the recorded target.
+The hunt sidecar and overlay share a lock initialized before the game thread.
+
+The previous reader consumed the first numeric count as a name, shifting
+every following column on reload. The reader now distinguishes the numeric
+format from older named rows, checks bounds and accepts missing trailing
+fields. Already overwritten counts cannot be reconstructed. Repeated
+encounters of the same species retain elapsed time. Failed sidecar commits
+keep the dirty state and replacements can recover from hunt.txt.prev.
+
+Check `n3ds/tests/hunt_record.c` and test a new hunt, a second encounter,
+a relaunch and a different species on a throwaway SD directory. Check both
+eyes, the FPS counter and the ZR remap. No cartridge save code is involved.
+
 ## Bottom menu blends (SoulSilver parity branch)
 
 SYSTEM > Bottom menu blends (`gpu_b_alpha`, off) allows one shown first-target

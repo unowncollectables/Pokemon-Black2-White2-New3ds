@@ -164,6 +164,7 @@ off is the first thing to try.
 | --- | --- | --- |
 | Battle Y info | On | Y in a wild battle shows species, level and hunt counts. |
 | Hunt counter | On | Counts encounters, shinies and soft resets in `hunt.txt`. |
+| Hunt history | Off | On the ZR page, Left and Right browse recorded species. A returns to your current target and B closes the page. |
 | Hunt page (ZR) | On | ZR in the overworld shows the hunt's counts. |
 
 ### PLAY

@@ -16,11 +16,14 @@
 #include <string.h>
 #include <time.h>
 
-enum { HUNT_SPECIES = 650 };
+#include "hunt_record.h"
+#include <unistd.h>
 
-typedef struct {
-    int enc, streak, resets, shinies, secs, start, lastShinyAt;
-} HuntRec;
+static LightLock s_lock;
+
+void PbW2_HuntInit(void) {
+    LightLock_Init(&s_lock);
+}
 
 static HuntRec s_rec[HUNT_SPECIES];
 static int s_target;
@@ -48,30 +51,42 @@ static void load(void) {
     char path[256], line[192];
     path_of(path, sizeof path);
     FILE *f = fopen(path, "r");
+    if (!f && errno == ENOENT) {
+        char backup[264];
+        snprintf(backup, sizeof backup, "%s.prev", path);
+        f = fopen(backup, "r");
+    }
     if (!f) return;
     while (fgets(line, sizeof line, f)) {
-        int t = 0, id = 0, enc = 0, streak = 0, resets = 0, shinies = 0, mins = 0, start = 0, last = 0;
+        int t = 0;
         if (sscanf(line, "target=%d", &t) == 1) {
             if (t > 0 && t < HUNT_SPECIES) s_target = t;
             continue;
         }
         /* skip header / names */
         if (line[0] < '0' || line[0] > '9') continue;
-        if (sscanf(line, "%d,%*[^,],%d,%d,%d,%d,%d,%d,%d", &id, &enc, &streak, &resets, &shinies, &mins, &start,
-                   &last) >= 5 ||
-            sscanf(line, "%d,%d,%d,%d,%d,%d,%d,%d", &id, &enc, &streak, &resets, &shinies, &mins, &start, &last) >= 5) {
-            if (id > 0 && id < HUNT_SPECIES) {
-                s_rec[id].enc = enc;
-                s_rec[id].streak = streak;
-                s_rec[id].resets = resets;
-                s_rec[id].shinies = shinies;
-                s_rec[id].secs = mins * 60;
-                s_rec[id].start = start;
-                s_rec[id].lastShinyAt = last;
-            }
-        }
+        HuntRec parsed;
+        int id = hunt_parse(line, &parsed);
+        if (id) s_rec[id] = parsed;
     }
     fclose(f);
+}
+
+/* Some SD filesystems refuse rename over an existing file. Keep
+ * the previous complete sidecar available until the new one lands. */
+static int replace_hunt(const char *tmp, const char *path) {
+    if (rename(tmp, path) == 0) return 1;
+    if (errno != EEXIST && errno != EACCES) return 0;
+    char backup[264];
+    snprintf(backup, sizeof backup, "%s.prev", path);
+    if (access(path, F_OK) || (remove(backup) && errno != ENOENT)) return 0;
+    if (rename(path, backup)) return 0;
+    if (rename(tmp, path)) {
+        rename(backup, path);
+        return 0;
+    }
+    remove(backup);
+    return 1;
 }
 
 static void save(void) {
@@ -93,8 +108,11 @@ static void save(void) {
         fprintf(f, "%d,%d,%d,%d,%d,%d,%d,%d\n", i, r->enc, r->streak, r->resets, r->shinies, r->secs / 60, r->start,
                 r->lastShinyAt);
     }
-    fclose(f);
-    rename(tmp, path);
+    int failed = ferror(f);
+    if (fclose(f) || failed || !replace_hunt(tmp, path)) {
+        Log_Line("HUNT", "hunt.txt write failed, retaining pending counts");
+        return;
+    }
     s_dirty = 0;
 }
 
@@ -104,18 +122,24 @@ static HuntRec *rec(int sp) {
     return &s_rec[sp];
 }
 
-void PbW2_HuntFlush(void) {
+static int elapsed(int secs, time_t now) {
+    if (!s_activeSince || now <= s_activeSince) return secs;
+    if (now - s_activeSince >= INT_MAX - secs) return INT_MAX;
+    return secs + (int)(now - s_activeSince);
+}
+
+static void flush_locked(void) {
     if (!s_loaded) return;
     if (s_target && s_activeSince) {
         time_t now = time(NULL);
-        if (now > s_activeSince) s_rec[s_target].secs += (int)(now - s_activeSince);
+        s_rec[s_target].secs = elapsed(s_rec[s_target].secs, now);
         s_activeSince = now;
         s_dirty = 1;
     }
     save();
 }
 
-int PbW2_HuntLastWild(u16 *species, int *shiny, u8 *level) {
+static int last_locked(u16 *species, int *shiny, u8 *level) {
     if (!s_inWild) return 0;
     if (species) *species = s_lastSp;
     if (shiny) *shiny = s_lastShiny;
@@ -123,7 +147,7 @@ int PbW2_HuntLastWild(u16 *species, int *shiny, u8 *level) {
     return 1;
 }
 
-void PbW2_HuntNoteWildStart(u16 species, int shiny, u8 level) {
+static void start_locked(u16 species, int shiny, u8 level) {
     s_inWild = 1;
     s_lastSp = species;
     s_lastLv = level;
@@ -131,17 +155,17 @@ void PbW2_HuntNoteWildStart(u16 species, int shiny, u8 level) {
     if (!counting()) return;
     HuntRec *r = rec((int)species);
     if (!r) return;
-    if (s_target && s_target != (int)species && s_activeSince) {
+    if (s_target && s_activeSince) {
         time_t now = time(NULL);
-        if (now > s_activeSince) s_rec[s_target].secs += (int)(now - s_activeSince);
+        s_rec[s_target].secs = elapsed(s_rec[s_target].secs, now);
     }
     s_target = (int)species;
     s_activeSince = time(NULL);
-    r->enc++;
-    r->streak++;
+    if (r->enc < INT_MAX) r->enc++;
+    if (r->streak < INT_MAX) r->streak++;
     if (!r->start) r->start = (int)s_activeSince;
     if (shiny) {
-        r->shinies++;
+        if (r->shinies < INT_MAX) r->shinies++;
         r->lastShinyAt = r->streak;
         r->streak = 0;
         Log_Line("HUNT", "SHINY species %d after %d encounters (%d soft resets, total met %d)", (int)species,
@@ -153,33 +177,82 @@ void PbW2_HuntNoteWildStart(u16 species, int shiny, u8 level) {
     save();
 }
 
-void PbW2_HuntNoteWildEnd(int captured) {
+static void end_locked(int captured) {
+    if (!s_inWild) return;
     if (counting()) {
         if (captured && s_target)
             Log_Line("HUNT", "caught species %d", s_target);
-        PbW2_HuntFlush();
+        flush_locked();
     }
     s_inWild = 0;
 }
 
-void PbW2_HuntSoftReset(void) {
+static void reset_locked(void) {
     if (!counting()) return;
     load();
     if (!s_target) return;
-    s_rec[s_target].resets++;
+    if (s_rec[s_target].resets < INT_MAX) s_rec[s_target].resets++;
     s_dirty = 1;
     Log_Line("HUNT", "soft reset %d for species %d", s_rec[s_target].resets, s_target);
-    PbW2_HuntFlush();
+    flush_locked();
+}
+
+/* Game thread updates and LCD reads share the sidecar. Never hold
+ * this lock across the draw itself or a game-thread rendezvous. */
+void PbW2_HuntFlush(void) {
+    LightLock_Lock(&s_lock);
+    flush_locked();
+    LightLock_Unlock(&s_lock);
+}
+
+void PbW2_HuntNoteWildStart(u16 species, int shiny, u8 level) {
+    LightLock_Lock(&s_lock);
+    start_locked(species, shiny, level);
+    LightLock_Unlock(&s_lock);
+}
+
+void PbW2_HuntNoteWildEnd(int captured) {
+    LightLock_Lock(&s_lock);
+    end_locked(captured);
+    LightLock_Unlock(&s_lock);
+}
+
+void PbW2_HuntSoftReset(void) {
+    LightLock_Lock(&s_lock);
+    reset_locked();
+    LightLock_Unlock(&s_lock);
+}
+
+int PbW2_HuntLastWild(u16 *species, int *shiny, u8 *level) {
+    LightLock_Lock(&s_lock);
+    int found = last_locked(species, shiny, level);
+    LightLock_Unlock(&s_lock);
+    return found;
 }
 
 int PbW2_HuntTarget(void) {
+    LightLock_Lock(&s_lock);
     load();
-    return s_target;
+    int target = s_target;
+    LightLock_Unlock(&s_lock);
+    return target;
+}
+
+int PbW2_HuntStep(int species, int direction) {
+    LightLock_Lock(&s_lock);
+    load();
+    int found = hunt_step(s_rec, species, direction);
+    LightLock_Unlock(&s_lock);
+    return found;
 }
 
 int PbW2_HuntGet(int sp, int *enc, int *streak, int *resets, int *shinies, int *mins) {
-    HuntRec *r = rec(sp);
-    if (!r) return 0;
+    LightLock_Lock(&s_lock);
+    HuntRec *record = rec(sp);
+    HuntRec snapshot = record ? *record : (HuntRec){0};
+    if (record && sp == s_target && s_activeSince) snapshot.secs = elapsed(snapshot.secs, time(NULL));
+    LightLock_Unlock(&s_lock);
+    HuntRec *r = &snapshot;
     if (enc) *enc = r->enc;
     if (streak) *streak = r->streak;
     if (resets) *resets = r->resets;

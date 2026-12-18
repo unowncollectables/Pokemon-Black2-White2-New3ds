@@ -80,6 +80,7 @@ static const struct {
     { "auto_run", 0 },
     { "hunt_counter", 1 },
     { "hunt_stats", 1 },
+    { "hunt_history", 0 },
     { "catch_overlay", 1 },
     { "net_check", 1 },
     { "cgear_radio", 1 },
