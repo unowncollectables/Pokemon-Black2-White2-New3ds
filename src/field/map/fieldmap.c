@@ -59,6 +59,7 @@
 #include "constants/pokemon.h"
 #include "pbw2_field_wild.h"
 #include "field_notes.h"
+#include <string.h>
 #include "constants/items.h"
 #include "save/bag.h"
 #include "pml/poke_party.h"
@@ -598,6 +599,58 @@ BOOL PbW2_FollowerFindReturnTile(Field *field, VecFx32 *position) {
     return FALSE;
 }
 
+/* The game thread is the only producer. Compare the entire party record
+ * so even same-species replacements and changes to HP or status invalidate
+ * a slot. Run the normal checked getters on a copy, never the live party. */
+static void pbw2_refresh_party(PbW2FollowerFeed *feed, PokeParty *party) {
+    static PartyPkm previous[PBW2_FOLLOWER_PARTY_SLOTS];
+    int count = party ? PokeParty_GetPkmCount(party) : 0;
+    feed->partyCount = (u8)count;
+    feed->leadSlot = 0xff;
+    for (int i = 0; i < PBW2_FOLLOWER_PARTY_SLOTS; ++i) {
+        PbW2FollowerPartySlot *slot = &feed->party[i];
+        const PartyPkm *source = i < count ? PokeParty_GetPkm(party, i) : NULL;
+        if (!source) {
+            slot->present = 0;
+            continue;
+        }
+        if (!slot->present || memcmp(source, &previous[i], sizeof *source) != 0) {
+            memcpy(&previous[i], source, sizeof *source);
+            PartyPkm copy = *source;
+            PartyPkm *pkm = &copy;
+            slot->present = 1;
+            slot->species = (u16)PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
+            slot->form = (u8)PokeParty_GetParam(pkm, PKM_PARAM_FORM, NULL);
+            /* Keep the personal-data lookup cached across HP and status changes. */
+            {
+                static struct {
+                    u32 pid;
+                    u16 species;
+                    u8 form, sex, valid;
+                } sexMemo[PBW2_FOLLOWER_PARTY_SLOTS];
+                u32 pid = PokeParty_GetParam(pkm, PKM_PARAM_PID, NULL);
+                if (!sexMemo[i].valid || sexMemo[i].pid != pid || sexMemo[i].species != slot->species ||
+                    sexMemo[i].form != slot->form) {
+                    sexMemo[i].pid = pid;
+                    sexMemo[i].species = slot->species;
+                    sexMemo[i].form = slot->form;
+                    sexMemo[i].sex = PokeParty_GetSex(pkm);
+                    sexMemo[i].valid = 1;
+                }
+                slot->sex = sexMemo[i].sex;
+            }
+            slot->shiny = PokeParty_IsRare(pkm);
+            slot->egg = PokeParty_GetParam(pkm, PKM_PARAM_IS_EGG, NULL) != 0;
+            slot->status = PokeParty_GetParam(pkm, PKM_PARAM_STATUS, NULL);
+            slot->hp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_HP, NULL);
+            slot->maxHp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_MAX_HP, NULL);
+            slot->happiness = (u8)PokeParty_GetParam(pkm, PKM_PARAM_HAPPINESS, NULL);
+            slot->level = (u8)PokeParty_GetParam(pkm, PKM_PARAM_LEVEL, NULL);
+        }
+        if (feed->leadSlot == 0xff && !slot->egg && slot->hp > 0) feed->leadSlot = (u8)i;
+    }
+}
+
 /* Followers Stage 1 publication feed (followers-design.md SS6.1 +
  * SS5B.2 feed v2). Runs once per field frame after the actor update:
  * publishes ONLY -- creates no actor, sets no flag, writes no work
@@ -644,51 +697,7 @@ static void PbW2_FollowerPublish(GameSystem *gsys, Field *field) {
     feed->scriptOwnsField = GSYS_GetEventRunningFlag(gsys) || GSYS_GetNowEvent(gsys) != NULL;
     if (partyCadence-- == 0) {
         partyCadence = 30;
-        PokeParty *party = GameData_GetParty(field->gameData);
-        int count = party != NULL ? PokeParty_GetPkmCount(party) : 0;
-        feed->partyCount = (u8)count;
-        feed->leadSlot = 0xff;
-        for (int i = 0; i < PBW2_FOLLOWER_PARTY_SLOTS; ++i) {
-            PbW2FollowerPartySlot *slot = &feed->party[i];
-            slot->present = 0;
-            if (party == NULL || i >= count) continue;
-            PartyPkm *pkm = PokeParty_GetPkm(party, i);
-            if (pkm == NULL) continue;
-            slot->present = 1;
-            slot->species = (u16)PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
-            slot->form = (u8)PokeParty_GetParam(pkm, PKM_PARAM_FORM, NULL);
-            /* The sex comes from the species' personal data, and the
-             * game keeps one species loaded: with a mixed party every
-             * slot reloaded it from the card, ~20 reads and 40 to 130
-             * ms on hardware every 30 field frames (the overworld
-             * stutter, [SPIKE] update split port=). It depends only on
-             * species, form and PID, so derive it once per Pokemon. */
-            {
-                static struct {
-                    u32 pid;
-                    u16 species;
-                    u8 form, sex, valid;
-                } sexMemo[PBW2_FOLLOWER_PARTY_SLOTS];
-                u32 pid = PokeParty_GetParam(pkm, PKM_PARAM_PID, NULL);
-                if (!sexMemo[i].valid || sexMemo[i].pid != pid || sexMemo[i].species != slot->species ||
-                    sexMemo[i].form != slot->form) {
-                    sexMemo[i].pid = pid;
-                    sexMemo[i].species = slot->species;
-                    sexMemo[i].form = slot->form;
-                    sexMemo[i].sex = PokeParty_GetSex(pkm);
-                    sexMemo[i].valid = 1;
-                }
-                slot->sex = sexMemo[i].sex;
-            }
-            slot->shiny = PokeParty_IsRare(pkm);
-            slot->egg = PokeParty_GetParam(pkm, PKM_PARAM_IS_EGG, NULL) != 0;
-            slot->status = PokeParty_GetParam(pkm, PKM_PARAM_STATUS, NULL);
-            slot->hp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_HP, NULL);
-            slot->maxHp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_MAX_HP, NULL);
-            slot->happiness = (u8)PokeParty_GetParam(pkm, PKM_PARAM_HAPPINESS, NULL);
-            slot->level = (u8)PokeParty_GetParam(pkm, PKM_PARAM_LEVEL, NULL);
-            if (feed->leadSlot == 0xff && !slot->egg && slot->hp > 0) feed->leadSlot = (u8)i;
-        }
+        pbw2_refresh_party(feed, GameData_GetParty(field->gameData));
     }
     feed->frame++;
     feed->valid = TRUE;

@@ -133,6 +133,16 @@ Check scripted scenes, normal and wireless subscreens, battle entry,
 doorways, a held button after closing, touch and the ZL remaps.
 The field notes do not pause the game or open the native PC, bag or map.
 
+## Follower party refresh
+
+On the existing field cadence, compare each whole party record with its
+last observed bytes. Reuse unchanged slots, read changed slots on a copy
+with the game's usual checks and recompute the first healthy lead. The
+ARM test in n3ds/tests/follower_feed.c checks 1,000 unchanged refreshes,
+a faint, an egg, healing, status, reordered same-species members and
+removing the party. Compare periodic field update spikes on hardware
+with a full party. The synthetic test counts getter calls only.
+
 ## Hardware comparison
 
 Repeat the same walk, doorway, text box, battle menu and attack with one option changed.
