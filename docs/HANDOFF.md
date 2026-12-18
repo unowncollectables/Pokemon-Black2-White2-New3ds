@@ -4,6 +4,22 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Battle notebook
+
+BATTLE > Battle notebook (off) extends Battle Y info. Enable both before
+entering a normal offline wild or trainer battle. The game thread samples
+setup parties once after successful initialization. Party reads use local
+copies. No live game pointers cross into the LCD thread. The battle proc
+clears the data on exit. The menu displays ASCII nicknames with a question
+mark for unsupported glyphs. The chart uses the Gen 5 battle functions
+against the opponent's entry types. It cannot predict ability or move effects.
+
+Left/Right or L/R cycle the hunt (wild only), opponent list, type chart
+and own-party IV/EV pages. Up/Down changes the selected member. Check single,
+double and two-trainer battles, a party with eggs, the exit from battle with
+Y open and the 3D slider. Verify that the notebook stays unavailable for
+recordings, link play and facilities.
+
 ## Settings navigation
 
 AUDIO holds sound options. PERF holds frame pacing, 60 fps, prefetch,

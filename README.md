@@ -165,6 +165,7 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Battle Y info | On | Y in a wild battle shows species, level and hunt counts. |
+| Battle notebook | Off | With Battle Y info enabled, open Y in the next offline wild or trainer battle. Left and Right change pages. Up and Down select a Pokémon. B closes the notebook. |
 | Hunt counter | On | Counts encounters, shinies and soft resets in `hunt.txt`. |
 | Hunt history | Off | On the ZR page, Left and Right browse recorded species. A returns to your current target and B closes the page. |
 | Hunt page (ZR) | On | ZR in the overworld shows the hunt's counts. |
@@ -254,7 +255,10 @@ L+R+X+Y screenshot, L+R+START+SELECT soft reset.
   GTS and Mystery Gift do not work. The online check only writes a test
   result to the log; it doesn't connect you to anything or touch your save.
   You can turn it off in the SYSTEM tab.
-- Battle Y info has no catch odds, damage or trainer pages.
+- The optional Battle notebook shows the opposing lineup, base type matchups
+  and your party's IVs and EVs at battle entry. It excludes recorded, link
+  and facility battles. Type matchups omit abilities, items and field effects.
+  Catch odds and damage pages are still pending.
 
 ## Reporting a bug
 

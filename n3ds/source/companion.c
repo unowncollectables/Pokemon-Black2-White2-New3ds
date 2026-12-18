@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "companion.h"
+#include "battle_notes.h"
 
 #include "config.h"
 #include "g3_raster.h"
@@ -15,8 +16,33 @@ enum { PAGE_NONE = 0, PAGE_HUNT = 1, PAGE_BATTLE = 2 };
 static int s_page;
 static int s_browse;
 static int s_huntOpenLogged;
+static LightLock s_notesLock;
+static BattleNotes s_published, s_book;
+static unsigned s_tab, s_foe, s_player;
+
+int PbW2_BattleNotesEnabled(void) {
+    return PbW2_ConfigGetBool("battle_notes", false) && PbW2_ConfigGetBool("catch_overlay", true);
+}
+
+void PbW2_BattleNotesPublish(const BattleNotes *notes) {
+    LightLock_Lock(&s_notesLock);
+    if (notes) s_published = *notes;
+    else s_published.foeCount = s_published.playerCount = 0;
+    LightLock_Unlock(&s_notesLock);
+}
+
+static void open_book(void) {
+    s_tab = s_foe = s_player = 0;
+    s_book.playerCount = s_book.foeCount = 0;
+    if (!PbW2_BattleNotesEnabled()) return;
+    LightLock_Lock(&s_notesLock);
+    s_book = s_published;
+    LightLock_Unlock(&s_notesLock);
+    if (!s_book.wild && s_book.foeCount) s_tab = 1;
+}
 
 void Companion_Init(void) {
+    LightLock_Init(&s_notesLock);
     PbW2_HuntInit();
     s_page = PAGE_NONE;
 }
@@ -89,10 +115,22 @@ int Companion_Handle(uint32_t down, uint32_t held) {
         if (down & KEY_Y) {
             if (s_page == PAGE_BATTLE)
                 s_page = PAGE_NONE;
-            else
+            else {
+                open_book();
                 s_page = PAGE_BATTLE;
+            }
             return 1;
         }
+    }
+    if (s_page == PAGE_BATTLE && s_book.foeCount) {
+        unsigned first = s_book.wild ? 0 : 1;
+        unsigned last = s_book.playerCount ? 3 : 2;
+        if (down & (KEY_DRIGHT | KEY_R)) s_tab = s_tab == last ? first : s_tab + 1;
+        if (down & (KEY_DLEFT | KEY_L)) s_tab = s_tab == first ? last : s_tab - 1;
+        unsigned *slot = s_tab == 3 ? &s_player : &s_foe;
+        unsigned count = s_tab == 3 ? s_book.playerCount : s_book.foeCount;
+        if (down & KEY_DUP) *slot = (*slot + count - 1) % count;
+        if (down & KEY_DDOWN) *slot = (*slot + 1) % count;
     }
     if (s_page != PAGE_NONE && (down & KEY_B)) {
         s_page = PAGE_NONE;
@@ -102,6 +140,7 @@ int Companion_Handle(uint32_t down, uint32_t held) {
 }
 
 static void hunt_box(u16 *fb, int x, int y, int width, int height, u16 color) {
+    if (x < 0 || y < 0 || width < 0 || height < 0 || x + width > 400 || y + height > 240) return;
     for (int col = x; col < x + width; ++col)
         for (int row = y; row < y + height; ++row)
             fb[col * 240 + 239 - row] = color;
@@ -147,10 +186,80 @@ static void draw_history(void) {
     }
 }
 
+static const char *const kTypes[] = {
+    "Normal", "Fighting", "Flying", "Poison", "Ground", "Rock", "Bug", "Ghost", "Steel",
+    "Fire", "Water", "Grass", "Electric", "Psychic", "Ice", "Dragon", "Dark"
+};
+
+static void draw_book(void) {
+    static const char *const titles[] = {"HUNT", "OPPONENTS", "TYPE CHART", "YOUR PARTY"};
+    static const char *const mult[] = {"0", "1/4", "1/2", "1x", "2x", "4x"};
+    static const char *const stats[] = {"HP", "Attack", "Defense", "Speed", "Sp. Atk", "Sp. Def"};
+    const BattleNoteMon *foe = &s_book.foe[s_foe];
+    bool own = s_tab == 3;
+    const BattleNoteMon *mon = own ? &s_book.player[s_player] : foe;
+    char line[48];
+    for (int eye = 0; eye < 2; ++eye) {
+        if (eye && !gfxIs3D()) break;
+        u16 stride, width;
+        u16 *fb = (u16 *)gfxGetFramebuffer(GFX_TOP, eye ? GFX_RIGHT : GFX_LEFT, &stride, &width);
+        if (!fb || stride != 240 || width != 400) continue;
+        hunt_box(fb, 12, 46, 376, 180, 0x10e5);
+        hunt_box(fb, 12, 46, 376, 23, 0x1b4d);
+        draw_text(fb, 240, 22, 54, titles[s_tab], 0xffff);
+        snprintf(line, sizeof line, "%s  Lv %u   %u/%u", mon->name, mon->level,
+                 (own ? s_player : s_foe) + 1, own ? s_book.playerCount : s_book.foeCount);
+        draw_text(fb, 240, 165, 54, line, 0xffff);
+        if (s_tab == 1) {
+            unsigned start = (s_foe / 6) * 6;
+            for (unsigned i = start; i < s_book.foeCount && i < start + 6; ++i) {
+                const BattleNoteMon *m = &s_book.foe[i];
+                unsigned y = 75 + (i - start) * 18;
+                if (i == s_foe) hunt_box(fb, 18, y, 364, 16, 0x234b);
+                const char *a = m->type[0] < 17 ? kTypes[m->type[0]] : "?";
+                const char *b = m->type[1] < 17 ? kTypes[m->type[1]] : "?";
+                bool dual = m->type[0] != m->type[1];
+                snprintf(line, sizeof line, "#%03u %-10s Lv%3u  %s%s%s", m->species, m->name, m->level,
+                         a, dual ? "/" : "", dual ? b : "");
+                draw_text(fb, 240, 24, y + 4, line, 0xffff);
+            }
+            draw_text(fb, 240, 23, 189, "Team at battle start", 0x9e37);
+        } else if (s_tab == 2) {
+            bool known = mon->type[0] < 17 && mon->type[1] < 17;
+            for (unsigned i = 0; i < 17; ++i) {
+                unsigned x = 22 + 122 * (i / 6), y = 80 + 18 * (i % 6);
+                unsigned effect = mon->matchup[i];
+                draw_text(fb, 240, x, y, kTypes[i], 0xffff);
+                draw_text(fb, 240, x + 77, y, known && effect < 6 ? mult[effect] : "?",
+                          effect > 3 ? 0x7ff5 : effect < 3 ? 0xff4b : 0xbefb);
+            }
+            draw_text(fb, 240, 23, 189, "Base types only. No abilities or effects.", 0x9e37);
+        } else {
+            unsigned sum = 0;
+            for (int i = 0; i < 6; ++i) {
+                unsigned x = 23 + 184 * (i / 3), y = 79 + 35 * (i % 3);
+                sum += mon->ev[i];
+                snprintf(line, sizeof line, "%-7s IV%3u EV%4u", stats[i], mon->iv[i], mon->ev[i]);
+                draw_text(fb, 240, x, y, line, 0xffff);
+                hunt_box(fb, x, y + 14, 155, 4, 0x21a8);
+                hunt_box(fb, x, y + 14, mon->iv[i] * 5, 4, 0x56f5);
+            }
+            snprintf(line, sizeof line, "IV bars    Total EVs %u    At entry", sum);
+            draw_text(fb, 240, 23, 189, line, 0x9e37);
+        }
+        hunt_box(fb, 20, 203, 360, 1, 0x32ac);
+        draw_text(fb, 240, 23, 211, "< > Page    Up/Down Select    B Close", 0xbefb);
+    }
+}
+
 void Companion_Draw(void) {
     if (s_page == PAGE_NONE) return;
     if (s_page == PAGE_HUNT && PbW2_ConfigGetBool("hunt_history", false)) {
         draw_history();
+        return;
+    }
+    if (s_page == PAGE_BATTLE && s_tab && s_book.foeCount) {
+        draw_book();
         return;
     }
     char l0[40], l1[40], l2[40], l3[40], l4[40];
@@ -187,6 +296,7 @@ void Companion_Draw(void) {
         lines[n++] = l0;
         lines[n++] = l1;
         if (l2[0]) lines[n++] = l2;
+        if (s_book.foeCount) lines[n++] = "< > Teams, types and IVs";
         if (sp && PbW2_ConfigGetBool("hunt_stats", true) && PbW2_ConfigGetInt("zlzr_mode", 0) == 0)
             lines[n++] = "ZR  Hunt page";
     }
