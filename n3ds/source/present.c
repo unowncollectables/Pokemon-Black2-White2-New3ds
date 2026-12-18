@@ -180,7 +180,7 @@ static uint64_t top_frame_hash(const u16 *pic, const u32 *ink) {
 typedef enum {
     CJ_NONE,
     CJ_SUB, /* PbW2_ComposeSubScreen on the job buffers */
-    CJ_FULL /* PbW2_ComposeScreensWithText on the job buffers */
+    CJ_RIGHT /* second eye of the current present */
 } ComposeJobKind;
 
 static Worker *s_composeWorker;
@@ -200,7 +200,7 @@ static void ComposeJob_Run(ComposeJobKind kind) {
     if (kind == CJ_SUB) {
         PbW2_ComposeSubScreen(s_jobTop, s_jobBottom, s_jobTopInk, s_jobBottomInk);
     } else {
-        PbW2_ComposeScreensWithText(s_jobTop, s_jobBottom, s_jobTopInk, s_jobBottomInk);
+        PbW2_ComposeRightEye(s_jobTop, s_jobTopInk);
     }
 }
 
@@ -950,12 +950,12 @@ void GxShim_Present(uint32_t flags) {
             u32 *rightInk = NULL;
             bool rightKicked = false;
             if (cpuStereo) {
-                rightInk = sharpText && ((options & DISPLAY_TOP_FIT) | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD)
+                rightInk = sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
                                ? s_topInkRight : NULL;
                 PbW2_ComposeSetEyeShift(eyeShift);
-                rightKicked = ComposeJob_Kick(CJ_FULL, s_topRight, NULL, rightInk, NULL);
+                rightKicked = ComposeJob_Kick(CJ_RIGHT, s_topRight, NULL, rightInk, NULL);
                 if (!rightKicked)
-                    PbW2_ComposeScreensWithText(s_topRight, NULL, rightInk, NULL);
+                    PbW2_ComposeRightEye(s_topRight, rightInk);
             }
             if (gcTop) {
                 draw_gc_top(gcTop, PbW2_ComposeGcTopBright());

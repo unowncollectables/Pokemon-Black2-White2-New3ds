@@ -94,6 +94,33 @@ enum {
 
 static bool s_open;
 static unsigned s_row;
+static bool s_dragRail;
+static uint32_t s_repeatKey;
+static unsigned s_repeatDelay;
+
+static void reset_navigation(void) {
+    s_dragRail = false;
+    s_repeatKey = 0;
+}
+
+/* Repeat only a deliberate vertical press inside this tab. Leave all
+ * edits, actions, page jumps and hotkeys edge triggered. */
+static uint32_t row_press(uint32_t down, uint32_t held) {
+    uint32_t vertical = held & (KEY_DUP | KEY_DDOWN);
+    if (!vertical || vertical == (KEY_DUP | KEY_DDOWN) || (held & KEY_TOUCH) ||
+        (down & ~(KEY_DUP | KEY_DDOWN))) {
+        s_repeatKey = 0;
+        return 0;
+    }
+    if (down & vertical) {
+        s_repeatKey = vertical;
+        s_repeatDelay = 18;
+        return vertical;
+    }
+    if (vertical != s_repeatKey || --s_repeatDelay) return 0;
+    s_repeatDelay = 4;
+    return vertical;
+}
 static unsigned s_top;
 static unsigned s_tab;
 static uint32_t s_display;
@@ -204,7 +231,7 @@ static const char *const s_tabShort[TAB_COUNT] = {
 static int text_w(const char *text);
 #endif
 
-static RowDef s_lookRows[ROWS + 6];
+static RowDef s_lookRows[ROWS + 7];
 static const RowDef s_battleRows[] = {
     { "Battle Y info", "catch_overlay", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Press Y in a wild battle for a read-only info overlay (species, level, hunt counts). Enable Battle notebook for extra pages." },
     { "Battle notebook", "battle_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
@@ -321,7 +348,7 @@ static const RowDef s_debugRows[] = {
     { "Tiled sharp scaler", "present_tiled", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster sharp-pixel upscale, same picture. Off uses the old per-column loop." },
 };
 
-_Static_assert(ROWS + 6 <= MAX_ROWS, "LOOK rows exceed MAX_ROWS");
+_Static_assert(ROWS + 7 <= MAX_ROWS, "LOOK rows exceed MAX_ROWS");
 _Static_assert(sizeof s_perfRows / sizeof s_perfRows[0] <= MAX_ROWS, "PERF rows exceed MAX_ROWS");
 _Static_assert(sizeof s_audioRows / sizeof s_audioRows[0] <= MAX_ROWS, "AUDIO rows exceed MAX_ROWS");
 _Static_assert(sizeof s_battleRows / sizeof s_battleRows[0] <= MAX_ROWS, "BATTLE rows exceed MAX_ROWS");
@@ -331,7 +358,7 @@ _Static_assert(sizeof s_debugRows / sizeof s_debugRows[0] <= MAX_ROWS, "DEBUG ro
 
 static const RowDef *tab_def(unsigned tab, unsigned *count) {
     switch (tab) {
-    case TAB_LOOK: *count = ROWS + 6; return s_lookRows;
+    case TAB_LOOK: *count = ROWS + 7; return s_lookRows;
     case TAB_BATTLE: *count = sizeof s_battleRows / sizeof s_battleRows[0]; return s_battleRows;
     case TAB_PLAY: *count = sizeof s_playRows / sizeof s_playRows[0]; return s_playRows;
     case TAB_AUDIO: *count = sizeof s_audioRows / sizeof s_audioRows[0]; return s_audioRows;
@@ -506,6 +533,7 @@ static void apply_display(void) {
     PbW2_G3RasterSetFieldLook(PbW2_ConfigGetInt("stereo_look", 0));
     PbW2_ComposeSetStereo2dMode(stereo2d);
     PbW2_ComposeSetInkReuse(PbW2_ConfigGetBool("text_reuse", false));
+    PbW2_ComposeSetMenuEdges(PbW2_ConfigGetBool("wide_menu_edges", false));
 #endif
 }
 
@@ -575,6 +603,9 @@ void Settings_Init(const char *dir) {
     s_lookRows[ROWS + 3].kind = ROW_VALUE;
     s_lookRows[ROWS + 3].special = ROW_SPECIAL_NONE;
     s_lookRows[ROWS + 3].description = "Draw Settings labels with native game glyphs when the font is ready. Off falls back to stretched 8x8 text.";
+    s_lookRows[ROWS + 6] = (RowDef){"Wide menu edges", "wide_menu_edges", kBoolLabels, 2,
+                                     ROW_VALUE, ROW_SPECIAL_NONE,
+                                     "With Widescreen 3D, extend plain backgrounds on more top-screen menus. Detailed edges stay black."};
     s_lookRows[ROWS + 5] = (RowDef){"3D look (exp.)", "stereo_look", kFieldLooks, 3,
                                      ROW_VALUE, ROW_SPECIAL_NONE,
                                      "Field parallax. DEEP puts scenery behind the screen. POP brings nearby objects forward."};
@@ -680,6 +711,7 @@ static void open_menu(void) {
 #if defined(PBW2_LINK_GAME)
     PbW2_FieldNotesClose();
 #endif
+    reset_navigation();
     snapshot_stage();
     s_open = true;
     memset(s_tabRow, 0, sizeof s_tabRow);
@@ -760,6 +792,7 @@ static void clamp_scroll(void) {
 
 static void switch_tab(unsigned tab) {
     if (tab >= visible_tabs()) return;
+    reset_navigation();
     s_tabRow[s_tab] = s_row;
     s_tabTop[s_tab] = s_top;
     s_tab = tab;
@@ -923,6 +956,8 @@ bool Settings_Handle(uint32_t down, uint32_t held) {
     }
 
     /* ---- menu open ---- */
+    if (!(held & KEY_TOUCH)) s_dragRail = false;
+    uint32_t move = row_press(down, held);
     if ((down & KEY_B) || (down & KEY_START)) {
         close_menu(held);
         return true;
@@ -951,29 +986,31 @@ bool Settings_Handle(uint32_t down, uint32_t held) {
             clamp_scroll();
             return true;
         }
-        if (down & KEY_DUP) s_row = (s_row + n - 1) % n;
-        if (down & KEY_DDOWN) s_row = (s_row + 1) % n;
+        if (move & KEY_DUP) s_row = (s_row + n - 1) % n;
+        if (move & KEY_DDOWN) s_row = (s_row + 1) % n;
     }
     if ((down & KEY_A) || (down & KEY_DRIGHT)) step_row(1);
     if ((down & KEY_X) || (down & KEY_DLEFT)) step_row(-1);
-    if (down & KEY_TOUCH) {
+    if ((down & KEY_TOUCH) || s_dragRail) {
         touchPosition touch;
         hidTouchRead(&touch);
         /* Touch arrives in 320x240 screen px; the menu lives in
          * 256x192 DS px. */
         unsigned tx = touch.px * 4 / 5, ty = touch.py * 4 / 5;
+        unsigned height = ROWS_VISIBLE * ROW_PITCH - 3;
+        bool inList = ty >= LIST_Y && ty <= LIST_Y + height;
+        if (n > ROWS_VISIBLE && (s_dragRail || (tx >= 246 && inList))) {
+            /* A drag stays on the rail even if the stylus leaves it.
+             * Clamp at the endpoints without activating a row or tab. */
+            s_dragRail = true;
+            unsigned pos = ty < LIST_Y ? 0 : ty > LIST_Y + height ? height : ty - LIST_Y;
+            s_top = (pos * (n - ROWS_VISIBLE) + height / 2) / height;
+            s_row = s_top + ROWS_VISIBLE / 2;
+            return true;
+        }
         if (ty < TAB_H) {
             switch_tab(tx * visible_tabs() / CANVAS_W);
-        } else if (ty >= LIST_Y && ty < LIST_Y + ROWS_VISIBLE * ROW_PITCH - 2 && n > 0) {
-            /* The right edge is a scroll rail, never a setting change.
-             * The last row ends above the button legend. */
-            if (tx >= 246 && n > ROWS_VISIBLE) {
-                unsigned range = n - ROWS_VISIBLE;
-                unsigned height = ROWS_VISIBLE * ROW_PITCH - 3;
-                s_top = ((ty - LIST_Y) * range + height / 2) / height;
-                s_row = s_top + ROWS_VISIBLE / 2;
-                return true;
-            }
+        } else if (inList && n > 0) {
             unsigned rel = ty - LIST_Y;
             unsigned k = rel / ROW_PITCH;
             if (rel % ROW_PITCH < ROW_H && s_top + k < n) {
