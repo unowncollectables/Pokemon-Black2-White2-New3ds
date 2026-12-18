@@ -180,7 +180,8 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | Follower slot | LEAD | Which party member follows. |
 | Overworld Pokémon | WILD + TOWNS | Wild Pokémon on the map; TOWNS adds residents. |
 | Overworld count | AUTO | How many wild Pokémon can be out at once (up to 5). |
-| ZL / ZR buttons | Off | ZL/ZR as L/R, or as B and Y. |
+| Field notes (ZL) | Off | In the field with the normal C-Gear screen, use ZL to see party HP, 18 supplies, seasonal encounters and day care. Left/Right switch pages. Up/Down change habitat. B or ZL closes. Touch returns to the native screen. |
+| ZL / ZR buttons | Off | ZL/ZR as L/R, or as B and Y. Leave off to use Field notes and Hunt history. |
 | C-Stick | D-PAD | The C-Stick moves like the D-pad. |
 | Special date effects | Off | Holiday and birthday particles. |
 | Auto-run | Off | Run by default; B walks. |

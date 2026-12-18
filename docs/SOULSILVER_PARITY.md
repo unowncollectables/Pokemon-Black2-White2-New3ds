@@ -55,7 +55,7 @@ or SD writes.
 ```sh
 set -e
 out=$(mktemp -d)
-for test in catch_odds hunt_record field_depth gc_bottom_alpha config_batch mix_lead
+for test in catch_odds hunt_record field_depth gc_bottom_alpha config_batch mix_lead field_notes
 do
     cc -O2 -In3ds/source -In3ds/nitro "n3ds/tests/$test.c" -lm -o "$out/$test"
     "$out/$test"
@@ -112,6 +112,26 @@ Record Mixer target and Audio underruns before and after walking the same
 route and entering a battle. Compare with the setting off. The counter
 covers the mixed output queue only. Check for audible gaps, response time,
 and whether the target settles back down after streaming finishes.
+
+## Field notes alongside the C-Gear
+
+Enable PLAY > Field notes (ZL), keep ZL / ZR buttons off and press ZL
+while the default field subscreen is idle. The top screen shows four
+read-only pages. The native C-Gear retains the touch screen. The game
+thread snapshots data only on request. Close and reopen to refresh.
+
+- Party shows HP, levels and egg cycles. Unsupported nickname glyphs show as ?.
+- Bag counts 18 common supplies directly from the item and medicine pockets.
+- Encounters uses the zone's loaded seasonal tables and the Lucky Encounter
+  row. Up and Down skip empty habitats. Each percentage is the share of
+  base slots for the species and form in that habitat. Swarms, roaming
+  encounters, abilities and Repels can change the result. F indicates a
+  form number and Any indicates a random form.
+- Day care shows occupancy, egg readiness, friendship and egg cycles.
+
+Check scripted scenes, normal and wireless subscreens, battle entry,
+doorways, a held button after closing, touch and the ZL remaps.
+The field notes do not pause the game or open the native PC, bag or map.
 
 ## Hardware comparison
 

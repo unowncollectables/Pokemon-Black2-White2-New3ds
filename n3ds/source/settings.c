@@ -9,6 +9,7 @@
 #include "pbw2_port.h"
 #if defined(PBW2_LINK_GAME)
 #include "system/gf_font.h"
+#include "field_notes.h"
 #include "ds2d_compose.h"
 #include "gpu_compose.h"
 #include "wave_out.h"
@@ -224,6 +225,8 @@ static const RowDef s_playRows[] = {
     { "Following Pokémon", "follower", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Walk with the lead Pokémon following behind you." },
     /* Button modes (grok/mega-perf-3): renames of buttons the player
      * presses, never presses of their own; both default OFF. */
+    { "Field notes (ZL)", "field_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
+      "Press ZL in the field to check party HP, supplies, local encounters and day care. Leave ZL / ZR buttons off. Touch returns to the C-Gear." },
     { "ZL / ZR buttons", "zlzr_mode", kZlzrLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "Let ZL and ZR work as L and R, or as B (hold to run) and Y (registered item)." },
     { "C-Stick", "cstick_mode", kCstickLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Let the C-Stick move like the D-Pad." },
     { "Follower slot", "follower_slot", kFollowerSlotLabels, 7, ROW_VALUE, ROW_SPECIAL_NONE, "Which party member follows you. LEAD is unchanged. Empty, egg, or fainted slots fall back to the lead." },
@@ -674,6 +677,9 @@ bool Settings_Open(void) {
 }
 
 static void open_menu(void) {
+#if defined(PBW2_LINK_GAME)
+    PbW2_FieldNotesClose();
+#endif
     snapshot_stage();
     s_open = true;
     memset(s_tabRow, 0, sizeof s_tabRow);

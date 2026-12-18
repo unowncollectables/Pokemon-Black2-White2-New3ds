@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "companion.h"
 #include "battle_notes.h"
+#include "field_notes.h"
 
 #include "config.h"
 #include "g3_raster.h"
@@ -11,7 +12,7 @@
 #include <3ds.h>
 #include <stdio.h>
 
-enum { PAGE_NONE = 0, PAGE_HUNT = 1, PAGE_BATTLE = 2 };
+enum { PAGE_NONE = 0, PAGE_HUNT = 1, PAGE_BATTLE = 2, PAGE_FIELD = 3 };
 
 static int s_page;
 static int s_browse;
@@ -19,6 +20,75 @@ static int s_huntOpenLogged;
 static LightLock s_notesLock;
 static BattleNotes s_published, s_book;
 static unsigned s_tab, s_foe, s_player;
+
+static unsigned s_fieldState, s_fieldTab, s_habitat;
+static FieldNotes s_fieldCopy, s_fieldView;
+static u64 s_fieldTick;
+static bool s_fieldReady;
+
+unsigned PbW2_FieldNotesState(void) {
+    return __atomic_load_n(&s_fieldState, __ATOMIC_ACQUIRE);
+}
+
+void PbW2_FieldNotesClose(void) {
+    __atomic_store_n(&s_fieldState, FIELD_NOTES_CLOSED, __ATOMIC_RELEASE);
+}
+
+void PbW2_FieldNotesPublish(const FieldNotes *notes) {
+    LightLock_Lock(&s_notesLock);
+    unsigned state = PbW2_FieldNotesState();
+    if (state == FIELD_NOTES_REQUEST && notes) {
+        s_fieldCopy = *notes;
+        s_fieldTick = svcGetSystemTick();
+        unsigned pending = FIELD_NOTES_REQUEST;
+        __atomic_compare_exchange_n(&s_fieldState, &pending, FIELD_NOTES_SHOW, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    } else if (state == FIELD_NOTES_SHOW && !notes) {
+        s_fieldTick = svcGetSystemTick();
+    }
+    LightLock_Unlock(&s_notesLock);
+}
+
+static int field_input(uint32_t down, uint32_t held) {
+    if (s_page != PAGE_FIELD) {
+        if (s_page != PAGE_NONE || !(down & KEY_ZL) || (held & KEY_TOUCH) ||
+            PbW2_G3RasterInBattle() || PbW2_ConfigGetInt("zlzr_mode", 0) ||
+            !PbW2_ConfigGetBool("field_notes", false)) return 0;
+        s_fieldTab = 0;
+        s_fieldReady = false;
+        s_page = PAGE_FIELD;
+        LightLock_Lock(&s_notesLock);
+        s_fieldTick = svcGetSystemTick();
+        __atomic_store_n(&s_fieldState, FIELD_NOTES_REQUEST, __ATOMIC_RELEASE);
+        LightLock_Unlock(&s_notesLock);
+        return 1;
+    }
+
+    /* A stopped field loop (native menu or cutscene) cannot keep
+     * capturing buttons. Pass the very first touch to the game. */
+    LightLock_Lock(&s_notesLock);
+    unsigned state = PbW2_FieldNotesState();
+    u64 age = svcGetSystemTick() - s_fieldTick;
+    if (state == FIELD_NOTES_SHOW && !s_fieldReady) {
+        s_fieldView = s_fieldCopy;
+        s_habitat = FieldNotes_Step(&s_fieldView, FIELD_HABITATS - 1, 1);
+        s_fieldReady = true;
+    }
+    LightLock_Unlock(&s_notesLock);
+    bool dismiss = (down & (KEY_ZL | KEY_B)) != 0;
+    if (dismiss || state == FIELD_NOTES_CLOSED || (held & KEY_TOUCH) ||
+        PbW2_G3RasterInBattle() || age > SYSCLOCK_ARM11 / 4) {
+        PbW2_FieldNotesClose();
+        s_page = PAGE_NONE;
+        return dismiss && !(held & KEY_TOUCH);
+    }
+    if (!s_fieldReady) return 1;
+    if (down & (KEY_DRIGHT | KEY_R)) s_fieldTab = (s_fieldTab + 1) % 4;
+    if (down & (KEY_DLEFT | KEY_L)) s_fieldTab = (s_fieldTab + 3) % 4;
+    if (s_fieldTab == 2 && (down & (KEY_DUP | KEY_DDOWN)))
+        s_habitat = FieldNotes_Step(&s_fieldView, s_habitat, down & KEY_DUP ? -1 : 1);
+    return 1;
+}
 
 int PbW2_BattleNotesEnabled(void) {
     return PbW2_ConfigGetBool("battle_notes", false) && PbW2_ConfigGetBool("catch_overlay", true);
@@ -109,8 +179,13 @@ static void draw_lines(const char *const *lines, int n) {
 int Companion_Handle(uint32_t down, uint32_t held) {
     (void)held;
     if (Settings_Open()) {
+        PbW2_FieldNotesClose();
         s_page = PAGE_NONE;
         return 0;
+    }
+    if (s_page == PAGE_FIELD || (down & KEY_ZL)) {
+        int captured = field_input(down, held);
+        if (captured || (held & KEY_TOUCH)) return captured;
     }
     /* Run 37: the battle page used to stay open after the battle ended,
      * covering the field and swallowing every button until B. It now
@@ -340,8 +415,93 @@ static void draw_book(void) {
     }
 }
 
+static void draw_field_notes(void) {
+    static const char *const titles[] = {"PARTY", "BAG", "ENCOUNTERS", "DAY CARE"};
+    static const char *const seasons[] = {"Spring", "Summer", "Autumn", "Winter"};
+    static const char *const habitats[] = {
+        "Grass", "Dark grass", "Shaking grass", "Surf", "Rippling surf", "Fishing", "Rippling fishing"
+    };
+    static const char *const supplies[FIELD_SUPPLIES] = {
+        "Poke Ball", "Great Ball", "Ultra Ball", "Quick Ball", "Dusk Ball", "Timer Ball",
+        "Potion", "Super Pot.", "Hyper Pot.", "Max Potion", "Full Rest.", "Full Heal",
+        "Revive", "Max Revive", "Repel", "Super Rep.", "Max Repel", "Escape Rope"
+    };
+    const FieldNotes *f = &s_fieldView;
+    char line[48];
+    if (!s_fieldReady || PbW2_FieldNotesState() != FIELD_NOTES_SHOW) return;
+    for (int eye = 0; eye < 2; ++eye) {
+        if (eye && !gfxIs3D()) break;
+        u16 stride, width;
+        u16 *fb = (u16 *)gfxGetFramebuffer(GFX_TOP, eye ? GFX_RIGHT : GFX_LEFT, &stride, &width);
+        if (!fb || stride != 240 || width != 400) continue;
+        hunt_box(fb, 12, 46, 376, 180, 0x10e5);
+        hunt_box(fb, 12, 46, 376, 23, 0x1b4d);
+        draw_text(fb, 240, 22, 54, titles[s_fieldTab], 0xffff);
+        snprintf(line, sizeof line, "%s   Zone %u   %u/4", f->season < 4 ? seasons[f->season] : "-",
+                 f->zone, s_fieldTab + 1);
+        draw_text(fb, 240, 176, 54, line, 0xbefb);
+        if (s_fieldTab == 0) {
+            if (!f->partyCount) draw_text(fb, 240, 24, 88, "No party members", 0x9e37);
+            for (unsigned i = 0; i < f->partyCount; ++i) {
+                const FieldNoteMon *m = &f->party[i];
+                unsigned y = 78 + i * 20;
+                if (m->egg) snprintf(line, sizeof line, "%u  Egg          Cycles %u", i + 1, m->friendship);
+                else snprintf(line, sizeof line, "%u  %-10s Lv%3u  %3u/%3u", i + 1, m->name, m->level, m->hp, m->maxHp);
+                draw_text(fb, 240, 23, y, line, 0xffff);
+                if (m->egg || !m->maxHp) continue;
+                unsigned hp = m->hp > m->maxHp ? m->maxHp : m->hp;
+                hunt_box(fb, 266, y + 1, 108, 6, 0x21a8);
+                hunt_box(fb, 266, y + 1, hp * 108 / m->maxHp, 6,
+                         hp * 5 <= m->maxHp ? 0xff4b : hp * 2 <= m->maxHp ? 0xff15 : 0x56f5);
+            }
+        } else if (s_fieldTab == 1) {
+            if (!f->hasBag) draw_text(fb, 240, 23, 88, "Bag unavailable", 0x9e37);
+            else for (unsigned i = 0; i < FIELD_SUPPLIES; ++i) {
+                snprintf(line, sizeof line, "%-11s%3u", supplies[i], f->items[i]);
+                draw_text(fb, 240, 21 + 121 * (i / 6), 78 + 20 * (i % 6), line,
+                          f->items[i] ? 0xffff : 0x9e37);
+            }
+        } else if (s_fieldTab == 2) {
+            const FieldNoteHabitat *h = &f->habitats[s_habitat];
+            if (!h->count) draw_text(fb, 240, 23, 85, "No local encounter tables", 0x9e37);
+            else {
+                snprintf(line, sizeof line, "%-17s Level range / Base odds", habitats[s_habitat]);
+                draw_text(fb, 240, 23, 76, line, 0x9e37);
+                for (unsigned i = 0; i < h->count; ++i) {
+                    const FieldNoteSlot *m = &h->slots[i];
+                    char form[6] = "";
+                    if (m->form == 31) snprintf(form, sizeof form, "Any");
+                    else if (m->form) snprintf(form, sizeof form, "F%u", m->form);
+                    snprintf(line, sizeof line, "#%03u %-3s %u-%u %3u%%", m->species, form, m->low, m->high, m->percent);
+                    draw_text(fb, 240, 23 + 181 * (i / 6), 94 + 17 * (i % 6), line, 0xffff);
+                }
+            }
+        } else {
+            if (f->hasDaycare) {
+                snprintf(line, sizeof line, "Deposited   %u / 2", f->daycareCount);
+                draw_text(fb, 240, 23, 81, line, 0xffff);
+                draw_text(fb, 240, 208, 81, f->eggReady ? "Egg ready" : "No egg waiting",
+                          f->eggReady ? 0x7ff5 : 0x9e37);
+            } else draw_text(fb, 240, 23, 81, "Day care unavailable", 0x9e37);
+            draw_text(fb, 240, 23, 106, "Party        Friendship / Egg cycles", 0x9e37);
+            for (unsigned i = 0; i < f->partyCount; ++i) {
+                const FieldNoteMon *m = &f->party[i];
+                snprintf(line, sizeof line, "%-10s  %3u", m->egg ? "Egg" : m->name, m->friendship);
+                draw_text(fb, 240, 23 + 182 * (i / 3), 126 + 22 * (i % 3), line, 0xffff);
+            }
+        }
+        hunt_box(fb, 20, 203, 360, 1, 0x32ac);
+        draw_text(fb, 240, 23, 211, s_fieldTab == 2 ? "< > Page   Up/Down Habitat   B Close" :
+                  "< > Page                    ZL/B Close", 0xbefb);
+    }
+}
+
 void Companion_Draw(void) {
     if (s_page == PAGE_NONE) return;
+    if (s_page == PAGE_FIELD) {
+        draw_field_notes();
+        return;
+    }
     if (s_page == PAGE_HUNT && PbW2_ConfigGetBool("hunt_history", false)) {
         draw_history();
         return;

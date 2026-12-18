@@ -705,6 +705,18 @@ static u32 FieldEncount_GenPID(const EncountManager *manager, PersonalData *pers
     return pid;
 }
 
+#ifdef PBW2_N3DS
+#include "field_notes.h"
+/* Same row as the live encounter picker, without making a random draw. */
+const uint8_t *PbW2_FieldSlotOdds(unsigned habitat) {
+    unsigned row = PassPower_ApplyLuckyEncProb(0);
+    if (row >= 4) row = 0;
+    if (habitat <= ENCTYPE_GRASS_SHAKING) return ENCOUNTRATE_RND12[row];
+    if (habitat <= ENCTYPE_SURF_RARE) return ENCOUNTRATE_RND5T1[row];
+    return ENCOUNTRATE_RND5T2[row];
+}
+#endif
+
 static int GetEncountSlotByProbability(const u8 *odds, int count) {
     u32 sum = 0;
     u32 roll = GFL_RandomLCAlt(100);
