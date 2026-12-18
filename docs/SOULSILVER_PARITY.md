@@ -40,7 +40,7 @@ configuration for the comparison.
 | --- | --- | --- |
 | Settings | Switch between AUDIO, PERF and SYSTEM. Page with ZL/ZR, tap the rail, undo a row with Y. | Each tab should remember the row until the menu closes. |
 | Field | With 60 fps field on and the slider down, enable GPU halfway frames. | Check walking past fences and turning at doorways. Compare worker and GPU times. |
-| Menus | With GPU composition on DRAW, bottom composition, bottom fill and sharp scaling on, enable Bottom menu blends. | Compare the cursor, text, sprites and fades in Fight and Bag. |
+| Menus | With GPU composition on DRAW, bottom composition and sharp scaling on, and Bottom size set to FULL, enable Bottom menu blends. | Compare the cursor, text, sprites and fades in Fight and Bag. |
 | Stereo | With parallax on and the slider up, compare CLASSIC, DEEP and POP. | Check the ground under the player, warps, battles and return to the field. |
 | Hunts | Enable Hunt history. Leave ZL / ZR buttons off. Use ZR, Left/Right and A. | Check two species and a relaunch. Older counts already lost cannot be recovered. |
 | Battles | Enable Battle Y info and Battle notebook before a normal offline encounter. Press Y and use Left/Right. | Check the opposing team, type chart and party IV/EV values. In a single wild encounter compare Quick and Timer on different turns. |
@@ -178,7 +178,7 @@ cc -O2 -DPBW2_TEST_NO_TIMING n3ds/tests/present_sharp.c -o present_sharp && ./pr
 
 Hardware acceptance is open for both editions. Check cold and repeated
 doorways, sound during area changes, movement and battle timing, both
-eyes through LCD swaps, touch alignment with bottom fill off, and
+eyes through LCD swaps, touch alignment with Bottom size set to 1:1, and
 CLASSIC, DEEP and POP at the same slider position. Keep existing
 performance defaults until the same route has been compared on device.
 
@@ -189,3 +189,25 @@ Record the build, config, scene, slider position and route. Separate steady walk
 Compare game ticks, GX swaps and displayed halfway pictures separately. Check missed VBlanks,
 worker waits, GPU fallbacks, visual errors, audio underruns and input latency. A higher LCD
 counter alone cannot show that the game is keeping up. Repeat on both editions.
+
+## Field pacing and native size
+
+After a slowdown, six consecutive 24-36 ms updates can restart halfway
+frames. A second check accepts steady movement with occasional jitter.
+The previous doubling delay is gone. Halfway rendering still needs
+eligible mono GPU frames, 24-45 ms source intervals and matched geometry.
+Long loads, stereo and unchanged frames do not produce extra poses.
+
+L+R+Y opens Settings. The first two LOOK rows are Native wide and Bottom size.
+Native wide needs Widescreen 3D and defaults to OFF. FIELD maps a DS scene
+pixel to one LCD pixel on the 400x240 mono field target and extends
+full-viewport geometry clipping. Objects outside the game's own draw list
+can still disappear at the edges. ALL also centres fixed game screens
+at 1:1. Stereo and fallback pictures keep their available source pixels
+and can have borders. Bottom size uses the existing bottom_fill key.
+FULL fills 320x240. At 1:1 the touch area is 256x192 at (32,24), even
+when LCD fit is enabled. Settings retain full-size touch controls.
+
+Run n3ds/tests/native_wide.c and n3ds/tests/fps60_host.c for the layout
+and halfway matrix checks. Check the field edges, dialogue, the Bag, battle
+windows and touch accuracy on the device after changing either size.

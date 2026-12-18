@@ -267,6 +267,10 @@ bool PbW2_G3RasterComposite(u16 *rgb565, const u8 *window, u8 *planes, u16 *rawC
     return false;
 }
 static bool s_wide;
+bool PbW2_G3NativeBounds(void) {
+    return false;
+}
+
 bool PbW2_G3WideCamera(void) {
     return s_wide;
 }

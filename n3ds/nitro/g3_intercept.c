@@ -294,6 +294,10 @@ static void box_test(const u32 *params) {
     s32 extent[3] = {(s16)(params[1] >> 16), (s16)params[2], (s16)(params[2] >> 16)};
     unsigned outside = 0x3f;
     bool wide = PbW2_G3WideCamera();
+    /* The game submits boxes before the worker sees this frame.
+     * Keep the larger field frustum here. Per-primitive clipping still
+     * restricts captures, stereo and non-field views to their own size. */
+    bool expand = wide && PbW2_G3NativeBounds();
     for (unsigned corner = 0; corner < 8 && outside; ++corner) {
         s64 clip[4];
         for (unsigned column = 0; column < 4; ++column) {
@@ -306,6 +310,7 @@ static void box_test(const u32 *params) {
         }
         for (unsigned axis = 0; axis < 3; ++axis) {
             s64 limit = wide && axis == 0 ? clip[3] * 5 / 4 : clip[3];
+            if (expand && axis < 2) limit = limit * 5 / 4;
             if (clip[axis] >= -limit) outside &= ~(1u << (2 * axis));
             if (clip[axis] <= limit) outside &= ~(2u << (2 * axis));
         }
@@ -339,7 +344,7 @@ static void box_test(const u32 *params) {
  * the SWAP_BUFFERS are recorded instead of drained, so the runner
  * finishes the frame while the game thread waits for the VBlank, and
  * the game thread waits for the runner only when the window closes
- * (Run 47: the drain at the swap cost 2-3 ms of every frame). A swap
+ * to avoid draining at each swap. A swap
  * the raster would have published at once (not a held GPU swap)
  * publishes on the game thread at its next drain, since publish_swap
  * draws with citro3d. Capture frames and stereo replay frames keep the
@@ -367,7 +372,7 @@ enum { DEFER_WORDS = 1u << 18, DEFER_MASK = DEFER_WORDS - 1 }; /* 1 MiB: several
 enum { DEFER_REGS_WORDS = (sizeof(PbW2_G3FrameRegs) + 3) / 4 };
 /* Mode 2 hands records to the worker in batches of this many words,
  * not one at a time: one release store and at most one wake per batch
- * instead of per command (Run 47: about 13,000 records a frame). */
+ * instead of per command. */
 enum { DEFER_BATCH = 512 };
 /* Polls of an empty queue before the worker sleeps (about 50 us), so
  * the next batch rarely needs a wake. */
@@ -384,7 +389,7 @@ static u32 *s_deferQueue;
  * release, a batch at a time. The runner (the worker in mode 2, the
  * game thread itself in mode 1) runs them and publishes s_q.tail.
  *
- * Each counter has a cache line of its own (claude/map-draw): the game
+ * Each counter has a cache line of its own: the game
  * thread writes head on every record and the worker wrote tail on
  * every record, so on one line the two cores took the line from each
  * other about 8,000 times a field frame. tailSeen is the last tail the
@@ -467,7 +472,7 @@ static __thread bool t_deferRunning;
 /* The thread that records (the game thread). Only it may drain: the
  * queue head, the dirty flag and the resend flags are its own, and a
  * drain from another thread waits on a head that the recorder keeps
- * moving past (the settings-menu freeze of 2026-12-03). */
+ * moving past during settings changes. */
 static __thread bool t_deferRecorder;
 
 /* Banks A-G (bit 0 = A) that VRAMCNT maps for the 3D: MST 3 is the

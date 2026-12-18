@@ -8,6 +8,7 @@
  *   ./fps60_host
  */
 #include "fps60.h"
+#include "native_wide.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -62,6 +63,14 @@ static void check_mid(uint16_t run, const float v[9], unsigned width, bool wBuff
         float out = 0;
         for (int j = 0; j < 4; ++j) out += rows[4 * i + j] * in[j];
         check("shader", out, want[i], 0.0001);
+    }
+    NativeWide_MidMatrix(rows);
+    in[0] *= 0.8f;
+    in[1] *= 0.8f;
+    for (int i = 0; i < 4; ++i) {
+        float out = 0;
+        for (int j = 0; j < 4; ++j) out += rows[4 * i + j] * in[j];
+        check("native shader", out, i < 2 ? 0.8f * want[i] : want[i], 0.0001);
     }
 }
 

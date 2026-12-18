@@ -18,6 +18,7 @@ void Pbw2_GspVblank(void) {
 #include "gpu_compose.h"
 #include "game_present.h"
 #include "g3_raster.h"
+#include "native_wide.h"
 #include "g3_replay.h"
 #include "game_text.h"
 #include "vram_host.h"
@@ -386,7 +387,7 @@ static bool RowSplit_On(void) {
  * runs at the publish after that), so the picture the GPU path shows
  * is a few presents older than the one this present composed.
  *
- * Run 28 (fix): the old WARM mode froze the screen on a copy of a
+ * The old WARM mode froze the screen on a copy of a
  * staged picture until the lane caught up. Whenever the game thread
  * ran slower than the present loop (loads, fades, slow scenes) the
  * lane never caught up, and the screen cycled through frozen copies
@@ -537,8 +538,7 @@ static void draw_top_lane(const u16 *src, unsigned srcW, uint32_t options, const
  * right eye after it joins. Stereo adds per-eye separation and
  * nothing else: the wide layout and the wide field stay exactly as
  * configured (Build 22's stereo draw bypassed every variant and
- * showed the bare centre — Run 15: engaging the slider "kills wide
- * and the graphics setting").
+ * showed the bare centre).
  *
  * The one variant stereo may not use is the native frame: it is a
  * single-viewpoint GPU render (the compositor's native handoff
@@ -582,7 +582,7 @@ static void draw_gc_top(const u16 *pic, u16 bright) {
     Present_BlitRGB565(GFX_TOP, flat, 400, 240);
 }
 
-static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bool stereo) {
+static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bool stereo, bool unit) {
     const u16 *sides = s_eyeOverrideActive ? s_eyeSidesOverride : PbW2_TopSides();
     const u16 *native = stereo ? NULL : PbW2_NativeTop();
     const u16 *wideTop = s_eyeOverrideActive ? s_eyeWideOverride : PbW2_WideTop();
@@ -653,7 +653,8 @@ static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bo
         ++s_dwell[eye];
     }
     if (variant == V_WIDE_LAYOUT) {
-        draw_top_lane(wideTop, 320, options, ink, stereo);
+        if (unit) Present_BlitRGB565(GFX_TOP, wideTop, 320, GAME_HEIGHT);
+        else draw_top_lane(wideTop, 320, options, ink, stereo);
     } else if (variant == V_NATIVE) {
         Present_BlitRGB565(GFX_TOP, native, PBW2_NATIVE_TOP_WIDTH, PBW2_NATIVE_TOP_HEIGHT);
         if (ink) draw_native_text(GFX_TOP, centre, GAME_WIDTH, ink, true);
@@ -664,7 +665,10 @@ static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bo
             memcpy(wide + y * 320 + 32, centre + y * GAME_WIDTH, GAME_WIDTH * sizeof(u16));
             memcpy(wide + y * 320 + 288, sides + y * 64 + 32, 32 * sizeof(u16));
         }
-        draw_top_lane(wide, 320, options, ink, stereo);
+        if (unit) Present_BlitRGB565(GFX_TOP, wide, 320, GAME_HEIGHT);
+        else draw_top_lane(wide, 320, options, ink, stereo);
+    } else if (unit) {
+        Present_BlitRGB565(GFX_TOP, centre, GAME_WIDTH, GAME_HEIGHT);
     } else if (options & (DISPLAY_LCD_FIT | DISPLAY_TOP_FIT | DISPLAY_WIDE_FIELD)) {
         /* Present_DrawGameWithText's scaled branch for the top screen,
          * through the lane. */
@@ -763,17 +767,22 @@ void GxShim_Present(uint32_t flags) {
             u16 *top = (flags & PBW2_SCREEN_TOP) ? s_top : NULL;
             u16 *bottom = (flags & PBW2_SCREEN_BOTTOM) && !Settings_Open() ? s_bottom : NULL;
             uint32_t options = Settings_DisplayFlags();
-            /* Bottom fill (grok/bugfix-run37, setting bottom_fill, LOOK
+            /* Bottom size (setting bottom_fill, LOOK
              * tab, default on): the bottom LCD is 4:3 like the DS
              * screen, so the 256x192 picture scaled 5/4 covers all of
              * it, as SoulSilver's bottom does. The wide bottom tables
              * made a 320x192 picture with 24-row black bars top and
              * bottom (battle, overlays 33/80/149/162/264), and 1:1 left
-             * a frame on every side. Off = the old behaviour. */
+             * a frame on every side. 1:1 keeps native-size touch targets. */
             const bool bottomFill = Present_BottomFill();
-            uint32_t bottomOptions = bottomFill ? (options | DISPLAY_LCD_FIT) : options;
+            uint32_t bottomOptions = bottomFill ? (options | DISPLAY_LCD_FIT) : (options & ~DISPLAY_LCD_FIT);
+            /* Sample once for both eyes. A 1:1 glyph is already at its final
+             * size and must not get the 5:4 sharp-text overlay. */
+            bool unitTop = NativeWide_UsesUnit(PbW2_ConfigGetInt("native_wide", 0),
+                                               (options & DISPLAY_WIDE_FIELD) != 0,
+                                               PbW2_G3PublishedScene() == PBW2_G3_SCENE_FIELD);
             bool sharpText = (options & DISPLAY_SHARP_TEXT) != 0;
-            u32 *topInk = top && sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
+            u32 *topInk = top && !unitTop && sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
                              ? s_topInk : NULL;
             u32 *bottomInk = bottom && sharpText && (bottomOptions & DISPLAY_LCD_FIT) ? s_bottomInk : NULL;
             /* Stereo: the 3D slider gates everything. While it is up,
@@ -944,7 +953,7 @@ void GxShim_Present(uint32_t flags) {
             u32 *rightInk = NULL;
             bool rightKicked = false;
             if (cpuStereo) {
-                rightInk = sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
+                rightInk = !unitTop && sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
                                ? s_topInkRight : NULL;
                 PbW2_ComposeSetEyeShift(eyeShift);
                 rightKicked = ComposeJob_Kick(CJ_RIGHT, s_topRight, NULL, rightInk, NULL);
@@ -967,7 +976,7 @@ void GxShim_Present(uint32_t flags) {
                  * this eye pass's variants come from the snapshots
                  * above, so the draw is unaffected by the right
                  * compose now running on the worker. */
-                draw_top_eye(top, options, topInk, s_stereoOn);
+                draw_top_eye(top, options, topInk, s_stereoOn, unitTop);
             }
             s_eyeOverrideActive = false;
             uint64_t phLeftDraw = svcGetSystemTick();
@@ -1014,7 +1023,7 @@ void GxShim_Present(uint32_t flags) {
                 phRightJoin = svcGetSystemTick();
                 if (!has_text_ink(rightInk)) rightInk = NULL;
                 s_drawSide = GFX_RIGHT;
-                draw_top_eye(s_topRight, options, rightInk, true);
+                draw_top_eye(s_topRight, options, rightInk, true, unitTop);
                 s_drawSide = GFX_LEFT;
                 phEnd = svcGetSystemTick();
             }
@@ -1069,7 +1078,7 @@ bool Present_TouchToGame(uint16_t px, uint16_t py, uint16_t *x, uint16_t *y) {
     /* The 320x192 wide bottom image centres its 256x192 touch area
      * at native size. Ordinary gameplay follows the LCD fit setting. */
     if (Present_BottomFill()) options |= DISPLAY_LCD_FIT;
-    else if ((options & DISPLAY_WIDE_FIELD) && PbW2_WideBottom()) options &= ~DISPLAY_LCD_FIT;
+    else options &= ~DISPLAY_LCD_FIT;
     GameRect rect = game_rect(GFX_BOTTOM, 320, 240, options);
     if (px < rect.x || px >= rect.x + rect.width || py < rect.y || py >= rect.y + rect.height) return false;
     *x = (2 * (px - rect.x) + 1) * GAME_WIDTH / (2 * rect.width);

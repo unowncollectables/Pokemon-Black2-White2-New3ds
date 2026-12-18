@@ -207,6 +207,8 @@ static const char *const kWildLabels[] = { "OFF", "WILD", "WILD + TOWNS" };
 static const char *const kWildCountLabels[] = { "AUTO", "1", "2", "3", "4", "5" };
 static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
 static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
+static const char *const kNativeWide[] = { "OFF", "FIELD", "ALL" };
+static const char *const kBottomSize[] = { "1:1", "FULL" };
 static const char *const kFieldLooks[] = { "CLASSIC", "DEEP", "POP" };
 static const char *const kStereoStrengthLabels[] = { "1X", "1.5X", "2X" };
 static const char *const kFollowerSlotLabels[] = { "LEAD", "1", "2", "3", "4", "5", "6" };
@@ -231,7 +233,7 @@ static const char *const s_tabShort[TAB_COUNT] = {
 static int text_w(const char *text);
 #endif
 
-static RowDef s_lookRows[ROWS + 7];
+static RowDef s_lookRows[ROWS + 8];
 static const RowDef s_battleRows[] = {
     { "Battle Y info", "catch_overlay", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Press Y in a wild battle for a read-only info overlay (species, level, hunt counts). Enable Battle notebook for extra pages." },
     { "Battle notebook", "battle_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
@@ -245,8 +247,7 @@ static const RowDef s_battleRows[] = {
 };
 static const RowDef s_playRows[] = {
     /* Followers Stage 1: PLAY row #1 per the rehousing map
-     * (menu-parity.md SS4.1). Config key `follower`, default on
-     * (the owner's proven setup, 2026-12-09). The follower itself lives
+     * (menu-parity.md SS4.1). The follower defaults on and lives
      * in n3ds/source/follower.c and reads the key through the
      * config store, so stored == applied with no extra wiring. */
     { "Following Pokémon", "follower", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Walk with the lead Pokémon following behind you." },
@@ -329,15 +330,7 @@ static const RowDef s_perfRows[] = {
 static const RowDef s_debugRows[] = {
     { "FPS counter", "fps_counter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show the measured presentation rate on the top screen." },
     { "Save backups", "save_backup", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Keep backup copies when the game updates the save." },
-    /* Log mode (P4): NOT a config-store key. It stages like every
-     * other row but commits on close to logger.cfg, the hardware-test
-     * logger's own file contract (logger-hwtest-design.md SS4:
-     * mode=quiet|verbose, read once at boot). The logger code itself
-     * lives on ghost/b2w2-logger-hwtest and is not in this branch -
-     * this row speaks to its file, never to its code, and the choice
-     * takes effect at the next launch, which the note row under it
-     * says in the menu's current text path (the top-screen card that
-     * will carry row descriptions is P5). */
+    /* This staged row writes logger.cfg on close for the next launch. */
     { "Log mode", NULL, kLogModeLabels, 2, ROW_VALUE, ROW_SPECIAL_LOGMODE, "Choose quiet or verbose logging for the next launch." },
     { "Takes effect at next launch", NULL, NULL, 0, ROW_NOTE, ROW_SPECIAL_NONE, "Relaunch the game to use the selected log mode." },
     { "Config store", NULL, NULL, 0, ROW_READONLY, ROW_SPECIAL_NONE, "The file that stores the game port preferences." },
@@ -348,7 +341,7 @@ static const RowDef s_debugRows[] = {
     { "Tiled sharp scaler", "present_tiled", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster sharp-pixel upscale, same picture. Off uses the old per-column loop." },
 };
 
-_Static_assert(ROWS + 7 <= MAX_ROWS, "LOOK rows exceed MAX_ROWS");
+_Static_assert(ROWS + 8 <= MAX_ROWS, "LOOK rows exceed MAX_ROWS");
 _Static_assert(sizeof s_perfRows / sizeof s_perfRows[0] <= MAX_ROWS, "PERF rows exceed MAX_ROWS");
 _Static_assert(sizeof s_audioRows / sizeof s_audioRows[0] <= MAX_ROWS, "AUDIO rows exceed MAX_ROWS");
 _Static_assert(sizeof s_battleRows / sizeof s_battleRows[0] <= MAX_ROWS, "BATTLE rows exceed MAX_ROWS");
@@ -358,7 +351,7 @@ _Static_assert(sizeof s_debugRows / sizeof s_debugRows[0] <= MAX_ROWS, "DEBUG ro
 
 static const RowDef *tab_def(unsigned tab, unsigned *count) {
     switch (tab) {
-    case TAB_LOOK: *count = ROWS + 7; return s_lookRows;
+    case TAB_LOOK: *count = ROWS + 8; return s_lookRows;
     case TAB_BATTLE: *count = sizeof s_battleRows / sizeof s_battleRows[0]; return s_battleRows;
     case TAB_PLAY: *count = sizeof s_playRows / sizeof s_playRows[0]; return s_playRows;
     case TAB_AUDIO: *count = sizeof s_audioRows / sizeof s_audioRows[0]; return s_audioRows;
@@ -383,8 +376,7 @@ static int scale_value(void) {
 }
 
 /* ---------------- Log mode file contract (P4) ---------------- */
-/* The hardware-test logger (branch ghost/b2w2-logger-hwtest, design
- * logger-hwtest-design.md SS4) owns logger.cfg in the game's SD dir:
+/* The logger owns logger.cfg in the game's SD directory:
  * one line, mode=quiet or mode=verbose, read once at boot. That code
  * is not in this branch, so the DEBUG Log mode row integrates through
  * the file only: it parses the file at menu open, stages QUIET/
@@ -459,7 +451,7 @@ static int row_value(const RowDef *row) {
         return fileMode >= 0 ? fileMode : logger_default_mode();
     }
     if (row->key) {
-        int value = PbW2_ConfigGetInt(row->key, 0);
+        int value = PbW2_ConfigGetInt(row->key, row->labels == kBottomSize ? 1 : 0);
         if (row->labels == kBoolLabels) return value != 0;
         return value >= 0 && value < row->nLabels ? value : 0;
     }
@@ -487,6 +479,7 @@ static void apply_display(void) {
     Input_SetModes(PbW2_ConfigGetInt("zlzr_mode", 0), PbW2_ConfigGetInt("cstick_mode", 1));
 #ifdef PBW2_GPU_GEOMETRY
     PbW2_G3SetWide((s_display & DISPLAY_WIDE_FIELD) != 0);
+    PbW2_G3SetNativeWide(PbW2_ConfigGetInt("native_wide", 0));
     PbW2_PicaSetOptions((s_display & DISPLAY_PICA_GEOMETRY) != 0,
                         (s_display & DISPLAY_PICA_NO_EDGES) != 0);
     PbW2_PicaSetAsync((s_display & DISPLAY_PICA_ASYNC) != 0);
@@ -498,9 +491,7 @@ static void apply_display(void) {
      * the input-capture test build compiles this file without the
      * rasterizer/compositor. */
     PbW2_G3RasterSetParallaxEnabled((s_display & DISPLAY_STEREO_PARALLAX) != 0);
-    /* The texture-state cache stays off: build 47's hardware log showed
-     * 9 hits per 100,000 triangles, so its row was removed (a toggle
-     * that proved no gain goes, as in the SoulSilver port). */
+    /* Texture-state caching is disabled due to its low hit rate. */
     PbW2_G3RasterSetTexStateCache(false);
     PbW2_G3RasterSetGpuFog(PbW2_ConfigGetBool("gpu_fog", true));
     PbW2_G3RasterSetWalkFast(PbW2_ConfigGetBool("gpu_walk_fast", false));
@@ -557,65 +548,64 @@ static bool load_display(const char *path, uint32_t *flags) {
 }
 
 void Settings_Init(const char *dir) {
-    /* Build the LOOK tab: the display rows in their historical order,
+    /* Reuse bottom_fill so existing cards retain the stored option. */
+    s_lookRows[0] = (RowDef){"Native wide", "native_wide", kNativeWide, 3, ROW_VALUE, ROW_SPECIAL_NONE,
+        "Needs Widescreen 3D. FIELD shows more scenery at 400x240 in supported flat views. ALL adds 1:1 menus and battles. Fixed pictures can have borders."};
+    s_lookRows[1] = (RowDef){"Bottom size", "bottom_fill", kBottomSize, 2, ROW_VALUE, ROW_SPECIAL_NONE,
+        "FULL fills the touch LCD. 1:1 centres the game at 256x192 and ignores taps outside. Settings keep full-size controls."};
+    /* The remaining LOOK rows follow the two size controls,
      * then the scale row - the L+R+SELECT hotkey cycle finally gets
      * its menu home as a labelled row (menu-parity.md SS4.1). */
     for (unsigned i = 0; i < ROWS; ++i) {
-        s_lookRows[i].label = s_options[i].label;
-        s_lookRows[i].key = s_options[i].key;
-        s_lookRows[i].labels = kBoolLabels;
-        s_lookRows[i].nLabels = 2;
-        s_lookRows[i].kind = ROW_VALUE;
-        s_lookRows[i].special = ROW_SPECIAL_NONE;
-        s_lookRows[i].description = s_options[i].description;
+        s_lookRows[i + 2].label = s_options[i].label;
+        s_lookRows[i + 2].key = s_options[i].key;
+        s_lookRows[i + 2].labels = kBoolLabels;
+        s_lookRows[i + 2].nLabels = 2;
+        s_lookRows[i + 2].kind = ROW_VALUE;
+        s_lookRows[i + 2].special = ROW_SPECIAL_NONE;
+        s_lookRows[i + 2].description = s_options[i].description;
     }
-    s_lookRows[ROWS].label = "Scale";
-    s_lookRows[ROWS].key = NULL;
-    s_lookRows[ROWS].labels = kScaleLabels;
-    s_lookRows[ROWS].nLabels = 3;
-    s_lookRows[ROWS].kind = ROW_VALUE;
-    s_lookRows[ROWS].special = ROW_SPECIAL_SCALE;
-    s_lookRows[ROWS].description = "Choose original size, fit both screens, or fit the top only.";
+    s_lookRows[ROWS + 2].label = "Scale";
+    s_lookRows[ROWS + 2].key = NULL;
+    s_lookRows[ROWS + 2].labels = kScaleLabels;
+    s_lookRows[ROWS + 2].nLabels = 3;
+    s_lookRows[ROWS + 2].kind = ROW_VALUE;
+    s_lookRows[ROWS + 2].special = ROW_SPECIAL_SCALE;
+    s_lookRows[ROWS + 2].description = "Choose original size, fit both screens, or fit the top only.";
     /* Stereo 2D depth: SoulSilver's stereo_2d for the flat layers —
      * a plain config-backed cycle (key stereo_2d: 0 OFF, 1 GENTLE,
      * 2 FOE DEEPER), staged and committed by the generic row path.
      * It only takes effect alongside the parallax toggle: the
      * compositor's per-eye register offsets need the published
      * scene class the transform path provides. */
-    s_lookRows[ROWS + 1].label = "Stereo 2D depth";
-    s_lookRows[ROWS + 1].key = "stereo_2d";
-    s_lookRows[ROWS + 1].labels = kStereo2dLabels;
-    s_lookRows[ROWS + 1].nLabels = 3;
-    s_lookRows[ROWS + 1].kind = ROW_VALUE;
-    s_lookRows[ROWS + 1].special = ROW_SPECIAL_NONE;
-    s_lookRows[ROWS + 1].description = "Depth for 2D layers in stereo: off, gentle, or foe-deeper (SoulSilver's shipped mode).";
-    s_lookRows[ROWS + 2].label = "3D strength";
-    s_lookRows[ROWS + 2].key = "stereo_strength";
-    s_lookRows[ROWS + 2].labels = kStereoStrengthLabels;
-    s_lookRows[ROWS + 2].nLabels = 3;
-    s_lookRows[ROWS + 2].kind = ROW_VALUE;
-    s_lookRows[ROWS + 2].special = ROW_SPECIAL_NONE;
-    s_lookRows[ROWS + 2].description = "How far the 3D slider shifts the two eyes: 1X is unchanged, 1.5X or 2X is stronger. The slider still has to be up.";
-    s_lookRows[ROWS + 3].label = "Sharp menu text";
-    s_lookRows[ROWS + 3].key = "sharp_menu_text";
-    s_lookRows[ROWS + 3].labels = kBoolLabels;
-    s_lookRows[ROWS + 3].nLabels = 2;
+    s_lookRows[ROWS + 3].label = "Stereo 2D depth";
+    s_lookRows[ROWS + 3].key = "stereo_2d";
+    s_lookRows[ROWS + 3].labels = kStereo2dLabels;
+    s_lookRows[ROWS + 3].nLabels = 3;
     s_lookRows[ROWS + 3].kind = ROW_VALUE;
     s_lookRows[ROWS + 3].special = ROW_SPECIAL_NONE;
-    s_lookRows[ROWS + 3].description = "Draw Settings labels with native game glyphs when the font is ready. Off falls back to stretched 8x8 text.";
-    s_lookRows[ROWS + 6] = (RowDef){"Wide menu edges", "wide_menu_edges", kBoolLabels, 2,
-                                     ROW_VALUE, ROW_SPECIAL_NONE,
-                                     "With Widescreen 3D, extend plain backgrounds on more top-screen menus. Detailed edges stay black."};
-    s_lookRows[ROWS + 5] = (RowDef){"3D look (exp.)", "stereo_look", kFieldLooks, 3,
-                                     ROW_VALUE, ROW_SPECIAL_NONE,
-                                     "Field parallax. DEEP puts scenery behind the screen. POP brings nearby objects forward."};
-    s_lookRows[ROWS + 4].label = "Bottom screen fill";
-    s_lookRows[ROWS + 4].key = "bottom_fill";
-    s_lookRows[ROWS + 4].labels = kBoolLabels;
-    s_lookRows[ROWS + 4].nLabels = 2;
+    s_lookRows[ROWS + 3].description = "Depth for 2D layers in stereo: off, gentle, or foe-deeper (SoulSilver's shipped mode).";
+    s_lookRows[ROWS + 4].label = "3D strength";
+    s_lookRows[ROWS + 4].key = "stereo_strength";
+    s_lookRows[ROWS + 4].labels = kStereoStrengthLabels;
+    s_lookRows[ROWS + 4].nLabels = 3;
     s_lookRows[ROWS + 4].kind = ROW_VALUE;
     s_lookRows[ROWS + 4].special = ROW_SPECIAL_NONE;
-    s_lookRows[ROWS + 4].description = "Scale the lower game screen to fill the whole bottom LCD in every scene (no black bars). Off = the old size and wide bottom layouts.";
+    s_lookRows[ROWS + 4].description = "How far the 3D slider shifts the two eyes: 1X is unchanged, 1.5X or 2X is stronger. The slider still has to be up.";
+    s_lookRows[ROWS + 5].label = "Sharp menu text";
+    s_lookRows[ROWS + 5].key = "sharp_menu_text";
+    s_lookRows[ROWS + 5].labels = kBoolLabels;
+    s_lookRows[ROWS + 5].nLabels = 2;
+    s_lookRows[ROWS + 5].kind = ROW_VALUE;
+    s_lookRows[ROWS + 5].special = ROW_SPECIAL_NONE;
+    s_lookRows[ROWS + 5].description = "Draw Settings labels with native game glyphs when the font is ready. Off falls back to stretched 8x8 text.";
+    s_lookRows[ROWS + 7] = (RowDef){"Wide menu edges", "wide_menu_edges", kBoolLabels, 2,
+                                     ROW_VALUE, ROW_SPECIAL_NONE,
+                                     "With Widescreen 3D, extend plain backgrounds on more top-screen menus. Detailed edges stay black."};
+    s_lookRows[ROWS + 6] = (RowDef){"3D look (exp.)", "stereo_look", kFieldLooks, 3,
+                                     ROW_VALUE, ROW_SPECIAL_NONE,
+                                     "Field parallax. DEEP puts scenery behind the screen. POP brings nearby objects forward."};
+
 
     snprintf(s_cfgPath, sizeof s_cfgPath, "%s/config.txt", dir);
     snprintf(s_loggerPath, sizeof s_loggerPath, "%s/logger.cfg", dir);
@@ -663,7 +653,7 @@ void Settings_Init(const char *dir) {
     /* Boot self-report: PbW2_PicaSetAsync logs only when the value
      * changes, so a run that never toggles gpu_async says nothing
      * about the state its frame-time numbers were produced under
-     * (Run 17's log could not say the test was never armed). State
+     * for the current configuration. State
      * it once, here, either way. Diagnostics only. */
     Log_Line("GPU", "async readback: %s (setting gpu_async, LOOK tab)",
              (s_display & DISPLAY_PICA_ASYNC) ? "on" : "off");

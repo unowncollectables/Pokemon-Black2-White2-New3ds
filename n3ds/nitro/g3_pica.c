@@ -29,7 +29,7 @@ enum { GC_3D_TILE = 40, GC_3D_QUADS_MAX = (LCD_WIDTH / GC_3D_TILE) * (LCD_HEIGHT
  * part LRU thrash against the old budget. Textures allocate from
  * the linear heap; the init log below prints the free headroom and
  * the window line's failure counter must stay zero -- a TexInit
- * failure is counted there, so the hardware log itself verdicts
+ * failure is counted there, so the diagnostics can measure
  * whether the heap sustains this budget. */
 enum { TEXTURE_CACHE_BYTES = 16 * 1024 * 1024 };
 /* Linear memory the texture cache leaves free for everyone else (see
@@ -102,12 +102,18 @@ static bool s_widePairUnavailable;
 /* The native frame's low colour bits (3 per channel), for the exact
  * 3D-over-2D blend (PbW2_G3OverFine). NULL: not kept. */
 static u16 *s_nativeFine;
+static bool s_nativeUnit;
+void PbW2_PicaSetNativeUnit(bool unit) {
+    s_nativeUnit = unit;
+}
+
 void PbW2_PicaSetNativeFine(u16 *fine) {
     s_nativeFine = fine;
 }
 
 void PbW2_PicaSetFrameWidth(unsigned width, u16 *native, u8 *centreAlpha, u8 *nativeAlpha) {
     s_renderWidth = width;
+    s_nativeUnit = false;
     s_native = native;
     s_centreAlpha = centreAlpha;
     s_nativeAlpha = nativeAlpha;
@@ -292,6 +298,7 @@ typedef struct {
     u8 *centreAlphaRight;
     uint64_t queueTicks;
     u16 *nativeFine;
+    bool unitScale;
 } PicaPending;
 
 static PicaPending s_pending;
@@ -448,7 +455,7 @@ static void evict(unsigned i) {
  * the key is content-bearing, so resident entries self-validate and
  * stale ones age out via the LRU. See PbW2_PicaDropPending. (The
  * evict-all PbW2_PicaInvalidate remains for any caller that truly
- * needs a cold cache.) Hits/uploads stay cumulative so tester
+ * needs a cold cache.) Hits/uploads stay cumulative so performance
  * comparisons across entries still work; invalidations counts the
  * full resets themselves. */
 static bool pica_async(void) {
@@ -513,12 +520,7 @@ void PbW2_PicaDropPending(void) {
     s_pairStage.staged = false;
 }
 
-/* Exit-ladder step line for the GPU teardown: flushed to the card
- * immediately, like Shutdown's milestones (the main loop's drip is
- * gone by now). Run 25's log ended at "workers joined" with the
- * whole of PbW2_PicaExit a black box behind it; these steps make the
- * next hang name its exact stage. Exit path only — nothing here runs
- * during play. */
+/* Flush each shutdown milestone after the main loop stops. */
 static void pica_exit_step(const char *what) {
     Log_Line("3DS", "exit: %s", what);
     Log_Flush();
@@ -529,7 +531,7 @@ void PbW2_PicaExit(void) {
     finish_uploads();
     /* Round 3: the unparked shutdown state, decided once. A park was
      * requested (so this is Shutdown, not the PicaInit failure path)
-     * and the game side never parked — in Run 26 (Build 44) it was
+     * and the game side never parked because it was
      * still fenced inside its own C3D frame fence when the deadline
      * expired, i.e. GSP event delivery is starved and the GX command
      * queue can never drain. In that state two of the teardown steps
@@ -537,9 +539,7 @@ void PbW2_PicaExit(void) {
      *   - C3D_RenderTargetDelete on a non-linked target (the port
      *     never calls C3D_RenderTargetSetOutput, so all three of its
      *     targets are non-linked) runs C3Di_WaitAndClearQueue(-1) =
-     *     gxCmdQueueWait(queue, -1) — no timeout. Run 26's log ends
-     *     right after "pica: texture cache evicted", i.e. inside the
-     *     first of these deletes.
+     *     gxCmdQueueWait(queue, -1) without a timeout.
      *   - C3D_Fini's C3Di_RenderQueueExit opens with the same
      *     WaitAndClearQueue(-1).
      * (Both verified in the citro3d 1.7.1 source and in the shipped
@@ -566,7 +566,7 @@ void PbW2_PicaExit(void) {
              * on GSP events (gxCmdQueueWait / gspWaitForAnyEvent in
              * citro3d's render queue). An unparked game side at this
              * point means the thread is stuck inside exactly that
-             * class of wait (Run 25: it never left gspWaitForVBlank),
+             * class of unbounded wait,
              * i.e. GSP event delivery is already starved — the fence
              * would hang the exit on the same dead wait, and the
              * ladder would end here with the process never exiting.
@@ -1121,8 +1121,7 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
         if (oldest == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET); /* Unreachable: the budget was proven above. */
         evict(oldest);
     }
-    /* Linear memory, not the byte budget, is the real limit (Run 28's
-     * lesson; Run 29 fell to software with the cache at 15.4 of 16 MiB).
+    /* Linear memory may run out before the byte budget.
      * The budget counts only this cache, but the same linear heap also
      * holds the present lane, the wide readback buffers, the vertex
      * arena and the wave player's 512 KiB PCM buffers, and the cache's
@@ -1278,6 +1277,7 @@ typedef struct {
     u16 *native, *centre;
     u8 *centreAlpha, *nativeAlpha;
     u16 *nativeFine;
+    bool unitScale;
 } ConvertJob;
 
 static int16_t s_rowMap[LCD_HEIGHT];
@@ -1323,6 +1323,15 @@ static void convert_rows(const ConvertJob *job, unsigned y0, unsigned y1) {
             }
         }
         if (native) {
+            /* 1:1 readback takes the centre 320x192 without resampling. */
+            if (job->unitScale) {
+                if (y >= 24 && y < 216) {
+                    unsigned row = (y - 24) * renderWidth;
+                    memcpy(centre + row, dst + 40, renderWidth * sizeof(*dst));
+                    memcpy(centreAlpha + row, alpha + 40, renderWidth);
+                }
+                continue;
+            }
             int centreRow = rowMap[y];
             if (centreRow >= 0) {
                 /* Map DS pixel centers to the nearest native sample for legacy capture. */
@@ -1404,7 +1413,7 @@ unsigned PbW2_PicaSplitFrames(void) {
 
 static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
                           unsigned outputWidth, unsigned renderWidth,
-                          u16 *native, u16 *centre, u8 *centreAlpha, u8 *nativeAlpha, u16 *nativeFine) {
+                          u16 *native, u16 *centre, u8 *centreAlpha, u8 *nativeAlpha, u16 *nativeFine, bool unitScale) {
     static bool rowMapReady;
     if (native && !rowMapReady) {
         for (unsigned y = 0; y < LCD_HEIGHT; ++y) s_rowMap[y] = -1;
@@ -1412,7 +1421,7 @@ static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
         rowMapReady = true;
     }
     ConvertJob job = {pixels, stride, height, outputWidth, renderWidth, native, centre, centreAlpha, nativeAlpha,
-                      nativeFine};
+                      nativeFine, unitScale};
     if (!s_splitEnabled || s_splitDead || height < 16 || !split_ensure()) {
         convert_rows(&job, 0, height);
         return;
@@ -1553,7 +1562,7 @@ bool PbW2_PicaResolvePending(void) {
     s_invalidateTicks += svcGetSystemTick() - invalidateStart;
     convert_frame(s_pending.pixels, s_pending.stride, s_pending.height, s_pending.outputWidth,
                   s_pending.renderWidth, s_pending.native, s_stage, s_pending.centreAlpha, s_pending.nativeAlpha,
-                  s_pending.nativeFine);
+                  s_pending.nativeFine, s_pending.unitScale);
     if (s_pending.pair) {
         /* The right eye converts in the same resolve, from the same
          * fence: the pair is never half-converted, so the raster can
@@ -1562,7 +1571,7 @@ bool PbW2_PicaResolvePending(void) {
         GSPGPU_InvalidateDataCache(s_pending.pixelsRight,
                                    s_pending.stride * s_pending.height * sizeof(*s_pending.pixelsRight));
         convert_frame(s_pending.pixelsRight, s_pending.stride, s_pending.height, s_pending.outputWidth,
-                      s_pending.renderWidth, NULL, s_stageRight, s_pending.centreAlphaRight, NULL, NULL);
+                      s_pending.renderWidth, NULL, s_stageRight, s_pending.centreAlphaRight, NULL, NULL, false);
     }
     s_resolvedPair = s_pending.pair;
     uint64_t resolveTicks = svcGetSystemTick() - start;
@@ -1738,7 +1747,7 @@ static bool wide_pair_ready(void) {
  * The present loop (core 0) composes the top screen on the CPU and, at
  * the usual settings (wide_field + sharp_pixels), upscales the 320x192
  * wide picture to the 400x240 LCD with a CPU loop - the [PRES2]
- * leftdraw/rightdraw segments, ~5-6 ms per eye on hardware (Run 27).
+ * leftdraw/rightdraw segments.
  * SoulSilver's GPU present (gpuscale.c) was rejected for B2W2 because
  * the game thread owns citro3d: a core-0 present would have to take a
  * mutex over the whole C3D context and inherit the game thread's
@@ -1798,15 +1807,12 @@ static void gp_ensure(void) {
     if (!__atomic_load_n(&s_gp.wanted, __ATOMIC_ACQUIRE)) return;
     if (__atomic_load_n(&s_gp.ready, __ATOMIC_RELAXED) != 0) return;
     unsigned before = (unsigned)(linearSpaceFree() / 1024);
-    /* Budget gate (grok/fix-gpu-present, Run 28). The lane must never
+    /* Budget gate. The lane must never
      * take memory the 3D path is already counting on: the texture
      * cache may grow to TEXTURE_CACHE_BYTES of linear memory, and the
      * wide target/readback pair (left, and the right eye for stereo)
-     * is allocated lazily on first use. Run 28 allocated the lane
-     * with 16293 KiB of linear left against a 16384 KiB texture
-     * budget: once the cache filled, the wide readback and texture
-     * allocations failed and battles fell to the software rasterizer
-     * (GX swaps 0 GPU, ~5 fps) for the rest of the session. So the
+     * is allocated lazily on first use. Without a reserved texture
+     * budget, readback and texture allocations can fail. The
      * lane only allocates when, after it, the cache's unused budget,
      * the not-yet-allocated wide buffers and a 1 MiB margin still fit
      * in linear memory, and the not-yet-created wide targets plus a
@@ -2232,7 +2238,7 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
      * transferred block, so the output rows are identical to the
      * first height rows of the full transfer -- 48 fewer rows of GPU
      * copy and FCRAM writes on every wide field frame. Pixel-identical
-     * in the emulator A/B (readback-perf.md); the hardware log's
+     * in the emulator A/B (readback-perf.md). The diagnostics'
      * readback split shows the fence saving. */
     u32 *srcBuf = (u32 *)target->frameBuf.colorBuf;
     u32 dims = GX_BUFFER_DIM(stride, targetHeight);
@@ -2257,6 +2263,7 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
         s_pending = (PicaPending){true, false, pixels, NULL, stride, height, outputWidth, s_renderWidth,
                                   s_native, s_centreAlpha, s_nativeAlpha, NULL, svcGetSystemTick() - start};
         s_pending.nativeFine = s_native ? s_nativeFine : NULL;
+        s_pending.unitScale = s_nativeUnit;
         return true;
     }
     /* Beginning the next frame waits for its predecessor, including the transfer. */
@@ -2272,7 +2279,7 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     GSPGPU_InvalidateDataCache(pixels, stride * height * sizeof(*pixels));
     s_invalidateTicks += svcGetSystemTick() - invalidateStart;
     convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result, s_centreAlpha, s_nativeAlpha,
-                  s_native ? s_nativeFine : NULL);
+                  s_native ? s_nativeFine : NULL, s_nativeUnit);
     s_fenceTicks += fenceTicks;
     s_convertTicks += svcGetSystemTick() - fenceStart - fenceTicks;
     ++s_splitCount;
@@ -2451,10 +2458,10 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     GSPGPU_InvalidateDataCache(pixelsL, stride * HEIGHT * sizeof(*pixelsL));
     convert_frame(pixelsL, stride, HEIGHT, s_pairStage.outputWidth, s_pairStage.renderWidth,
-                  NULL, s_pairStage.result, s_pairStage.centreAlpha, NULL, NULL);
+                  NULL, s_pairStage.result, s_pairStage.centreAlpha, NULL, NULL, false);
     GSPGPU_InvalidateDataCache(pixelsR, stride * HEIGHT * sizeof(*pixelsR));
     convert_frame(pixelsR, stride, HEIGHT, s_renderWidth, s_renderWidth,
-                  NULL, result, s_centreAlpha, NULL, NULL);
+                  NULL, result, s_centreAlpha, NULL, NULL, false);
     s_pairStage.staged = false;
     finish_stats(svcGetSystemTick() - start, 0, 0);
     return true;
@@ -2495,8 +2502,7 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
  *      thread widens it to RGB565 while copying it to the framebuffer
  *      (PbW2_GcAcquire / Present), which is the whole present cost.
  * The frame skips the 3D readback transfer and its CPU conversion
- * (Run 32: ~5 ms of "invalidate+convert" per native frame on the game
- * thread), and the present skips the CPU compose of the main engine
+ * and the present skips the CPU compose of the main engine
  * and its native-frame loop.
  *
  * Exactness: quad edges sit 1/16 pixel before the 5/4-scaled DS edges,
@@ -3028,7 +3034,7 @@ static bool gcs_ensure(void) {
  * quads at 5/4 over the whole 240x320 target (landscape column 5/4 x,
  * the top pass's exact edge and sampling offsets), over the backdrop,
  * then its own output transfer into the set. No 3D layer or windows. */
-static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH);
+static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH, bool unit);
 
 static void gcb_transfer(u16 *out) {
     /* Flush before every hand-off, including the snapshot before the
@@ -3060,7 +3066,7 @@ static void gc_emit_bottom(const GcFrame *bottom, int set) {
     gc_fill_atlas(&bottom->atlas, &s_gcb.atlas);
     float *v = s_gcb.verts;
     for (unsigned q = 0; q < bottom->count; ++q) {
-        gc_quad_vertices_on(&bottom->quads[q], v, 0.0f, GCB_FB_H);
+        gc_quad_vertices_on(&bottom->quads[q], v, 0.0f, GCB_FB_H, false);
         v += 24;
     }
     if (bottom->count) GSPGPU_FlushDataCache(s_gcb.verts, bottom->count * 6 * 4 * sizeof(float));
@@ -3147,8 +3153,8 @@ static inline void gc_clip(float x, float y, float *cx, float *cy) {
 /* One atlas quad's six vertices, scaled 5/4 to landscape column
  * left + 5/4 x on a target fbH columns wide: the native centre of the
  * top (40, 400) or the whole bottom LCD (0, 320). */
-static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH) {
-    const float scale = 1.25f, edge = 1.0f / 16.0f, bias = 0.1f / GC_ATLAS_DIM;
+static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH, bool unit) {
+    const float scale = unit ? 1.0f : 1.25f, edge = 1.0f / 16.0f, bias = 0.1f / GC_ATLAS_DIM;
     float u0, u1, t0, t1;
     gc_quad_uv(quad, &u0, &u1, &t0, &t1);
     /* The sampling point runs 0.1 DS pixel ahead along each axis
@@ -3161,7 +3167,7 @@ static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float 
     float shift = (edge / scale) / GC_ATLAS_DIM;
     float su = quad->hflip ? shift : -shift, st = quad->vflip ? shift : -shift;
     float X0 = left + scale * quad->x - edge, X1 = X0 + 8.0f * scale;
-    float Y0 = scale * quad->y - edge, Y1 = Y0 + 8.0f * scale;
+    float Y0 = (unit ? 24.0f : 0.0f) + scale * quad->y - edge, Y1 = Y0 + 8.0f * scale;
     float a0 = u0 + su + du, a1 = u1 + su + du, b0 = t0 + st + dt, b1 = t1 + st + dt;
     float c[4][2];
     gc_clip_on(X0, Y0, fbH, &c[0][0], &c[0][1]);
@@ -3175,8 +3181,13 @@ static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float 
     memcpy(v, corner, sizeof corner);
 }
 
-static void gc_quad_vertices(const GcQuad *quad, float *v) {
-    gc_quad_vertices_on(quad, v, 40.0f, GCR_FB_H);
+static void gc_quad_vertices(const GcQuad *quad, float *v, bool unit) {
+    gc_quad_vertices_on(quad, v, unit ? 72.0f : 40.0f, GCR_FB_H, unit);
+}
+
+static void gc_clip_ui(const GcFrame *frame) {
+    if (frame->unitScale) C3D_SetScissor(GPU_SCISSOR_NORMAL, 24, 72, GCR_FB_W - 24, 328);
+    else C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
 }
 
 /* The frame's vertices: its quads scaled into the native centre, then
@@ -3201,9 +3212,11 @@ static unsigned s_gc3dQuads = 1;
 
 static void gc_build_vertices(const GcFrame *frame, bool stereo) {
     float *v = s_gc.verts;
-    const float scale = 1.25f, edge = 1.0f / 16.0f;
+    const bool unit = frame->unitScale;
+    const float scale = unit ? 1.0f : 1.25f, edge = 1.0f / 16.0f;
+    const float left = unit ? 72.0f : 40.0f, top = unit ? 24.0f : 0.0f;
     for (unsigned q = 0; q < frame->count; ++q) {
-        gc_quad_vertices(&frame->quads[q], v);
+        gc_quad_vertices(&frame->quads[q], v, unit);
         v += 24;
     }
     /* The 3D layer: rendered into the held texture with a 400x240
@@ -3212,6 +3225,11 @@ static void gc_build_vertices(const GcFrame *frame, bool stereo) {
      * native row Y is window row Y (test-g3 checks it). */
     if (!stereo) {
         gc_held_quad(v, 0.0f, 0.0f, 400.0f, 240.0f, 0.0f, 0.0f, 400.0f / GC_HELD_W, (float)LCD_HEIGHT / GC_HELD_H);
+        v += 24;
+        s_gc3dQuads = 1;
+    } else if (unit) {
+        /* Each stereo source is 320x192, centred at 1:1. */
+        gc_held_quad(v, 40.0f, 24.0f, 360.0f, 216.0f, 0.0f, 0.0f, 320.0f / GC_HELD_W, 192.0f / GC_HELD_H);
         v += 24;
         s_gc3dQuads = 1;
     } else {
@@ -3236,12 +3254,12 @@ static void gc_build_vertices(const GcFrame *frame, bool stereo) {
     unsigned extra = 0;
     if (frame->windows) {
         for (unsigned q = 0; q < frame->owCount; ++q) {
-            gc_quad_vertices(&frame->owQuads[q], v);
+            gc_quad_vertices(&frame->owQuads[q], v, unit);
             v += 24;
         }
         for (unsigned r = 0; r < frame->rectCount; ++r) {
-            float X0 = 40.0f + scale * frame->rects[r].x0 - edge, X1 = 40.0f + scale * frame->rects[r].x1 - edge;
-            float Y0 = scale * frame->rects[r].y0 - edge, Y1 = scale * frame->rects[r].y1 - edge;
+            float X0 = left + scale * frame->rects[r].x0 - edge, X1 = left + scale * frame->rects[r].x1 - edge;
+            float Y0 = top + scale * frame->rects[r].y0 - edge, Y1 = top + scale * frame->rects[r].y1 - edge;
             float c[4][2];
             gc_clip(X0, Y0, &c[0][0], &c[0][1]);
             gc_clip(X1, Y0, &c[1][0], &c[1][1]);
@@ -3413,8 +3431,7 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
      * command list to the GPU, which reads it from memory, so it must
      * be flushed out of the CPU data cache first. #50 split with flags
      * 0: on hardware the GPU could read a stale list and hang, which
-     * froze the first battle (alpha 0x3d42 is the first frame to take
-     * this path; Run 36). Azahar has no data cache, so test-g3 could
+     * can freeze the first battle. Azahar has no data cache, so test-g3 could
      * not see it. */
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
     C3D_FrameBufDepth(&s_gcr.target->frameBuf, s_gcr.heldTarget->frameBuf.depthBuf, GPU_RB_DEPTH24_STENCIL8);
@@ -3427,7 +3444,7 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
     float eva = frame->eva * 255.0f / 16.0f, evb = frame->evb * 255.0f / 16.0f;
     u32 a = (u32)(eva + 0.5f), b = (u32)(evb + 0.5f);
     C3D_BlendingColor((a << 24) | (b << 16) | (b << 8) | b);
-    C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+    gc_clip_ui(frame);
     C3D_TexBind(0, &s_gc.atlas);
     if (frame->windows) gc_draw_window_regions(frame);
     gc_draw_runs(frame, 0, frame->backCount);
@@ -3450,7 +3467,7 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
     C3D_AlphaTest(true, GPU_GREATER, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     if (frame->count > frame->backCount) {
-        C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+        gc_clip_ui(frame);
         C3D_TexBind(0, &s_gc.atlas);
         gc_draw_runs(frame, frame->backCount, frame->count);
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
@@ -3489,7 +3506,7 @@ static bool gc_emit(const GcFrame *frame) {
     gc_bind_pass_state();
     /* The DS picture occupies the 320 centre columns: landscape X in
      * [40, 360) is target row 399 - X, rows [40, 360). */
-    C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+    gc_clip_ui(frame);
     C3D_TexBind(0, &s_gc.atlas);
     if (frame->backCount) C3D_DrawArrays(GPU_TRIANGLES, 0, frame->backCount * 6);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
@@ -3503,7 +3520,7 @@ static bool gc_emit(const GcFrame *frame) {
     C3D_AlphaTest(true, GPU_GREATER, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     if (frame->count > frame->backCount) {
-        C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+        gc_clip_ui(frame);
         C3D_TexBind(0, &s_gc.atlas);
         C3D_DrawArrays(GPU_TRIANGLES, frame->backCount * 6, (frame->count - frame->backCount) * 6);
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);

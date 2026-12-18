@@ -24,7 +24,10 @@ enum { PBW2_NATIVE_TOP_WIDTH = 400, PBW2_NATIVE_TOP_HEIGHT = 240 };
 enum { PBW2_BATTLE_SPLIT_ROW = 130 };
 
 void PbW2_G3SetWide(bool enabled);
+void PbW2_G3SetNativeWide(int mode);
+bool PbW2_G3NativeUnit(void);
 bool PbW2_G3WideCamera(void);
+bool PbW2_G3NativeBounds(void);
 /* The wide toggle itself (DISPLAY_WIDE_FIELD), without the per-frame
  * camera conditions: the 2D layout path keys off the toggle alone. */
 bool PbW2_G3WideEnabled(void);
@@ -206,7 +209,7 @@ void PbW2_G3RasterBeforeLcdcWrite(u32 address, u32 bytes);
 /* Followers Stage 1: the port-owned follower texture. The follower
  * quad is submitted with this magic TEXIMAGE address (a PLTT16
  * texture there would run past the end of texture VRAM, so no real
- * draw can use it -- the same trick Nate's Platinum port uses).
+ * draw can use it, as in the Platinum port).
  * texture_pixel() serves texels from the registered strip instead of
  * VRAM, on both the CPU rasterizer and the PICA upload path
  * (gpu_texel funnels through texture_pixel). The strip contains eight

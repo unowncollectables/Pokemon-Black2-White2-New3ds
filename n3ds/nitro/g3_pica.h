@@ -106,6 +106,7 @@ void PbW2_PicaSetTriangleFog(bool fog);
 bool PbW2_PicaTriangle(const PicaVertex vertex[3], int texture, PicaAlphaTest test,
                       bool decal, unsigned translucentId, bool writeDepth);
 void PbW2_PicaSetNativeFine(uint16_t *fine);
+void PbW2_PicaSetNativeUnit(bool unit);
 /* Readback split (setting readback_split): half the readback convert
  * on a core-2 worker; same picture. Frames converted split so far. */
 void PbW2_PicaSetReadbackSplit(bool enabled);
@@ -197,9 +198,7 @@ enum {
 int PbW2_PicaPairFail(void);
 
 /* Why the GPU path refused a whole frame (grok/battle-fallback-fix).
- * Run 28 and Run 29 both fell to the software rasterizer for the rest
- * of the battle (fallback 0x20, ~5 fps) with no reason logged. The
- * PICA side records the step that failed in its last call; the raster
+ * PICA records the step that failed in its last call. The raster
  * adds its own content refusals and logs the counts ([GPU] gpu frame
  * refused / refusals). Codes are stable log vocabulary. */
 enum {

@@ -16,6 +16,7 @@
 #include "scene.h"
 #include "wide_layout.h"
 #include "menu_edges.h"
+#include "native_wide.h"
 #include "nitro/hw.h"
 #include "nitro/gx.h"
 #include "types.h"
@@ -1394,15 +1395,17 @@ static void native_brightness(const u16 *geometry, const u8 *window, u8 *planes,
     unsigned targets = bldcnt & 0x3f;
     bool brighten = (bldcnt & REG_G2_BLDCNT_EFFECT_MASK) == REG_G2_BLDCNT_EFFECT_INCREASE;
     if (factor > 16) factor = 16;
+    bool unit = PbW2_G3NativeUnit();
+    unsigned left = unit ? 72 : 40;
     for (unsigned y = 0; y < PBW2_NATIVE_TOP_HEIGHT; ++y) {
-        unsigned dsRow = ((8 * y + 4) / 10) * 256;
+        unsigned dsRow = NativeWide_Row(unit, y) * 256;
         u16 *row = s_nativeTop + y * PBW2_NATIVE_TOP_WIDTH;
         const u16 *native = geometry + y * PBW2_NATIVE_TOP_WIDTH;
         for (unsigned x = 0; x < PBW2_NATIVE_TOP_WIDTH; ++x) {
-            unsigned i = x < 40 ? dsRow : x >= 360 ? dsRow + 255 : dsRow + (8 * (x - 40) + 4) / 10;
+            unsigned i = dsRow + NativeWide_Column(unit, x);
             bool shows3d = (native[x] & 0x8000) && (!window || (window[i] & GX_WND_PLANEMASK_BG0));
             unsigned plane;
-            if (x < 40 || x >= 360) plane = shows3d ? GX_WND_PLANEMASK_BG0 : 1u << 5;
+            if (x < left || x >= 400 - left || (unit && (y < 24 || y >= 216))) plane = shows3d ? GX_WND_PLANEMASK_BG0 : 1u << 5;
             else plane = planes[i] ? planes[i] : shows3d ? GX_WND_PLANEMASK_BG0 : underPlanes[i];
             bool acts = (plane & targets) && (!window || (window[i] & G2_WND_EFFECT));
             s_nativeBrightMask[y * PBW2_NATIVE_TOP_WIDTH + x] = acts;
@@ -1713,23 +1716,25 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     }
     flush_layers(&run);
     if (nativeFrame) {
+        bool unit = PbW2_G3NativeUnit();
         const u8 *nativeAlpha = PbW2_G3NativeAlpha();
         const u16 *nativeFine = PbW2_G3NativeFine();
         for (unsigned y = 0; y < PBW2_NATIVE_TOP_HEIGHT; ++y) {
-            unsigned dsRow = ((8 * y + 4) / 10) * 256;
+            unsigned dsRow = NativeWide_Row(unit, y) * 256;
+            unsigned left = unit ? (y < 24 || y >= 216 ? 200 : 72) : 40;
             u16 *row = s_nativeTop + y * PBW2_NATIVE_TOP_WIDTH;
             const u16 *geometry = nativeFrame + y * PBW2_NATIVE_TOP_WIDTH;
             /* The two margins share their DS edge pixel's window mask. */
             for (unsigned side = 0; side < 2; ++side) {
-                unsigned start = side ? 360 : 0;
+                unsigned start = side ? 400 - left : 0;
                 bool visible = !window || (window[dsRow + (side ? 255 : 0)] & GX_WND_PLANEMASK_BG0);
-                for (unsigned x = start; x < start + 40; ++x) {
+                for (unsigned x = start; x < start + left; ++x) {
                     u16 pixel = geometry[x];
                     row[x] = visible && (pixel & 0x8000) ? PbW2_G3OverFine(pixel, nativeFine[y * PBW2_NATIVE_TOP_WIDTH + x], backdrop, nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]) : backdrop;
                 }
             }
-            for (unsigned x = 40; x < 360; ++x) {
-                unsigned i = dsRow + (8 * (x - 40) + 4) / 10;
+            for (unsigned x = left; x < 400 - left; ++x) {
+                unsigned i = dsRow + NativeWide_Column(unit, x);
                 u16 pixel = geometry[x];
                 if (bg_blend->overGeo && bg_blend->overGeo[i]) {
                     /* A first-target BG straight over the 3D level:
