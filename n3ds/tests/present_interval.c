@@ -4,6 +4,15 @@
 #include <assert.h>
 
 int main(void) {
+    PresentPicture last = {0};
+    assert(PresentPicture_Changed(&last, true, 0));
+    for (unsigned i = 0; i < 60; ++i) assert(!PresentPicture_Changed(&last, true, 0));
+    assert(PresentPicture_Changed(&last, true, 1));
+    assert(PresentPicture_Changed(&last, false, 1));
+    assert(!PresentPicture_Changed(&last, false, 1));
+    assert(PresentPicture_Changed(&last, false, UINT64_C(0x100000001)));
+    assert(PresentPicture_Changed(&last, true, UINT32_MAX));
+    assert(PresentPicture_Changed(&last, true, 0));
     PresentInterval w = {0};
     PresentIntervalStats stats;
     assert(!PresentInterval_Note(&w, 0, true, 60000, &stats));

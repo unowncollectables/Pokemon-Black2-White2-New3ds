@@ -148,9 +148,39 @@ with a full party. The synthetic test counts getter calls only.
 L+R+START shows the FPS counter in both eyes. Adjacent reporting windows
 share their boundary timestamp. Present intervals include waits even if
 the frame pacing loop skipped a swap. GAP and >50 MS cover all host
-presents including repetitions. FPS counts only distinct top pictures.
+presents including repetitions. FPS compares CPU picture hashes or GPU submission sequence numbers. A
+repeated GPU sequence counts as held. A new submission can still contain
+unchanged pixels, and switching compositor paths counts once.
 Compare on the same route with the same slider position. A gap can also
 include loading or system suspension.
+
+## Renderer and interface checks
+
+Stock and extended caches use a content index and track in-flight slots.
+The stock path keeps write stamps and its lowest-slot eviction tie break.
+A failed GPU fence keeps the prior image and eye metadata for a retry.
+The CPU stereo pass retains the left eye's LCD routing and touch layout.
+The optional LOOK setting Wide menu edges checks each side of the top
+screen independently. It only extends a margin when all eight outer
+columns match on every row. Capture, 3D and authored layouts take priority.
+
+Hold Up or Down to scroll Settings, drag the right rail to jump through
+a list, or use ZL and ZR for pages. Y restores the selected row to its
+value when Settings opened. Close with B or START to apply.
+
+Run these checks from the repository root with a C compiler.
+
+```sh
+cc -O2 n3ds/tests/menu_edges.c -o menu_edges && ./menu_edges
+cc -O2 -In3ds/source n3ds/tests/present_interval.c -o present_interval && ./present_interval
+cc -O2 -DPBW2_TEST_NO_TIMING n3ds/tests/present_sharp.c -o present_sharp && ./present_sharp
+```
+
+Hardware acceptance is open for both editions. Check cold and repeated
+doorways, sound during area changes, movement and battle timing, both
+eyes through LCD swaps, touch alignment with bottom fill off, and
+CLASSIC, DEEP and POP at the same slider position. Keep existing
+performance defaults until the same route has been compared on device.
 
 ## Hardware comparison
 

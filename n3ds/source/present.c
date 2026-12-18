@@ -92,8 +92,7 @@ static bool has_text_ink(const u32 *ink) {
  * GxShim_Present on every present. s_topFresh marks that the latest
  * composed picture differs from the previous present's, i.e. this
  * present carries a frame the display has not already shown. */
-static uint64_t s_topHash;
-static bool s_topHashValid;
+static PresentPicture s_lastPicture;
 static bool s_topFresh;
 
 /* Perf round 3: present-phase timing, accumulated over the presents
@@ -880,19 +879,14 @@ void GxShim_Present(uint32_t flags) {
                 /* A GPU-composed top: its compositor sequence number
                  * is the freshness fingerprint (the picture was not
                  * composed into top). */
-                static u32 s_lastGcSeq;
-                s_topFresh = !s_topHashValid || gcSeq != s_lastGcSeq;
-                s_lastGcSeq = gcSeq;
-                s_topHashValid = false; /* the next CPU top counts as fresh */
+                s_topFresh = PresentPicture_Changed(&s_lastPicture, true, gcSeq);
                 PbW2_GpuComposeNoteShown(s_topFresh);
             } else if (top) {
                 /* Fingerprint the composed top picture for the FPS
                  * stats: a present whose picture matches the previous
                  * present's is a re-present, not a new frame. */
                 uint64_t hash = top_frame_hash(top, topInk);
-                s_topFresh = !s_topHashValid || hash != s_topHash;
-                s_topHash = hash;
-                s_topHashValid = true;
+                s_topFresh = PresentPicture_Changed(&s_lastPicture, false, hash);
             }
             /* Stereo right eye (perf round 3): the compose is kicked
              * BEFORE the left draw, not after it. The kick used to be
@@ -902,7 +896,7 @@ void GxShim_Present(uint32_t flags) {
              * buffers below, and draw_top_eye reads the snapshots
              * while the override is active. The wide-bottom pointer
              * is likewise fetched before the kick: the worker's
-             * compose begins a new frame (resetting the have-flags),
+             * compose resets the top flags and reuses the top scratch,
              * and the bottom draw must use this frame's result - its
              * pixels are compared/copied for the reuse cache at the
              * same point, while the left pass's outputs are still

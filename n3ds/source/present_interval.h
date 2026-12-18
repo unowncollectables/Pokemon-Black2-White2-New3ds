@@ -3,6 +3,19 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* CPU hashes and GPU sequence numbers are independent namespaces.
+ * A switch counts once, then a held GPU sequence must count as held. */
+typedef struct {
+    uint64_t key;
+    bool gpu, valid;
+} PresentPicture;
+
+static inline bool PresentPicture_Changed(PresentPicture *last, bool gpu, uint64_t key) {
+    bool changed = !last->valid || last->gpu != gpu || last->key != key;
+    *last = (PresentPicture){key, gpu, true};
+    return changed;
+}
+
 typedef struct {
     uint64_t start, last, worst;
     unsigned fresh, slow;
