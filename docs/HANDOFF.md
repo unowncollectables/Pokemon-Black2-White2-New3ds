@@ -4,6 +4,22 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Bottom menu blends (SoulSilver parity branch)
+
+SYSTEM > Bottom menu blends (`gpu_b_alpha`, off) allows one shown first-target
+BG among BG1–3 on the GPU bottom path. Each output set used for a blend gets
+one lazy 150 KiB snapshot. Bits in the two RGB5A1 transfers mark the first
+and second targets. The present thread applies the same five-bit arithmetic
+as the software compositor and flushes once for repeated acquisitions.
+Insufficient linear memory, windows, sharp glyph tiles, unsupported layer
+combinations and unsupported sprites keep CPU composition.
+
+Run `n3ds/tests/gc_bottom_alpha.c` for coefficient, channel and mask checks.
+Compare GPUC bottom reasons and PERF bottom blend times with the setting
+off and on during Fight, move selection, Bag and battle fades. Check the
+backdrop, transparent holes, cursor, foreground sprites and repeated frames.
+Hardware transfer ordering, alpha tags and timing still need a console test.
+
 ## GPU halfway frames (SoulSilver parity branch)
 
 See [the work order](SOULSILVER_PARITY.md). L+R+Y > SYSTEM > GPU halfway frames

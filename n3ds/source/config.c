@@ -36,6 +36,7 @@ static const struct {
     { "gpu_compose", 2 },
     { "gpu_compose_windows", 1 },
     { "gpu_compose_bottom", 1 },
+    { "gpu_b_alpha", 0 },
     { "gpu_compose_stereo", 1 },
     { "gpu_compose_stereo_blend", 1 },
     { "gpu_compose_bright", 1 },

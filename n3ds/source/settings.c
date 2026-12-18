@@ -249,6 +249,8 @@ static const RowDef s_systemRows[] = {
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "GPU compositor", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
     { "GPU compose windows", "gpu_compose_windows", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose frames that use windows (spotlights, menus, OBJ windows) on the GPU." },
+    { "Bottom menu blends (exp.)", "gpu_b_alpha", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
+      "Draw supported blended menus with GPU compose bottom. Uses extra memory only when needed." },
     { "GPU compose bottom (exp.)", "gpu_compose_bottom", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also draw the bottom screen (C-Gear) on the GPU when Bottom fill and Sharp scaling are on. Same picture." },
     { "GPU compose 3D (exp.)", "gpu_compose_stereo", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also draw the top screen on the GPU while the 3D slider is up (needs Sharp scaling). Same picture." },
     { "GPU compose 3D blends (exp.)", "gpu_compose_stereo_blend", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Needs GPU compose 3D. Also keep 3D-slider frames with haze, fades or see-through 3D on the GPU (most of the field). Colours can be one shade apart. Off sends them to the CPU (slow)." },
@@ -461,6 +463,7 @@ static void apply_display(void) {
     PbW2_G3ReplaySetSkipGpu(PbW2_ConfigGetBool("stereo_fast", false));
     PbW2_GpuComposeSetLevel(PbW2_ConfigGetInt("gpu_compose", 2));
     PbW2_GpuComposeSetWindows(PbW2_ConfigGetBool("gpu_compose_windows", true));
+    PbW2_GpuComposeSetBottomAlpha(PbW2_ConfigGetBool("gpu_b_alpha", false));
     PbW2_GpuComposeSetBright(PbW2_ConfigGetBool("gpu_compose_bright", true));
     PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", true));
     Audio_SetDspLimiter(PbW2_ConfigGetBool("audio_dsp_limiter", false));

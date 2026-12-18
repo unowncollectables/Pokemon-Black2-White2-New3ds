@@ -3,6 +3,7 @@
 
 #include "fps60.h"
 #include "gc_atlas.h"
+#include "gc_bottom_alpha.h"
 
 #include "host.h"
 #include "log.h"
@@ -2574,7 +2575,9 @@ static struct {
         bool text;  /* the frame shows sharp-text glyph tiles */
         /* The bottom screen (GcFrame.bottom): 240x320 RGB5A1 in
          * bottom-framebuffer layout, written by the same frame. */
-        u16 *bottomOut;
+        u16 *bottomOut, *bottomUnder;
+        bool resolveBottom;
+        u8 bottomEva, bottomEvb;
         bool hasBottom;
         u16 bottomBright;
         /* Stereo (gpu_compose_stereo): the right eye's picture, same
@@ -2679,6 +2682,8 @@ static void gcb_free(bool deleteTarget) {
     for (unsigned i = 0; i < GCR_SETS; ++i) {
         if (s_gcr.set[i].bottomOut) linearFree(s_gcr.set[i].bottomOut);
         s_gcr.set[i].bottomOut = NULL;
+        if (s_gcr.set[i].bottomUnder) linearFree(s_gcr.set[i].bottomUnder);
+        s_gcr.set[i].bottomUnder = NULL;
         s_gcr.set[i].hasBottom = false;
     }
     if (s_gcb.target && deleteTarget) C3D_RenderTargetDelete(s_gcb.target);
@@ -3035,13 +3040,35 @@ static bool gcs_ensure(void) {
 /* Inside the open frame, before the top pass: the bottom frame's
  * quads at 5/4 over the whole 240x320 target (landscape column 5/4 x,
  * the top pass's exact edge and sampling offsets), over the backdrop,
- * then its own output transfer into the set. No 3D layer, blend or
- * windows (gpu_compose.c keeps such frames on the CPU). */
+ * then its own output transfer into the set. No 3D layer or windows. */
 static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH);
+
+static void gcb_transfer(u16 *out) {
+    /* Flush before every hand-off, including the snapshot before the
+     * first-target layer. See gc_emit_blend. */
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer((u32 *)s_gcb.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
+                       (u32 *)out, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
+                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
+}
+
+/* Keep each snapshot with its own output set through stereo, halfway
+ * pictures and repeated presents. An omitted bottom uses CPU composition. */
+static bool gcb_snapshot(int set) {
+    if (s_gcr.set[set].bottomUnder) return true;
+    size_t bytes = (size_t)GCR_FB_W * GCB_FB_H * sizeof(u16);
+    size_t reserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
+    if (linearSpaceFree() < bytes + reserve + LINEAR_HEADROOM) return false;
+    s_gcr.set[set].bottomUnder = linearAlloc(bytes);
+    return s_gcr.set[set].bottomUnder != NULL;
+}
 
 static void gc_emit_bottom(const GcFrame *bottom, int set) {
     s_gcr.set[set].hasBottom = false;
     if (!bottom || s_gcb.ready != 1 || !s_gcr.set[set].bottomOut || bottom->count > GC_FRAME_QUADS) return;
+    s_gcr.set[set].resolveBottom = false;
+    if (bottom->blend && !gcb_snapshot(set)) return;
     s_gcr.set[set].bottomBright = bottom->bright;
     gc_fill_atlas(&bottom->atlas, &s_gcb.atlas);
     float *v = s_gcb.verts;
@@ -3050,19 +3077,37 @@ static void gc_emit_bottom(const GcFrame *bottom, int set) {
         v += 24;
     }
     if (bottom->count) GSPGPU_FlushDataCache(s_gcb.verts, bottom->count * 6 * 4 * sizeof(float));
-    C3D_RenderTargetClear(s_gcb.target, C3D_CLEAR_COLOR, gc_rgba(bottom->backdrop, true), 0);
+    C3D_RenderTargetClear(s_gcb.target, C3D_CLEAR_COLOR, gc_rgba(bottom->backdrop,
+                          !bottom->blend || bottom->backdropSecond), 0);
     C3D_FrameDrawOn(s_gcb.target);
     C3D_SetViewport(0, 0, GCR_FB_W, GCB_FB_H);
     gc_bind_pass_state_verts(s_gcb.verts);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     C3D_TexBind(0, &s_gcb.atlas);
-    if (bottom->count) C3D_DrawArrays(GPU_TRIANGLES, 0, bottom->count * 6);
-    /* Flushed like every hand-off here (see gc_emit_blend). */
-    C3D_FrameSplit(GX_CMDLIST_FLUSH);
-    GX_DisplayTransfer((u32 *)s_gcb.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
-                       (u32 *)s_gcr.set[set].bottomOut, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
-                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
+    if (!bottom->blend) {
+        if (bottom->count) C3D_DrawArrays(GPU_TRIANGLES, 0, bottom->count * 6);
+    } else {
+        /* Before the single first target, alpha records second-target
+         * membership. Take a snapshot, then tag first-target pixels
+         * with zero and anything above them with one. Alpha testing
+         * still rejects holes before the output alpha is written. */
+        bool above = false;
+        for (unsigned r = 0; r < bottom->runCount; ++r) {
+            bool first = bottom->runs[r].first;
+            if (first) {
+                gcb_transfer(s_gcr.set[set].bottomUnder);
+                above = true;
+            }
+            bool tag = above ? !first : bottom->runs[r].second;
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO,
+                           tag ? GPU_ONE : GPU_ZERO, GPU_ZERO);
+            C3D_DrawArrays(GPU_TRIANGLES, bottom->runs[r].start * 6, bottom->runs[r].count * 6);
+        }
+        s_gcr.set[set].resolveBottom = above;
+        s_gcr.set[set].bottomEva = bottom->eva;
+        s_gcr.set[set].bottomEvb = bottom->evb;
+    }
+    gcb_transfer(s_gcr.set[set].bottomOut);
     s_gcr.set[set].hasBottom = true;
 }
 
@@ -3647,6 +3692,26 @@ const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
 const uint16_t *PbW2_GcBottom(int set, uint16_t *bright) {
     if (set < 0 || set >= GCR_SETS || !s_gcr.set[set].hasBottom || !s_gcr.set[set].bottomOut) return NULL;
     GSPGPU_InvalidateDataCache(s_gcr.set[set].bottomOut, GCR_FB_W * GCB_FB_H * sizeof(u16));
+    if (s_gcr.set[set].resolveBottom) {
+        /* The present owns this set until release. Resolve exactly once
+         * and flush before a repeat acquire can invalidate the result. */
+        u16 *dst = s_gcr.set[set].bottomOut, *under = s_gcr.set[set].bottomUnder;
+        unsigned eva = s_gcr.set[set].bottomEva, evb = s_gcr.set[set].bottomEvb;
+        GSPGPU_InvalidateDataCache(under, GCR_FB_W * GCB_FB_H * sizeof(u16));
+        u64 begin = svcGetSystemTick();
+        for (unsigned i = 0; i < GCR_FB_W * GCB_FB_H; ++i)
+            dst[i] = PbW2_BottomBlend(dst[i], under[i], eva, evb);
+        GSPGPU_FlushDataCache(dst, GCR_FB_W * GCB_FB_H * sizeof(u16));
+        s_gcr.set[set].resolveBottom = false;
+        static unsigned count;
+        static u64 ticks;
+        ticks += svcGetSystemTick() - begin;
+        if (++count == 120) {
+            Log_Line("PERF", "bottom blend: %u pictures resolved, avg %u us incl flush",
+                     count, (unsigned)(ticks / count / 268));
+            ticks = count = 0;
+        }
+    }
     *bright = s_gcr.set[set].bottomBright;
     return s_gcr.set[set].bottomOut;
 }

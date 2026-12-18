@@ -47,3 +47,9 @@
 The optional `fps60_gpu` path follows the matrix-run and shared vertex buffer design in
 [the SoulSilver port's g3gpu.c](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds/blob/main/soulsilver3ds/platform/g3gpu.c)
 (GPL-3.0). The coordinate conversion, span planning and shader here target the B2W2 rasterizer.
+
+## Bottom-screen menu blending
+
+The optional `gpu_b_alpha` path adapts the two-picture blend from
+[SoulSilver's gpucomp.c](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds/blob/main/soulsilver3ds/platform/gpucomp.c)
+(GPL-3.0). B2W2 uses RGB5A1 tags and its own five-bit channel arithmetic.

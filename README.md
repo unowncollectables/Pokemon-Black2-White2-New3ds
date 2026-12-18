@@ -198,6 +198,7 @@ off is the first thing to try.
 | Loudness | CLEAN | ORIGINAL, CLEAN, LOUD or MAX. Needs the CPU mixer. |
 | DS voice limit | On | 16 channels with the DS's priority rules. |
 | 3DS sound limiter | Off | The 3DS's own limiter (older behaviour, for comparison). |
+| Bottom menu blends *(exp.)* | Off | Use GPU bottom composition for supported single-layer alpha effects. Requires GPU composition on DRAW, bottom composition, bottom fill and sharp scaling. |
 | GPU compositor | DRAW | Compose the screens on the GPU. |
 | GPU compose windows / bottom | On | Also compose windowed scenes and the bottom screen on the GPU. |
 | GPU compose 3D *(exp.)* | On | Keep the top screen on the GPU with the 3D slider up. |
