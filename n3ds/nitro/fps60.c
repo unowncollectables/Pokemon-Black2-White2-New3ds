@@ -51,12 +51,10 @@
  * every 24 to 45 ms (30-tick content; 60-tick scenes and pauses are left
  * alone). Everything else is drawn exactly as before.
  *
- * Step-down: when the field runs slow, the in-between picture stops: over
- * the last 60 new 3D frames, an average above 34.5 ms or 15 frames above
- * 36 ms. It rests for 90 frames (3 s), doubling on each new step-down up
- * to 1800 (one minute), and comes back once the last 60 frames average
- * 34 ms or less with fewer than 5 over 36 ms. A minute on resets the rest
- * to 90 frames. The [FPS60] log line every 8 s has the numbers.
+ * Step down on sustained pressure, never a single loading spike. The
+ * last twelve moving intervals decide when to stop. Six healthy ones
+ * in succession are enough to resume, regardless of earlier slowdowns.
+ * Each picture still has to pass the cadence and pairing gates.
  *
  * Worst case: a model whose pairing is wrong (two identical meshes that
  * swapped places, a mesh that changed shape) shows in the wrong place for
@@ -83,9 +81,8 @@ extern unsigned long long svcGetSystemTick(void);
 enum {
     RUNS = 1536,
     HASH_SLOTS = 4096,
-    RING = 60,
-    REST_MIN = 90,
-    REST_MAX = 1800,
+    RING = 12,
+    RECOVER = 6,
     WIDTH = 256,
     HEIGHT = 192,
 };
@@ -130,7 +127,7 @@ static unsigned s_reusedSince;
 static float s_ring[RING];
 static unsigned s_ringCount, s_ringPos;
 static bool s_resting;
-static unsigned s_restLeft, s_restLen = REST_MIN, s_onRun;
+static unsigned s_steady;
 
 static struct {
     uint64_t windowStart, midTicks;
@@ -315,15 +312,24 @@ static unsigned pair_runs(void) {
 }
 
 static void ring_reset(void) {
-    s_ringCount = s_ringPos = 0;
+    s_ringCount = s_ringPos = s_steady = 0;
 }
 
-/* One new-frame interval into the cadence ring, then the step-down. */
 static void push_interval(float ms) {
-    s_ring[s_ringPos] = ms;
+    /* Pauses are rejected by the per-frame cadence check. Do not
+     * charge a whole doorway or a settings visit to the next walk. */
+    s_ring[s_ringPos] = fminf(ms, 50.0f);
     s_ringPos = (s_ringPos + 1) % RING;
     if (s_ringCount < RING) ++s_ringCount;
-    if (s_resting && s_restLeft) --s_restLeft;
+    if (s_resting) {
+        s_steady = ms >= 24.0f && ms <= 36.0f ? s_steady + 1 : 0;
+        if (s_steady >= RECOVER) {
+            s_resting = false;
+            ring_reset();
+            Log_Line("FPS60", "back on after %u steady intervals", RECOVER);
+            return;
+        }
+    }
     if (s_ringCount < RING) return;
     float sum = 0.0f;
     unsigned slow = 0;
@@ -332,24 +338,16 @@ static void push_interval(float ms) {
         slow += s_ring[i] > 36.0f;
     }
     float avg = sum / RING;
-    if (!s_resting) {
-        if (++s_onRun >= REST_MAX) s_restLen = REST_MIN;
-        if (avg > 34.5f || slow >= 15) {
-            s_resting = true;
-            s_restLeft = s_restLen;
-            ++s_stats.rests;
-            Log_Line("FPS60", "rest: %s slow (60 frames avg %.1f ms, %u over 36 ms); in-between pictures off for "
-                              "%u frames",
-                     s_lastScene == SCENE_BATTLE ? "battle" : "field", (double)avg, slow, s_restLeft);
-            s_restLen = s_restLen * 2 > REST_MAX ? REST_MAX : s_restLen * 2;
-            ring_reset();
-        }
-    } else if (!s_restLeft && avg <= 34.0f && slow < 5) {
-        s_resting = false;
-        s_onRun = 0;
-        Log_Line("FPS60", "back on: %s steady (60 frames avg %.1f ms, %u over 36 ms)",
-                 s_lastScene == SCENE_BATTLE ? "battle" : "field", (double)avg, slow);
+    if (!s_resting && (avg > 38.5f || slow >= 5)) {
+        s_resting = true;
+        ++s_stats.rests;
         ring_reset();
+        Log_Line("FPS60", "rest: %s %u intervals avg %.1f ms capped, %u over 36 ms",
+                 s_lastScene == SCENE_BATTLE ? "battle" : "field", RING, (double)avg, slow);
+    } else if (s_resting && avg <= 35.5f && slow <= 2) {
+        s_resting = false;
+        ring_reset();
+        Log_Line("FPS60", "back on: %u intervals avg %.1f ms capped", RING, (double)avg);
     }
 }
 
@@ -364,7 +362,7 @@ static void maybe_log(void) {
                  "8 s: %u new 3D frames (avg %.1f ms, %u over 36 ms); in-between drawn %u, shown %u, dropped %u "
                  "(arena %u, no set %u), "
                  "avg cost %u us; paired %u%% of vertices; skipped: scene off %u, not GPU-composed %u, cadence %u, "
-                 "resting %u, pairing %u; %s, last scene %s (settings fps60 field, battle60 battle, SYSTEM tab)",
+                 "resting %u, pairing %u; %s, last scene %s (settings fps60 field, battle60 battle, PERF tab)",
                  n, n ? s_stats.intervalSum / n : 0.0, s_stats.slow, s_stats.drawn, shown, s_stats.dropped + s_stats.noSet,
                  s_stats.dropped, s_stats.noSet,
                  s_stats.drawn ? (unsigned)(s_stats.midTicks / s_stats.drawn * 1000 / (uint64_t)TICKS_PER_MS) : 0,
@@ -399,19 +397,22 @@ bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width) {
         s_lastScene = scene;
         ring_reset();
         s_resting = false;
-        s_restLen = REST_MIN;
         s_prevValid = false;
         ms = 0.0f;
     }
     /* A gap after reused (unchanged) frames is the scene standing still,
      * not the field running slow. */
-    if (ms > 0.0f && (!reusedSince || cadence)) {
+    if (ms > 0.0f && (!reusedSince || cadence)) { /* Count only moving intervals. */
         ++s_stats.newFrames;
         s_stats.intervalSum += ms;
         s_stats.slow += ms > 36.0f;
-        push_interval(ms);
+        if (gc) push_interval(ms);
     }
     if (!gc) {
+        /* The stereo / CPU path cannot spend time on halfway frames.
+         * Start measuring again when the compositor is available. */
+        ring_reset();
+        s_resting = false;
         ++s_stats.skipGc;
         return false;
     }
@@ -533,7 +534,6 @@ void PbW2_Fps60EndFrame(bool gpu, bool reused) {
                                           : false;
     if (!s_rec) {
         s_resting = false;
-        s_restLen = REST_MIN;
         ring_reset();
     }
     maybe_log();
@@ -545,6 +545,8 @@ void PbW2_Fps60Reset(void) {
     s_prevValid = s_prepared = false;
     s_lastNew = 0;
     s_reusedSince = 0;
+    s_resting = false;
+    ring_reset();
 }
 
 void PbW2_Fps60NoteNoSet(void) {

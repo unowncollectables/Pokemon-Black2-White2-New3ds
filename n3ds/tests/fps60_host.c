@@ -129,6 +129,22 @@ int main(void) {
         PbW2_Fps60EndFrame(true, false);
     }
     if (!on) { printf("FAIL never came back on\n"); ++fails; } else printf("back on after %d frames\n", on);
+    if (!on || on > 6) { printf("FAIL slow recovery %d\n", on); ++fails; }
+    /* Loading spikes and repeated slow sections must never accumulate
+     * an escalating lockout. Alternate intervals with measured field jitter. */
+    for (int round = 0; round < 8; ++round) {
+        for (int f = 0; f < 70; ++f) {
+            for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+            double ms = f < 20 ? 40.0 : f == 36 ? 330.0 : f % 10 == 0 ? 50.0 : 33.4;
+            s_tick += (uint64_t)(ms * 268111.856);
+            bool drawn = PbW2_Fps60Prepare(true, 1, 320);
+            if ((f == 19 && drawn) || (ms >= 50.0 && drawn) || (f >= 27 && ms < 36 && !drawn)) {
+                printf("FAIL cadence round %d frame %d\n", round, f);
+                ++fails;
+            }
+            PbW2_Fps60EndFrame(true, false);
+        }
+    }
     /* two copies of one mesh drawn in the other order next tick: each
      * pairs with its own copy (the one that moved least) */
     {
