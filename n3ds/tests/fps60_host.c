@@ -9,6 +9,7 @@
  */
 #include "fps60.h"
 #include "native_wide.h"
+#include "field_transition.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -188,6 +189,27 @@ int main(void) {
         if (PbW2_Fps60PrepareGpu(true, 1, 320, true) && f == 13) ++fails;
         PbW2_Fps60EndFrame(true, false);
     }
+    /* Exercise seamless travel, backtracking and a same-zone reload.
+     * Signal the boundary while geometry is being recorded. */
+    FieldTransition crossing = {0};
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        unsigned zone = pass == 1 ? 444 : 446;
+        unsigned generation = pass == 3 ? 2 : 1;
+        for (unsigned f = 0; f < 42; ++f) {
+            bool edge = f >= 36;
+            bool changed = FieldTransition_Update(&crossing, zone, generation, edge);
+            if (changed != (f == 0 || f == 36)) ++fails;
+            for (int i = 0; i < 4; ++i) {
+                PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+                if (i == 1 && (changed || edge)) PbW2_Fps60Transition();
+            }
+            s_tick += (uint64_t)((pass & 1 ? 50.0 : 33.4) * 268111.856);
+            bool ok = PbW2_Fps60PrepareGpu(true, 1, 320, true);
+            if ((ok && (edge || f < 12)) || (!ok && f >= 20 && !edge)) ++fails;
+            PbW2_Fps60EndFrame(true, false);
+        }
+    }
+    PbW2_Fps60Reset();
     /* two copies of one mesh drawn in the other order next tick: each
      * pairs with its own copy (the one that moved least) */
     {

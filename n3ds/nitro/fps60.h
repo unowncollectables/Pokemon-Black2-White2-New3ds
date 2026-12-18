@@ -62,6 +62,8 @@ void PbW2_Fps60EndFrame(bool gpu, bool reused);
 
 /* Game thread: drop both run tables (raster reset). */
 void PbW2_Fps60Reset(void);
+/* Safe during a field update, even with a geometry worker recording. */
+void PbW2_Fps60Transition(void);
 
 /* Game thread (g3_pica.c): no compositor set was free for the
  * in-between picture of this frame. */

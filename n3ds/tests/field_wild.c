@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ARM host regression for field contact, using the game's map_attr.c tile predicates. */
 #include "../source/field_wild.c"
+void PbW2_Fps60Transition(void) {}
 #include "field/field_internal.h"
 #include <3ds.h>
 #include <stdio.h>

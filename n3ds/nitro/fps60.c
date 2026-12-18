@@ -131,6 +131,13 @@ static bool s_resting;
 static unsigned s_steady;
 static FieldCadence s_fieldCadence;
 static bool s_shaderOnly;
+static unsigned s_transition;
+static unsigned s_settle;
+
+void PbW2_Fps60Transition(void) {
+    /* The recording tables belong to the geometry worker until publish. */
+    __atomic_store_n(&s_transition, 1, __ATOMIC_RELEASE);
+}
 
 static struct {
     uint64_t windowStart, midTicks;
@@ -406,6 +413,17 @@ bool PbW2_Fps60PrepareGpu(bool gc, int scene, unsigned width, bool shader) {
     s_reusedSince = 0;
     int mode = __atomic_load_n(&s_mode, __ATOMIC_RELAXED);
     s_seenScene = scene;
+    if (__atomic_exchange_n(&s_transition, 0, __ATOMIC_ACQ_REL)) {
+        ring_reset();
+        s_resting = false;
+        s_fieldCadence = (FieldCadence){0};
+        s_prevValid = false;
+        s_settle = 12;
+    }
+    if (s_settle && scene == SCENE_FIELD) {
+        if (gc && !reusedSince && ms >= 24.f && ms <= 54.f) --s_settle;
+        return false;
+    }
     bool eligible = shader && gc && (mode & MODE_FIELD) && scene == SCENE_FIELD &&
                     s_lastScene == SCENE_FIELD && !reusedSince && s_prevValid && width == 320;
     bool adaptive = FieldCadence_Admit(&s_fieldCadence, eligible, ms);
@@ -574,6 +592,8 @@ void PbW2_Fps60Reset(void) {
     s_tables[0].overflow = s_tables[1].overflow = false;
     s_prevValid = s_prepared = false;
     s_fieldCadence = (FieldCadence){0};
+    __atomic_store_n(&s_transition, 0, __ATOMIC_RELAXED);
+    s_settle = 0;
     s_lastNew = 0;
     s_reusedSince = 0;
     s_resting = false;
