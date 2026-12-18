@@ -56,6 +56,7 @@ static const struct {
     { "gpu_fog", 1 },
     { "gpu_walk_fast", 0 },
     { "fps60", 1 },
+    { "fps60_gpu", 0 },
     { "battle60", 0 },
     { "battery_warn", 1 },
     { "gx_fast", 1 },

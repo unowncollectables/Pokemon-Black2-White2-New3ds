@@ -41,6 +41,10 @@ bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width);
  * it (s..b already divided by w). Moves it in place. */
 void PbW2_Fps60MidVertex(uint16_t run, float v[9]);
 
+/* Four shader dot products in PICA coordinates for the prepared run.
+ * False asks the raster to use the ordinary CPU halfway walk. */
+bool PbW2_Fps60MidMatrix(uint16_t run, bool wBuffer, float rows[16]);
+
 /* Game thread: the in-between pass's CPU cost, around its triangle walk,
  * and whether it was dropped (arena full or no compositor set). */
 void PbW2_Fps60MidBegin(void);

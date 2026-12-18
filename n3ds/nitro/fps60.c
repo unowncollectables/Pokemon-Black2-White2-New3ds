@@ -33,7 +33,9 @@
  *   object, a warp) take the camera's K: the K of the biggest paired run,
  *   which is static scenery, so they at least move with the world.
  * - Drawing (g3_raster.c render_eye_with_pica): the frame's triangles are
- *   walked twice. The first walk moves each vertex by its run's K (back
+ *   normally walked twice. With fps60_gpu the raster first checks that
+ *   matrix spans can replay the real frame through the halfway shader.
+ *   Otherwise the first walk moves each vertex by its run's K (back
  *   to clip space through the run's viewport, times K, and through the
  *   viewport again) and becomes the in-between picture; the second walk
  *   is the real picture, unchanged. Clipped triangles take their first
@@ -427,6 +429,43 @@ bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width) {
     }
     s_width = width;
     s_prepared = true;
+    return true;
+}
+
+/* Reuse the real vertex buffer, following SoulSilver's g3gpu.c. The DS
+ * matrix K acts on row vectors. PICA receives (sx*x, -y, -(z+w)/2, w)
+ * on the full viewport. Change basis on both sides of K and transpose
+ * once per run so four dp4 instructions can replace the CPU vertex walk.
+ * W depth has discarded clip Z. Only use it when X, Y and W are
+ * independent of Z, preserving depthScale = pica.z + pica.w. */
+bool PbW2_Fps60MidMatrix(uint16_t run, bool wBuffer, float rows[16]) {
+    if (!s_prepared || !s_width) return false;
+    bool known = run < s_cur->count;
+    uint32_t vp = known ? s_cur->run[run].viewport : s_camViewport;
+    if (vp != 0xbfff0000u) return false;
+    if (known && s_kind[run] == 0) {
+        memset(rows, 0, 16 * sizeof(float));
+        rows[0] = rows[5] = rows[10] = rows[15] = 1.0f;
+        return true;
+    }
+    const float *k = known && s_kind[run] == 1 ? s_k[run] : s_camK;
+    if (wBuffer && (k[8] != 0 || k[9] != 0 || k[11] != 0)) return false;
+    float sx = (float)WIDTH / s_width;
+    for (int j = 0; j < 4; ++j) {
+        float c[4];
+        for (int i = 0; i < 4; ++i) {
+            if (j == 0) c[i] = k[i] / sx;
+            if (j == 1) c[i] = -k[4 + i];
+            if (j == 2) c[i] = -2 * k[8 + i];
+            if (j == 3) c[i] = k[12 + i] - k[8 + i];
+        }
+        rows[j] = sx * c[0];
+        rows[4 + j] = -c[1];
+        rows[8 + j] = wBuffer ? (float)(j >= 2) - c[3] : -0.5f * (c[2] + c[3]);
+        rows[12 + j] = c[3];
+    }
+    for (int i = 0; i < 16; ++i)
+        if (!isfinite(rows[i]) || fabsf(rows[i]) > 64.0f) return false;
     return true;
 }
 

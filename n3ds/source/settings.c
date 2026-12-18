@@ -193,7 +193,7 @@ enum {
      * with the 2D draw split and GPU present, checked below) and LOOK (ROWS display rows + Scale +
      * stereo_2d + 3D strength + sharp menu text); the old 8 silently aliased LOOK's rows past index 7 into the
      * next tab's stage cells. */
-    MAX_ROWS = 40,
+    MAX_ROWS = 48,
 };
 __attribute__((unused)) static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
 
@@ -275,6 +275,8 @@ static const RowDef s_systemRows[] = {
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
     { "60 fps battles (exp.)", "battle60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Battles run at the DS's full speed: the battle draws its 3D every second frame, like the field, so the rest keeps 60 a second. With the GPU compositor on DRAW a 3D picture halfway between fills the frames in between. Never touches the save." },
 #ifdef PBW2_GPU_GEOMETRY
+    { "GPU halfway frames (exp.)", "fps60_gpu", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
+      "Reuse 3D vertices for supported 60 fps field and battle frames. Falls back to CPU setup when needed." },
     { "60 fps field (exp.)", "fps60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show a 3D picture halfway between each pair of field frames: smoother walking and camera. Needs the GPU compositor on DRAW. Rests by itself when the field runs slow." },
     { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
 #endif
@@ -469,6 +471,7 @@ static void apply_display(void) {
     PbW2_PicaSetUploadSplit(PbW2_ConfigGetBool("upload_split", true));
     PbW2_PicaSetTextureCachePlus(PbW2_ConfigGetBool("tex_cache_plus", false));
     PbW2_PicaSetStereoOnePass(PbW2_ConfigGetBool("stereo_one_pass", false));
+    PbW2_PicaSetMidShader(PbW2_ConfigGetBool("fps60_gpu", false));
     PbW2_Fps60SetMode(PbW2_ConfigGetBool("fps60", true));
     PbW2_Fps60SetBattle(PbW2_ConfigGetBool("battle60", false));
 #endif

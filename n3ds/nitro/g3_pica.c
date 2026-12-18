@@ -59,6 +59,22 @@ static uint32_t s_fogColor;
 
 static DVLB_s *s_shader;
 static shaderProgram_s s_program;
+
+/* The real frame keeps its original batch boundaries. Only the halfway
+ * draw splits batches at matrix changes. Bound extra uniforms/draws. */
+extern const u8 _binary_g3_mid_shbin_start[], _binary_g3_mid_shbin_end[];
+static DVLB_s *s_midShader;
+static shaderProgram_s s_midProgram;
+static int s_midUniform = -1;
+static bool s_midWanted, s_midPlanned, s_emittingMid;
+enum { MID_SPANS = 96 };
+typedef struct {
+    unsigned triangle, vertex;
+    float rows[16];
+} MidSpan;
+static MidSpan s_spans[MID_SPANS];
+static unsigned s_spanCount, s_spanCursor;
+
 static C3D_RenderTarget *s_target;
 static unsigned s_renderWidth = WIDTH;
 static u16 *s_native;
@@ -384,6 +400,11 @@ bool PbW2_PicaInit(void) {
     }
     shaderProgramInit(&s_program);
     shaderProgramSetVsh(&s_program, &s_shader->DVLE[0]);
+    s_midShader = DVLB_ParseFile((u32 *)_binary_g3_mid_shbin_start,
+                                  _binary_g3_mid_shbin_end - _binary_g3_mid_shbin_start);
+    if (s_midShader && R_SUCCEEDED(shaderProgramInit(&s_midProgram)) &&
+        R_SUCCEEDED(shaderProgramSetVsh(&s_midProgram, &s_midShader->DVLE[0])))
+        s_midUniform = shaderInstanceGetUniformLocation(s_midProgram.vertexShader, "mid");
     Log_Line("GPU", "PICA init: linear free %u KiB, texture cache budget %u KiB",
              (unsigned)(linearSpaceFree() / 1024), TEXTURE_CACHE_BYTES / 1024);
     return true;
@@ -572,6 +593,12 @@ void PbW2_PicaExit(void) {
                                     : "pica: gpu present buffers freed, target deleted");
     }
     gc_pass_free(!skipGpuWaits);
+    if (s_midShader) {
+        if (s_midProgram.vertexShader) shaderProgramFree(&s_midProgram);
+        DVLB_Free(s_midShader);
+        s_midShader = NULL;
+        s_midUniform = -1;
+    }
     if (s_shader) {
         if (s_program.vertexShader) shaderProgramFree(&s_program);
         DVLB_Free(s_shader);
@@ -701,9 +728,38 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
     s_pairStage.staged = false;
     s_pairForceNewBatch = false;
     s_midMarked = false;
+    s_midPlanned = false;
+    s_spanCount = s_spanCursor = 0;
     s_eyeMarked = false;
     set_alpha_ref(alphaRef);
     return true;
+}
+
+void PbW2_PicaSetMidShader(bool enabled) {
+    __atomic_store_n(&s_midWanted, enabled, __ATOMIC_RELAXED);
+}
+
+bool PbW2_PicaMidShader(void) {
+    return __atomic_load_n(&s_midWanted, __ATOMIC_RELAXED) && s_midUniform >= 0;
+}
+
+bool PbW2_PicaPlanMid(unsigned triangle, const float rows[16]) {
+    if (s_spanCount && !memcmp(s_spans[s_spanCount - 1].rows, rows, sizeof s_spans[0].rows)) return true;
+    if (s_spanCount == MID_SPANS) return false;
+    MidSpan *span = &s_spans[s_spanCount++];
+    span->triangle = triangle;
+    memcpy(span->rows, rows, sizeof span->rows);
+    return true;
+}
+
+unsigned PbW2_PicaMarkMid(unsigned triangle) {
+    if (s_spanCursor < s_spanCount && s_spans[s_spanCursor].triangle == triangle)
+        s_spans[s_spanCursor++].vertex = s_vertexCount;
+    return s_spanCursor < s_spanCount ? s_spans[s_spanCursor].triangle : ~0u;
+}
+
+void PbW2_PicaUseMidPlan(void) {
+    s_midPlanned = s_spanCount && s_spanCursor == s_spanCount;
 }
 
 bool PbW2_PicaFinishMid(bool complete) {
@@ -1552,7 +1608,8 @@ static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearD
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, (unsigned)(0xffffff * clearDepth));
     C3D_FrameDrawOn(target);
     C3D_SetViewport(0, 0, viewportWidth, height);
-    C3D_BindProgram(&s_program);
+    C3D_BindProgram(s_emittingMid ? &s_midProgram : &s_program);
+    unsigned span = 0, loaded = ~0u;
     C3D_AttrInfo *attrs = C3D_GetAttrInfo();
     AttrInfo_Init(attrs);
     AttrInfo_AddLoader(attrs, 0, GPU_FLOAT, 4);
@@ -1616,7 +1673,27 @@ static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearD
         if (!previous || batch->writeDepth != previous->writeDepth) {
             C3D_DepthTest(true, GPU_LEQUAL, batch->writeDepth ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
         }
-        C3D_DrawArrays(GPU_TRIANGLES, batch->first, batch->count);
+        if (!s_emittingMid) {
+            C3D_DrawArrays(GPU_TRIANGLES, batch->first, batch->count);
+        } else {
+            unsigned end = batch->first + batch->count;
+            for (unsigned at = batch->first; at < end;) {
+                /* Empty spans can share an offset when textures are blank. */
+                while (span + 1 < s_spanCount && s_spans[span + 1].vertex <= at) ++span;
+                if (loaded != span) {
+                    for (int row = 0; row < 4; ++row) {
+                        const float *v = s_spans[span].rows + 4 * row;
+                        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_midUniform + row, v[0], v[1], v[2], v[3]);
+                    }
+                    loaded = span;
+                }
+                unsigned stop = end;
+                if (span + 1 < s_spanCount && s_spans[span + 1].vertex < end)
+                    stop = s_spans[span + 1].vertex;
+                C3D_DrawArrays(GPU_TRIANGLES, at, stop - at);
+                at = stop;
+            }
+        }
         previous = batch;
     }
     /* The compositor passes that follow in this frame draw unfogged. */
@@ -2105,7 +2182,14 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     unsigned height = s_native ? LCD_HEIGHT : HEIGHT;
     unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
     GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
-    if (mid) gc_emit_mid(gcFrame, target, clearColor, clearDepth, height, first);
+    if (s_midPlanned && gcFrame && s_native && !bothEyes) {
+        s_emittingMid = true;
+        gc_emit_mid(gcFrame, target, clearColor, clearDepth, height, last);
+        s_emittingMid = false;
+    } else if (mid) {
+        gc_emit_mid(gcFrame, target, clearColor, clearDepth, height, first);
+    }
+    s_midPlanned = false;
     emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, first, last);
     bool rightFailed = false;
     if (gcFrame && gc_emit(gcFrame)) {

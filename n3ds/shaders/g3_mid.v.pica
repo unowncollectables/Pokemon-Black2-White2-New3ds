@@ -1,0 +1,15 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Halfway frame only. Inputs match g3_pass.v.pica.
+.fvec mid[4]
+.out position position
+.out uv texcoord0
+.out color color
+.proc main
+    dp4 position.x, mid[0], v0
+    dp4 position.y, mid[1], v0
+    dp4 position.z, mid[2], v0
+    dp4 position.w, mid[3], v0
+    mov uv, v1
+    mov color, v2
+    end
+.end

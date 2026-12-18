@@ -2196,6 +2196,21 @@ static void draw_prof_frame(u64 start) {
     memset(&s_drawProf, 0, sizeof s_drawProf);
 }
 
+/* Preflight before writing either picture. A triangle whose three
+ * vertices use different transforms stays on the CPU halfway path. */
+static bool plan_mid_shader(bool wBuffer) {
+    unsigned prev = ~0u;
+    for (unsigned i = 0; i < s_gpuCount; ++i) {
+        const u16 *runs = s_gpuTriangles[i].run;
+        if (runs[0] != runs[1] || runs[0] != runs[2]) return false;
+        if (runs[0] == prev) continue;
+        float rows[16];
+        if (!PbW2_Fps60MidMatrix(runs[0], wBuffer, rows) || !PbW2_PicaPlanMid(i, rows)) return false;
+        prev = runs[0];
+    }
+    return s_gpuCount != 0;
+}
+
 static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *textures, bool wBuffer,
                                  float depthScale, float clearDepth, bool trace, int pairRole) {
     u64 eyeStart = svcGetSystemTick();
@@ -2246,7 +2261,25 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
      * tick; the second walk is the real picture, as before. A failure
      * in the first walk only drops the in-between picture. */
     bool mid = eye == 0 && !pairRole && s_fps60Frame, midFailed = false;
-    if (mid) PbW2_Fps60MidBegin();
+    bool shaderMid = false;
+    unsigned nextSpan = 0;
+    if (mid) {
+        PbW2_Fps60MidBegin();
+        if (PbW2_PicaMidShader()) {
+            static unsigned attempted, accepted;
+            shaderMid = plan_mid_shader(wBuffer);
+            accepted += shaderMid;
+            if (++attempted == 240) {
+                Log_Line("PERF", "GPU halfway: %u/%u frames reused vertex data, %u CPU walks",
+                         accepted, attempted, attempted - accepted);
+                attempted = accepted = 0;
+            }
+            if (shaderMid) {
+                PbW2_Fps60MidEnd(true);
+                mid = false;
+            }
+        }
+    }
     u32 clear = s_fog.gpu ? fogged_clear(s_clearColor) : s_clearColor;
     u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
                 | (((clear >> 10) & 31) * 255 / 31) << 8 | ((clear >> 16) & 31) * 255 / 31;
@@ -2269,6 +2302,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
 walk:
     stats = trace && !mid && walkEye == eye;
     for (unsigned i = 0; i < s_gpuCount; ++i) {
+        if (shaderMid && i == nextSpan) nextSpan = PbW2_PicaMarkMid(i);
         const GpuTriangle *tri = &s_gpuTriangles[i];
         unsigned material = tri->material;
         const Texture *tex = &s_gpuMaterials[material];
@@ -2404,6 +2438,7 @@ walk:
             return refuse_pica(PBW2_GPU_REFUSE_ARENA);
         }
     }
+    if (shaderMid) PbW2_PicaUseMidPlan();
     if (mid) {
         bool kept = PbW2_PicaFinishMid(!midFailed);
         PbW2_Fps60MidEnd(kept);

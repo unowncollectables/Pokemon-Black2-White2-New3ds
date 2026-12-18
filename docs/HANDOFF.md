@@ -4,6 +4,21 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## GPU halfway frames (SoulSilver parity branch)
+
+See [the work order](SOULSILVER_PARITY.md). L+R+Y > SYSTEM > GPU halfway frames
+(`fps60_gpu`, off) reuses the real frame's vertex buffer. The shader receives
+four dot-product rows per span. The batch table, texture state, game clock
+and stereo path are unchanged. A frame with mixed runs in a triangle, a
+partial viewport, unsupported W depth or more than 96 matrix spans uses the
+existing CPU halfway walk. An unavailable shader also uses that walk.
+
+On hardware compare the same walk with the slider down and GPU composition
+set to DRAW. Check [PERF] GPU halfway for the accepted fraction, [FPS60]
+for shown frames and step-downs, and the triangle walk and game tick times.
+Verify camera turns, warps, fog, translucent geometry, battles and the slider
+transition visually. A shader plan alone does not prove a frame reached the LCD.
+
 ## Sharp text reuse that reuses (claude/project-thread-sm39kp-inkmiss)
 
 - Symptom (build 122): with `text_reuse` on, every `[PRES] sharp text over the GPU top` line read

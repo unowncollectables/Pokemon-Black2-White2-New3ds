@@ -43,6 +43,28 @@ static void check(const char *what, double got, double want, double tol) {
     if (fabs(got - want) > tol) { printf("FAIL %s: got %f want %f\n", what, got, want); ++fails; }
 }
 
+/* Match the four dp4s in g3_mid.v.pica against the CPU path, including
+ * perspective division, camera fallback, and the stored depth sign. */
+static void check_mid(uint16_t run, const float v[9], unsigned width, bool wBuffer) {
+    float rows[16], m[9];
+    memcpy(m, v, sizeof m);
+    PbW2_Fps60MidVertex(run, m);
+    if (!PbW2_Fps60MidMatrix(run, wBuffer, rows)) {
+        if (!wBuffer) { printf("FAIL shader matrix rejected\n"); ++fails; }
+        return;
+    }
+    float w = 1 / v[3], mw = 1 / m[3];
+    float in[] = {(v[0] * 2 / width - 1) * w, (v[1] / 96 - 1) * w,
+                  wBuffer ? 0.25f - w : -v[2] * w, w};
+    float want[] = {(m[0] * 2 / width - 1) * mw, (m[1] / 96 - 1) * mw,
+                    wBuffer ? 0.25f - mw : -m[2] * mw, mw};
+    for (int i = 0; i < 4; ++i) {
+        float out = 0;
+        for (int j = 0; j < 4; ++j) out += rows[4 * i + j] * in[j];
+        check("shader", out, want[i], 0.0001);
+    }
+}
+
 int main(void) {
     const uint32_t vp = 0 | (0 << 8) | (255u << 16) | (191u << 24);
     const int16_t verts[4][3] = {{-4096, 0, 0}, {4096, 0, 0}, {0, 4096, -8192}, {2048, -2048, 4096}};
@@ -52,6 +74,8 @@ int main(void) {
     camera(mid, 0.5, 9.5, 0.25);
     PbW2_Fps60SetMode(1);
     PbW2_Fps60EndFrame(true, false); /* start recording */
+    float rows[16];
+    if (PbW2_Fps60MidMatrix(FPS60_NO_RUN, false, rows)) ++fails;
     /* tick 1: camera a; also an extra mesh that will vanish */
     for (int i = 0; i < 4; ++i) PbW2_Fps60Run(a, vp, verts[i]);
     s_tick = 1000;
@@ -68,6 +92,9 @@ int main(void) {
         project(mid, verts[i], 320, vp, want);
         /* the halfway clip position: average of the two clip positions,
          * which for this test equals the halfway camera (linear in tx, tz) */
+        check_mid(runs[i], v, 320, false);
+        check_mid(runs[i], v, 320, true);
+        check_mid(FPS60_NO_RUN, v, 320, false);
         PbW2_Fps60MidVertex(runs[i], v);
         for (int k = 0; k < 4; ++k) check("pos", v[k], want[k], k == 3 ? 1e-4 : 0.05);
         check("s", v[4] / v[3], 3.0, 1e-3);

@@ -118,6 +118,14 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result);
  * finish draws only the real one. Return false and discard the first
  * walk if it was incomplete or if both pictures would not fit. */
 bool PbW2_PicaFinishMid(bool complete);
+
+/* Plan matrix spans before emitting any geometry. Vertex offsets are
+ * assigned during the real walk, after skipped or doubled triangles. */
+void PbW2_PicaSetMidShader(bool enabled);
+bool PbW2_PicaMidShader(void);
+bool PbW2_PicaPlanMid(unsigned triangle, const float rows[16]);
+unsigned PbW2_PicaMarkMid(unsigned triangle);
+void PbW2_PicaUseMidPlan(void);
 /* Slider-up 3D in one pass (setting stereo_one_pass, off by default):
  * for a GPU-composed stereo frame, the raster walks the left eye, calls
  * MarkRightEye, then walks the right eye into the same arena; the next
