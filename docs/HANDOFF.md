@@ -4,6 +4,17 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## 3D look
+
+LOOK > 3D look defaults to CLASSIC. With stereo parallax and the slider up,
+DEEP places the near field at the screen and POP uses the screen centre.
+The raster builds a reciprocal-W histogram during the field frame and
+uses the previous frame's anchors for both eyes. Shallow or inconsistent
+samples cannot set a new curve. Bad samples can retain a good curve for
+30 frames, then use classic depth. Leaving the field clears the curve.
+Battles retain their platform depth lock. Check the PERF field depth count,
+walking, warps and sprite feet on hardware. See n3ds/tests/field_depth.c.
+
 ## Battle notebook
 
 BATTLE > Battle notebook (off) extends Battle Y info. Enable both before

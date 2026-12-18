@@ -70,6 +70,7 @@ static const struct {
     { "zlzr_mode", 0 },
     { "cstick_mode", 1 },
     { "stereo_strength", 0 },
+    { "stereo_look", 0 },
     { "sharp_menu_text", 1 },
     { "follower_slot", 0 },
     { "celebrations", 0 },

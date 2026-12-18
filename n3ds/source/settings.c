@@ -178,6 +178,7 @@ static const char *const kWildLabels[] = { "OFF", "WILD", "WILD + TOWNS" };
 static const char *const kWildCountLabels[] = { "AUTO", "1", "2", "3", "4", "5" };
 static const char *const kScaleLabels[] = { "1:1", "FIT", "TOP FIT" };
 static const char *const kStereo2dLabels[] = { "OFF", "GENTLE", "FOE DEEPER" };
+static const char *const kFieldLooks[] = { "CLASSIC", "DEEP", "POP" };
 static const char *const kStereoStrengthLabels[] = { "1X", "1.5X", "2X" };
 static const char *const kFollowerSlotLabels[] = { "LEAD", "1", "2", "3", "4", "5", "6" };
 static const char *const kFastTextLabels[] = { "OFF", "FAST", "INSTANT" };
@@ -201,7 +202,7 @@ static const char *const s_tabShort[TAB_COUNT] = {
 static int text_w(const char *text);
 #endif
 
-static RowDef s_lookRows[ROWS + 5];
+static RowDef s_lookRows[ROWS + 6];
 static const RowDef s_battleRows[] = {
     { "Battle Y info", "catch_overlay", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Press Y in a wild battle for a read-only info overlay (species, level, hunt counts). Enable Battle notebook for extra pages." },
     { "Battle notebook", "battle_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
@@ -308,7 +309,7 @@ static const RowDef s_debugRows[] = {
     { "Tiled sharp scaler", "present_tiled", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster sharp-pixel upscale, same picture. Off uses the old per-column loop." },
 };
 
-_Static_assert(ROWS + 5 <= MAX_ROWS, "LOOK rows exceed MAX_ROWS");
+_Static_assert(ROWS + 6 <= MAX_ROWS, "LOOK rows exceed MAX_ROWS");
 _Static_assert(sizeof s_perfRows / sizeof s_perfRows[0] <= MAX_ROWS, "PERF rows exceed MAX_ROWS");
 _Static_assert(sizeof s_audioRows / sizeof s_audioRows[0] <= MAX_ROWS, "AUDIO rows exceed MAX_ROWS");
 _Static_assert(sizeof s_battleRows / sizeof s_battleRows[0] <= MAX_ROWS, "BATTLE rows exceed MAX_ROWS");
@@ -318,7 +319,7 @@ _Static_assert(sizeof s_debugRows / sizeof s_debugRows[0] <= MAX_ROWS, "DEBUG ro
 
 static const RowDef *tab_def(unsigned tab, unsigned *count) {
     switch (tab) {
-    case TAB_LOOK: *count = ROWS + 5; return s_lookRows;
+    case TAB_LOOK: *count = ROWS + 6; return s_lookRows;
     case TAB_BATTLE: *count = sizeof s_battleRows / sizeof s_battleRows[0]; return s_battleRows;
     case TAB_PLAY: *count = sizeof s_playRows / sizeof s_playRows[0]; return s_playRows;
     case TAB_AUDIO: *count = sizeof s_audioRows / sizeof s_audioRows[0]; return s_audioRows;
@@ -489,6 +490,7 @@ static void apply_display(void) {
 #endif
     int stereo2d = PbW2_ConfigGetInt("stereo_2d", 2);
     PbW2_G3RasterSetStereo2dMode(stereo2d);
+    PbW2_G3RasterSetFieldLook(PbW2_ConfigGetInt("stereo_look", 0));
     PbW2_ComposeSetStereo2dMode(stereo2d);
     PbW2_ComposeSetInkReuse(PbW2_ConfigGetBool("text_reuse", false));
 #endif
@@ -560,6 +562,9 @@ void Settings_Init(const char *dir) {
     s_lookRows[ROWS + 3].kind = ROW_VALUE;
     s_lookRows[ROWS + 3].special = ROW_SPECIAL_NONE;
     s_lookRows[ROWS + 3].description = "Draw Settings labels with native game glyphs when the font is ready. Off falls back to stretched 8x8 text.";
+    s_lookRows[ROWS + 5] = (RowDef){"3D look (exp.)", "stereo_look", kFieldLooks, 3,
+                                     ROW_VALUE, ROW_SPECIAL_NONE,
+                                     "Field parallax. DEEP puts scenery behind the screen. POP brings nearby objects forward."};
     s_lookRows[ROWS + 4].label = "Bottom screen fill";
     s_lookRows[ROWS + 4].key = "bottom_fill";
     s_lookRows[ROWS + 4].labels = kBoolLabels;

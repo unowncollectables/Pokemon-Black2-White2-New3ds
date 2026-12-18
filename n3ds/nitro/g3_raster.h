@@ -147,6 +147,7 @@ void PbW2_G3RasterSetStereoShift(int px);
  * the priority-3 row split). Consumed by the rasterizer (battle foe
  * offset) and by the compositor (PbW2_ComposeSetStereo2dMode). */
 void PbW2_G3RasterSetStereo2dMode(int mode);
+void PbW2_G3RasterSetFieldLook(int mode);
 /* Game-thread scene signals for the parallax model: battle entry /
  * exit (BtlMain_ProcInit / ProcExit) and field-frame advancement
  * (the follower feed's publication point in fieldmap.c). */

@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "btl_prof.h"
 #include "g3_fast.h"
+#include "field_depth.h"
 #include "fps60.h"
 #include "g3_intercept.h"
 
@@ -194,6 +195,13 @@ static int s_frameSd;
 static bool s_frameBattle;
 static int s_frameScene = PBW2_G3_SCENE_OTHER;
 static int s_frameStereo2d;
+static unsigned s_fieldLook;
+static FieldDepth s_fieldDepth;
+
+void PbW2_G3RasterSetFieldLook(int mode) {
+    unsigned value = mode == 1 || mode == 2 ? (unsigned)mode : 0;
+    __atomic_store_n(&s_fieldLook, value, __ATOMIC_RELAXED);
+}
 /* Per-draw battle zone override: set by emit_vertex around the two
  * submit_triangle calls that make up ONE quad (or one quad of a
  * quad strip), cleared immediately after. The battle lock's foe
@@ -571,6 +579,7 @@ void PbW2_G3RasterSetWBuffer(bool enabled) {
 }
 
 void PbW2_G3RasterReset(void) {
+    field_depth_begin(&s_fieldDepth, 0);
     PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
     s_requestedWBuffer = false;
     lock_display();
@@ -946,7 +955,20 @@ static void start_frame(void) {
             s_frameStereoActive = true;
         }
     }
+    /* Sample once before either eye. Scene changes and the slider
+     * reset the samples before the next field can consume them. */
+    unsigned look = s_frameStereoActive && s_frameScene == PBW2_G3_SCENE_FIELD
+                        ? __atomic_load_n(&s_fieldLook, __ATOMIC_RELAXED) : 0;
+    field_depth_begin(&s_fieldDepth, look);
 #ifdef PBW2_GPU_GEOMETRY
+    if (look) {
+        static unsigned frames, mapped;
+        mapped += s_fieldDepth.gain > 0;
+        if (++frames == 300) {
+            Log_Line("PERF", "field depth: %u/%u frames adapted, look %u", mapped, frames, look);
+            frames = mapped = 0;
+        }
+    }
     s_reusedFrame = false;
     s_gpuFrame = r->pica;
     if (s_gpuFrame && s_edgeEnabled && !r->picaSkipEdges) {
@@ -3024,19 +3046,26 @@ static void submit_triangle_impl(const ClipVertex *a, const ClipVertex *b, const
             for (unsigned i = 0; i < count; ++i) shR[i] = base + e;
         } else {
             float par[12];
+            if (s_fieldDepth.mode) {
+                bool centre = fabsf(input[0].x - s_width * 0.5f) < 25.6f &&
+                              fabsf(input[0].y - HEIGHT * 0.5f) < 24.0f;
+                field_depth_add(&s_fieldDepth, input[0].w, input[0].z, centre);
+            }
             bool degenerate = false;
             for (unsigned i = 0; i < count; ++i) {
                 float zf = input[i].z;
                 float wClip = 1.0f / input[i].w;
                 if (wClip < 1e-3f || zf < -0.001f || zf > 1.001f) degenerate = true;
                 float z2 = zf * zf, z4 = z2 * z2;
-                par[i] = 0.3f + 0.7f * z4 * z4;
+                par[i] = s_fieldDepth.gain > 0 ? field_depth_shift(&s_fieldDepth, input[i].w)
+                                               : 0.3f + 0.7f * z4 * z4;
             }
             if (degenerate) {
                 /* One bad vertex flattens the whole triangle to the
-                 * uniform 0.65 parallax so it cannot shear between
+                 * uniform parallax so it cannot shear between
                  * the eyes. */
-                for (unsigned i = 0; i < count; ++i) par[i] = 0.65f;
+                float uniform = s_fieldDepth.gain > 0 ? 0.25f : 0.65f;
+                for (unsigned i = 0; i < count; ++i) par[i] = uniform;
             } else if ((s_texture >> 26) & 7) {
                 /* Sprite rule: a small textured quad (<= 64 x 64
                  * texels) takes one parallax from its feet — the

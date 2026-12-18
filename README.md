@@ -157,6 +157,7 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | Stereo parallax 3D *(exp.)* | On | Real depth with the 3D slider up. |
 | Stereo 2D depth | FOE DEEPER | Depth for flat layers in 3D: OFF, GENTLE or FOE DEEPER. |
 | 3D strength | 1X | How far the 3D slider separates the eyes. |
+| 3D look *(exp.)* | CLASSIC | With stereo parallax active, DEEP places scenery behind the screen. POP brings nearby objects forward. Field only. |
 | Sharp menu text | On | Draw this menu with the game's font. |
 | Bottom screen fill | On | Fill the bottom LCD. |
 
