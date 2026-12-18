@@ -55,7 +55,7 @@ or SD writes.
 ```sh
 set -e
 out=$(mktemp -d)
-for test in catch_odds hunt_record field_depth gc_bottom_alpha config_batch mix_lead field_notes
+for test in catch_odds hunt_record field_depth gc_bottom_alpha config_batch mix_lead field_notes present_interval
 do
     cc -O2 -In3ds/source -In3ds/nitro "n3ds/tests/$test.c" -lm -o "$out/$test"
     "$out/$test"
@@ -142,6 +142,15 @@ ARM test in n3ds/tests/follower_feed.c checks 1,000 unchanged refreshes,
 a faint, an egg, healing, status, reordered same-species members and
 removing the party. Compare periodic field update spikes on hardware
 with a full party. The synthetic test counts getter calls only.
+
+## Frame pacing diagnostics
+
+L+R+START shows the FPS counter in both eyes. Adjacent reporting windows
+share their boundary timestamp. Present intervals include waits even if
+the frame pacing loop skipped a swap. GAP and >50 MS cover all host
+presents including repetitions. FPS counts only distinct top pictures.
+Compare on the same route with the same slider position. A gap can also
+include loading or system suspension.
 
 ## Hardware comparison
 

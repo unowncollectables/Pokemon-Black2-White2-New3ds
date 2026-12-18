@@ -247,6 +247,11 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 **Hotkeys:** L+R+Y settings, L+R+SELECT scale, L+R+START FPS counter,
 L+R+X+Y screenshot, L+R+START+SELECT soft reset.
 
+The FPS counter shows the rate of distinct top-screen pictures. AVG and
+MAX measure host work. GAP is the longest time between completed host
+presents, including waits. >50 MS counts gaps over 50 ms during the last
+roughly half-second. A static picture can lower FPS without a long GAP.
+
 ## Known issues
 
 - **White 2 has not been tested on hardware yet.** It builds from the same

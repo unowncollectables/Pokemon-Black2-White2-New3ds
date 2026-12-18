@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "present.h"
+#include "present_interval.h"
 
 #include <3ds.h>
 
@@ -1366,10 +1367,10 @@ static PresentStats s_stats;
 static bool s_statsValid;
 
 void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
-    static uint64_t windowStart;
+    static PresentInterval interval;
     static uint64_t drawTicks, flushTicks, workTicks, worstTicks;
-    static unsigned presents, freshFrames, windows;
-    if (!presents) windowStart = start;
+    static unsigned presents, windows;
+    bool fresh = false;
     uint64_t work = finish - start;
     drawTicks += flushStart - start;
     flushTicks += finish - flushStart;
@@ -1380,14 +1381,16 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
      * never calls this function. */
     if (s_topFresh) {
         s_topFresh = false;
-        freshFrames++;
+        fresh = true;
     }
 #endif
     presents++;
-    uint64_t elapsed = finish - windowStart;
-    if (elapsed < (uint64_t)SYSCLOCK_ARM11 / 2) return;
+    PresentIntervalStats sample;
+    if (!PresentInterval_Note(&interval, finish, fresh, SYSCLOCK_ARM11, &sample)) return;
     PresentStats next;
-    next.fps = (unsigned)(freshFrames * (uint64_t)SYSCLOCK_ARM11 / elapsed);
+    next.fps = sample.fps;
+    next.worstGapMs10 = sample.worstGapMs10;
+    next.slow = sample.slow;
     next.avgFrameMs10 = (unsigned)(workTicks * 10000ull / ((uint64_t)presents * SYSCLOCK_ARM11));
     next.worstFrameMs10 = (unsigned)(worstTicks * 10000ull / (uint64_t)SYSCLOCK_ARM11);
     s_stats = next;
@@ -1395,7 +1398,9 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
     if ((++windows & 7) == 0) {
         unsigned drawUs = drawTicks * 1000000ull / ((uint64_t)presents * SYSCLOCK_ARM11);
         unsigned flushUs = flushTicks * 1000000ull / ((uint64_t)presents * SYSCLOCK_ARM11);
-        Log_Line("PERF", "LCD %u fps, update and compose avg %u us, flush and swap avg %u us", next.fps, drawUs, flushUs);
+        Log_Line("PERF", "LCD %u fps, update and compose avg %u us, flush and swap avg %u us, "
+                 "max gap %u.%u ms, gaps over 50 ms %u", next.fps, drawUs, flushUs,
+                 next.worstGapMs10 / 10, next.worstGapMs10 % 10, next.slow);
 #if defined(PBW2_LINK_GAME)
         /* Perf round 3: the present's own phase split, drained on
          * the PERF cadence. Averages are per present over every
@@ -1446,7 +1451,7 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
 #endif
 #endif
     }
-    presents = freshFrames = 0;
+    presents = 0;
     drawTicks = flushTicks = workTicks = worstTicks = 0;
 }
 
