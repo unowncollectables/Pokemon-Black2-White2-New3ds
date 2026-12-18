@@ -244,6 +244,12 @@ static void Audio_Thread(void *arg) {
         s_request.fadeFrames = 0;
         LightLock_Unlock(&s_request.lock);
 
+        /* Share a single worker without letting an SD open or a run of
+         * reads monopolize it. The adaptive path tops up the mix before
+         * a stream change and checks the 5 ms budget between reads. */
+        bool protectMix = (s_mixer || s_origDriver) && __atomic_load_n(&s_adaptive, __ATOMIC_RELAXED);
+        if (protectMix && command == STREAM_START) mix_pump();
+        u64 mixDeadline = nextUpdate;
         if (command == STREAM_START || (command == STREAM_STOP && !fadeFrames)) {
             ndspChnWaveBufClear(STREAM_CHANNEL);
             StrmPcm_Close(stream);
@@ -288,6 +294,10 @@ static void Audio_Thread(void *arg) {
             for (unsigned i = 0; i < BUFFER_COUNT && !eof; ++i) {
                 ndspWaveBuf *buf = &buffers[writeIndex];
                 if (buf->status != NDSP_WBUF_FREE && buf->status != NDSP_WBUF_DONE) break;
+                if (protectMix && svcGetSystemTick() >= mixDeadline) {
+                    mix_pump();
+                    mixDeadline = svcGetSystemTick() + period;
+                }
                 s16 *samples = s_pcm + writeIndex * BUFFER_FRAMES * 2;
                 unsigned count = StrmPcm_ReadStereo(stream, samples, BUFFER_FRAMES);
                 eof = count < BUFFER_FRAMES;
