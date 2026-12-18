@@ -208,6 +208,8 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | Sound driver *(exp.)* | ORIGINAL | The game's own sound driver, or PORT for the port's older player. |
 | Loudness | CLEAN | ORIGINAL, CLEAN, LOUD or MAX. Needs the CPU mixer. |
 | DS voice limit | On | 16 channels with the DS's priority rules. |
+| Adaptive audio *(exp.)* | Off | Temporarily adds up to six blocks (about 31 ms) when the CPU mixer or ORIGINAL driver queue runs low. |
+| Mixer target / Audio underruns | Read only | Current target in blocks and the number of times the mixer ran dry since launch. |
 | 3DS sound limiter | Off | The 3DS's own limiter (older behaviour, for comparison). |
 
 ### PERF

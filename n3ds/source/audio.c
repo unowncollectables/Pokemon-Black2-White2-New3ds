@@ -2,6 +2,7 @@
 #include "audio.h"
 
 #include "config.h"
+#include "mix_lead.h"
 #include "log.h"
 #include "workers.h"
 
@@ -47,6 +48,19 @@ static bool s_mixer;
  * below, whether or not the port's CPU mixer (audio_mixer) is on. */
 static bool s_origDriver;
 static unsigned s_mixLead = MIX_LEAD_DEFAULT;
+static unsigned s_adaptive, s_mixTarget, s_mixUnderruns;
+
+void Audio_SetAdaptiveLead(bool on) {
+    __atomic_store_n(&s_adaptive, on, __ATOMIC_RELAXED);
+}
+
+unsigned Audio_MixTarget(void) {
+    return __atomic_load_n(&s_mixTarget, __ATOMIC_RELAXED);
+}
+
+unsigned Audio_MixUnderruns(void) {
+    return __atomic_load_n(&s_mixUnderruns, __ATOMIC_RELAXED);
+}
 /* NNS_SndSetMonoFlag / NNS_SndSetMasterVolume (were link stubs that did
  * nothing): the game's Options "Sound: Mono" and its mute/unmute calls
  * now reach NDSP. Remembered so a call made before ndspInit applies. */
@@ -132,7 +146,7 @@ static u64 monotonic_ms(void) {
     return svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000u);
 }
 
-/* The CPU mixer's clock: keep s_mixLead driver ticks queued, running
+/* The CPU mixer keeps a target number of driver ticks queued, running
  * the sequencer one driver tick before mixing each block, so the
  * music advances in exact output time. An empty queue after the start
  * is an underrun (a gap the listener hears); it is counted and
@@ -146,8 +160,15 @@ static void mix_pump(void) {
     unsigned queued = 0;
     for (unsigned i = 0; i < MIX_BUFFERS; ++i)
         if (buffers[i].status == NDSP_WBUF_QUEUED || buffers[i].status == NDSP_WBUF_PLAYING) ++queued;
-    if (started && !queued) ++underruns;
-    while (queued < s_mixLead) {
+    if (started && !queued) {
+        ++underruns;
+        __atomic_store_n(&s_mixUnderruns, Audio_MixUnderruns() + 1, __ATOMIC_RELAXED);
+    }
+    static MixLead lead;
+    bool adaptive = __atomic_load_n(&s_adaptive, __ATOMIC_RELAXED);
+    unsigned target = MixLead_Target(&lead, s_mixLead, MIX_BUFFERS - 2, queued, ticks, started, adaptive);
+    __atomic_store_n(&s_mixTarget, target, __ATOMIC_RELAXED);
+    while (queued < target) {
         ndspWaveBuf *buf = &buffers[next];
         if (buf->status == NDSP_WBUF_QUEUED || buf->status == NDSP_WBUF_PLAYING) break;
         unsigned frames = 170 + (ticks++ & 1);
@@ -342,7 +363,8 @@ void Audio_Start(void) {
     }
     /* Setting audio_mixer (SYSTEM, default on), read once here. */
     s_mixer = PbW2_ConfigGetBool("audio_mixer", true);
-    /* Setting audio_driver (SYSTEM, default 1 = ORIGINAL), read once here. */
+    Audio_SetAdaptiveLead(PbW2_ConfigGetBool("audio_adaptive", false));
+    /* Setting audio_driver (AUDIO, default 1 = ORIGINAL), read once here. */
     s_origDriver = PbW2_ConfigGetInt("audio_driver", 1) == 1;
     if (s_mixer || s_origDriver) {
         s_mixPcm = linearAlloc(MIX_BUFFERS * MIX_FRAMES_MAX * 2 * sizeof *s_mixPcm);

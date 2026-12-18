@@ -55,7 +55,7 @@ or SD writes.
 ```sh
 set -e
 out=$(mktemp -d)
-for test in catch_odds hunt_record field_depth gc_bottom_alpha config_batch
+for test in catch_odds hunt_record field_depth gc_bottom_alpha config_batch mix_lead
 do
     cc -O2 -In3ds/source -In3ds/nitro "n3ds/tests/$test.c" -lm -o "$out/$test"
     "$out/$test"
@@ -98,6 +98,20 @@ The in-memory config_batch test covers collisions, distinct caller fallbacks,
 batch write counts, first boot, failed writes, failed renames and recovery.
 Check the same settings after relaunch on an SD card, including toggling
 both hunt history and overworld encounters in a single visit.
+
+## Adaptive audio
+
+AUDIO > Adaptive audio is off by default. With the CPU mixer or ORIGINAL
+driver running, the queue target rises by two blocks after an underrun
+or one when only a single block remains at a target of four or more.
+The target can rise at most six blocks above the existing audio_mix_lead,
+up to 22 blocks in all. Each 1,920 clean driver ticks drains one extra
+block. The sample rate and the 170/171 frame pattern stay unchanged.
+
+Record Mixer target and Audio underruns before and after walking the same
+route and entering a battle. Compare with the setting off. The counter
+covers the mixed output queue only. Check for audible gaps, response time,
+and whether the target settles back down after streaming finishes.
 
 ## Hardware comparison
 

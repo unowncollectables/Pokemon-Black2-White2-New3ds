@@ -156,7 +156,8 @@ enum RowKind {
     ROW_NOTE,     /* empty-state note (BATTLE / PLAY), no pill */
 };
 
-enum { ROW_SPECIAL_NONE = 0, ROW_SPECIAL_SCALE = 1, ROW_SPECIAL_LOGMODE = 2 };
+enum { ROW_SPECIAL_NONE = 0, ROW_SPECIAL_SCALE = 1, ROW_SPECIAL_LOGMODE = 2,
+       ROW_SPECIAL_MIX_TARGET, ROW_SPECIAL_UNDERRUNS };
 
 typedef struct {
     const char *label;
@@ -251,6 +252,12 @@ static const RowDef s_audioRows[] = {
     { "Loudness", "audio_loudness", kLoudnessLabels, 4, ROW_VALUE, ROW_SPECIAL_NONE, "Needs CPU sound mixer on. ORIGINAL is the DS exactly. CLEAN keeps the DS level but turns loud peaks down instead of clipping. LOUD (+6 dB) and MAX (+9.5 dB) are louder and never clip." },
     { "DS voice limit", "audio_ds_voices", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Uses 16 channels and the DS music priority rules. Effects can use idle channels or replace compatible fading notes if their usual channels are busy. Off allows up to 22 voices." },
     { "3DS sound limiter", "audio_dsp_limiter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Off clamps loud peaks like the DS. On uses the 3DS's own limiter, which turns the music down while a loud sound plays (old behaviour, for comparison)." },
+    { "Adaptive audio (exp.)", "audio_adaptive", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
+      "Queue more sound when the mixer nearly runs dry. Adds up to 31 ms of sound delay, then eases back. CPU mixer or ORIGINAL driver required." },
+    { "Mixer target", NULL, NULL, 0, ROW_READONLY, ROW_SPECIAL_MIX_TARGET,
+      "Target number of queued sound blocks. Each block holds about 5.2 ms of audio." },
+    { "Audio underruns", NULL, NULL, 0, ROW_READONLY, ROW_SPECIAL_UNDERRUNS,
+      "Times the driver output queue ran empty since startup. Compare the increase over the same walk with Adaptive audio off and on." },
 };
 static const RowDef s_perfRows[] = {
     { "Frame pacing", "frame_pacing", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show each finished game frame exactly once, never a half-updated one. Smoother movement. Off presents on every LCD refresh, as before." },
@@ -479,6 +486,7 @@ static void apply_display(void) {
     PbW2_GpuComposeSetBright(PbW2_ConfigGetBool("gpu_compose_bright", true));
     PbW2_WaveOutSetLowNotes(PbW2_ConfigGetBool("audio_low_notes", true));
     Audio_SetDspLimiter(PbW2_ConfigGetBool("audio_dsp_limiter", false));
+    Audio_SetAdaptiveLead(PbW2_ConfigGetBool("audio_adaptive", false));
     WaveOut_SetLoudness(PbW2_ConfigGetInt("audio_loudness", 1));
     SeqPlayer_SetDsVoices(PbW2_ConfigGetBool("audio_ds_voices", true));
 #ifdef PBW2_GPU_GEOMETRY
@@ -1215,7 +1223,15 @@ static int cv_pill(int xr, int y0, const char *text, u16 fill, u16 ink) {
 }
 
 static const char *readonly_value(unsigned tab, unsigned row, char *buf, size_t size) {
-    (void)tab;
+    if (tab == TAB_AUDIO) {
+        unsigned target = Audio_MixTarget();
+        if (!target) return "OFF";
+        if (s_audioRows[row].special == ROW_SPECIAL_MIX_TARGET)
+            snprintf(buf, size, "%u blocks", target);
+        else
+            snprintf(buf, size, "%u", Audio_MixUnderruns());
+        return buf;
+    }
     /* DEBUG read-only rows, in s_debugRows order after the two
      * config-backed rows, the Log mode row and its note row. */
     if (row == 4) return "config.txt";
