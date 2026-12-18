@@ -25,6 +25,51 @@ Source and tests only on this branch. No installer, dumps, user data or version 
 8. Only after all game-specific work is verified, extract proven common pieces with
    Platinum and SoulSilver. Keep game data, timing, rules and save ownership per game.
 
+## First playable test checklist
+
+The first eight branch commits implement parts of steps 1–3. Both editions
+linked with devkitARM and passed the 3DSX relocation check. The new platform
+code was rebuilt from scratch against each game's object set. The three
+edited battle files produced unchanged preprocessed DS code in both editions.
+The DS matching ROM rebuild and New 3DS hardware checks remain open.
+
+Use L+R+Y to change one setting at a time. Keep a copy of the original
+configuration for the comparison.
+
+| Area | First check | Watch for |
+| --- | --- | --- |
+| Settings | Switch between AUDIO, PERF and SYSTEM. Page with ZL/ZR, tap the rail, undo a row with Y. | Each tab should remember the row until the menu closes. |
+| Field | With 60 fps field on and the slider down, enable GPU halfway frames. | Check walking past fences and turning at doorways. Compare worker and GPU times. |
+| Menus | With GPU composition on DRAW, bottom composition, bottom fill and sharp scaling on, enable Bottom menu blends. | Compare the cursor, text, sprites and fades in Fight and Bag. |
+| Stereo | With parallax on and the slider up, compare CLASSIC, DEEP and POP. | Check the ground under the player, warps, battles and return to the field. |
+| Hunts | Enable Hunt history. Leave ZL / ZR buttons off. Use ZR, Left/Right and A. | Check two species and a relaunch. Older counts already lost cannot be recovered. |
+| Battles | Enable Battle Y info and Battle notebook before a normal offline encounter. Press Y and use Left/Right. | Check the opposing team, type chart and party IV/EV values. In a single wild encounter compare Quick and Timer on different turns. |
+
+### Repeatable math and persistence checks
+
+From the repository root in a POSIX shell with a C compiler, run the following.
+These tests need no game data. The five programs also passed as ARM binaries
+in CPU emulation. They do not exercise the PICA GPU, physical displays, audio
+or SD writes.
+
+```sh
+set -e
+out=$(mktemp -d)
+for test in catch_odds hunt_record field_depth gc_bottom_alpha
+do
+    cc -O2 -In3ds/source -In3ds/nitro "n3ds/tests/$test.c" -lm -o "$out/$test"
+    "$out/$test"
+done
+cc -O2 -DPBW2_FPS60_HOST_TEST -In3ds/nitro n3ds/tests/fps60_host.c n3ds/nitro/fps60.c -lm -o "$out/fps60_host"
+"$out/fps60_host"
+```
+
+An additional local comparison used 1,320 synthetic battle states and ten
+balls per state for each edition. It recorded the thresholds where the game
+would draw random values, then compared the resulting odds to the notebook.
+All comparisons matched. The fixture used simulated battle data. Verify the
+live turn, HP, status and party selection on a console.
+
 ## Hardware comparison
 
 Repeat the same walk, doorway, text box, battle menu and attack with one option changed.
