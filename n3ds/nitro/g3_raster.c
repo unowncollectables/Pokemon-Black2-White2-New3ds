@@ -3448,6 +3448,14 @@ static void publish_swap(u32 flags, bool afterVBlank) {
             s_xformValid = true;
         }
         unlock_display();
+    } else if (PbW2_PicaAsyncPending()) {
+        /* Failed fence. Keep the pending image and its original scene,
+         * width and eye metadata together for the next publish. */
+        PbW2_Fps60EndFrame(false, true);
+        s_fps60Frame = false;
+        s_previousGpuFrame = false;
+        s_frameStarted = s_inPrimitive = 0;
+        return;
     }
     if (s_gpuFrame && !render_with_pica(flags, afterVBlank)) {
         if (s_gpuCount) {

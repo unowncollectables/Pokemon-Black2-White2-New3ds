@@ -138,22 +138,17 @@ static u32 key_tag(const PicaTextureKey *key) {
 
 /* Bigger texture cache (setting tex_cache_plus, off by default).
  *
- * Off: 1024 slots, found and chosen by the scans in find_texture,
- * PbW2_PicaUpload and oldest_unreferenced, exactly as before.
+ * Both modes index by content so a miss can check for an earlier
+ * write stamp in the same chain. Stock keeps 1024 slots and checks
+ * the full key including all stamps. Both allocate the lowest free
+ * slot and pin every hit until the next frame.
  *
- * On: 4096 slots, and none of those scans. A hash index (bucket by
- * the tag's top bits, chained through s_texChain) finds a key; a
- * bitmap of used slots gives the lowest free slot; and a list ordered
- * by last use gives the least recently used texture, whose tail is
- * oldest_unreferenced's answer (every texture used this frame was
- * moved to the head, so a pinned tail means every slot is pinned).
- * The key also drops the write stamps revision[0..3] and keeps the
+ * Plus uses 4096 slots, drops revision[0..3] and keeps the
  * content hashes revision[4..6] (texel and palette bytes, see
  * texture_cache_key in g3_raster.c), so a texture whose VRAM was
  * written again with bytes already cached -- an animated tile coming
  * round to a frame it showed before -- is a hit rather than a new
- * upload. The structures are kept only while it is on; switching
- * empties the cache at the next PbW2_PicaBegin (tex_plus_switch). */
+ * upload. Switching modes empties the cache at the next begin. */
 enum { TEX_NONE = 0xffff, TEX_BUCKET_SHIFT = 20, TEX_BUCKETS = 1u << (32 - TEX_BUCKET_SHIFT) };
 static bool s_texPlus;
 static unsigned char s_texPlusWanted; /* Settings write it, PbW2_PicaBegin applies it. */
@@ -322,6 +317,7 @@ static struct {
     } set[GP_SETS];
     unsigned emitted, fenced, dropped, idleFrames;
 } s_gp = { .queued = -1 };
+static bool s_arenaBusy;
 static void gp_fenced(void);
 static void gp_abandon(void);
 static void gp_ensure(void);
@@ -384,6 +380,7 @@ int PbW2_PicaPairFail(void) {
 
 bool PbW2_PicaInit(void) {
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return false;
+    tex_index_reset();
     s_ready = true;
     s_target = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
     s_vertices = linearAlloc(sizeof(*s_vertices) * VERTICES);
@@ -433,7 +430,7 @@ void PbW2_PicaMemoryStats(unsigned *cacheKiB, unsigned *linearFreeKiB, unsigned 
 static void evict(unsigned i) {
     if (!s_texture[i].bytes) return;
     ++s_evictionsWindow;
-    if (s_texPlus) tex_index_remove(i, s_textureTag[i]);
+    tex_index_remove(i, s_textureContent[i]);
     s_evictedTags[s_evictedNext++ % TEX_EVICTED_RING] = s_textureContent[i];
     s_textureContent[i] = 0;
     C3D_TexDelete(&s_texture[i].texture);
@@ -487,6 +484,7 @@ static void drop_pending(void) {
 }
 
 void PbW2_PicaInvalidate(void) {
+    if (s_arenaBusy && !fence_pending()) return;
     /* A pending async frame may still be sampling resident textures;
      * fence it before any eviction (the playdoh lesson). */
     drop_pending();
@@ -692,10 +690,7 @@ static void set_alpha_ref(unsigned alphaRef) {
  * next frame's textures in the new mode. */
 static void tex_plus_switch(void) {
     bool on = __atomic_load_n(&s_texPlusWanted, __ATOMIC_ACQUIRE) != 0;
-    /* The last frame's commands may still sample textures even with no
-     * async frame pending (the frame-reuse path submits none), so
-     * fence before every slot is freed at once. */
-    if (!s_pending.active) fence_pending();
+    /* Begin has already fenced any readers. */
     PbW2_PicaInvalidate();
     s_texPlus = on;
     s_texSlots = on ? PICA_TEXTURE_SLOTS : PICA_TEXTURE_SLOTS_STOCK;
@@ -715,6 +710,13 @@ unsigned PbW2_PicaTextureSlots(void) {
 bool PbW2_PicaBegin(unsigned alphaRef) {
     if (!PbW2_PicaEnabled()) {
         s_refusal = PBW2_GPU_REFUSE_DISABLED;
+        return false;
+    }
+    /* GPU composition can still own the vertices and textures even
+     * without a CPU readback pending. Wait before the walk overwrites
+     * either, unless the idle or sync path fenced it already. */
+    if (s_pending.active || (s_arenaBusy && !fence_pending())) {
+        s_refusal = PBW2_GPU_REFUSE_FRAME_BEGIN;
         return false;
     }
     gp_ensure();
@@ -810,13 +812,13 @@ static GPU_TEXTURE_WRAP_PARAM wrap(unsigned repeat, unsigned mirror) {
 }
 
 static unsigned oldest_unreferenced(void) {
-    if (s_texPlus) {
-        return s_lruTail != TEX_NONE && s_texture[s_lruTail].frame != s_frame ? s_lruTail : PICA_TEXTURE_SLOTS;
-    }
-    unsigned oldest = PICA_TEXTURE_SLOTS;
-    for (unsigned i = 0; i < s_texSlots; ++i) {
-        if (s_texture[i].bytes && s_texture[i].frame != s_frame
-            && (oldest == PICA_TEXTURE_SLOTS || s_texture[i].frame < s_texture[oldest].frame)) oldest = i;
+    unsigned oldest = s_lruTail;
+    if (oldest == TEX_NONE || s_texture[oldest].frame == s_frame) return PICA_TEXTURE_SLOTS;
+    if (s_texPlus) return oldest;
+    /* Preserve stock's lowest-slot tie break within the oldest frame. */
+    for (unsigned i = s_lruPrev[oldest]; i != TEX_NONE && s_texture[i].frame == s_texture[oldest].frame;
+         i = s_lruPrev[i]) {
+        if (i < oldest) oldest = i;
     }
     return oldest;
 }
@@ -1031,21 +1033,10 @@ static bool texture_matches(unsigned slot, u32 tag, const PicaTextureKey *key) {
         && !memcmp(&s_texture[slot].key, key, sizeof *key);
 }
 
-static unsigned find_texture(u32 tag, const PicaTextureKey *key) {
-    if (s_texPlus) {
-        bool first = true;
-        for (unsigned slot = s_texBucket[tag >> TEX_BUCKET_SHIFT]; slot != TEX_NONE; slot = s_texChain[slot]) {
-            if (texture_matches(slot, tag, key)) {
-                if (!first) ++s_textureScanHits;
-                return slot;
-            }
-            first = false;
-        }
-        return PICA_TEXTURE_SLOTS;
-    }
+static unsigned find_texture(u32 tag, const PicaTextureKey *key, u32 contentTag) {
     u16 *hint = &s_textureHint[tag >> 24];
     if (texture_matches(*hint, tag, key)) return *hint;
-    for (unsigned i = 0; i < s_texSlots; ++i) {
+    for (unsigned i = s_texBucket[contentTag >> TEX_BUCKET_SHIFT]; i != TEX_NONE; i = s_texChain[i]) {
         if (texture_matches(i, tag, key)) {
             *hint = i;
             ++s_textureScanHits;
@@ -1062,22 +1053,22 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
      * stamps); off, it is the key exactly as given. */
     const PicaTextureKey key = s_texPlus ? content_key(&texture->key) : texture->key;
     u32 tag = key_tag(&key);
-    unsigned slot = find_texture(tag, &key);
+    const PicaTextureKey content = s_texPlus ? key : content_key(&texture->key);
+    const u32 contentTag = s_texPlus ? tag : key_tag(&content);
+    unsigned slot = find_texture(tag, &key, contentTag);
     if (slot < PICA_TEXTURE_SLOTS) {
         s_texture[slot].frame = s_frame;
-        if (s_texPlus && s_lruHead != slot) {
+        if (s_lruHead != slot) {
             lru_unlink(slot);
             lru_front(slot);
         }
         ++s_hits;
         return slot;
     }
-    const PicaTextureKey content = s_texPlus ? key : content_key(&texture->key);
-    const u32 contentTag = s_texPlus ? tag : key_tag(&content);
     ++s_missWindow;
     bool counted = false;
     if (!s_texPlus) {
-        for (unsigned i = 0; i < s_texSlots && !counted; ++i) {
+        for (unsigned i = s_texBucket[contentTag >> TEX_BUCKET_SHIFT]; i != TEX_NONE && !counted; i = s_texChain[i]) {
             if (s_textureContent[i] == contentTag && s_texture[i].bytes && same_content(&s_texture[i].key, &content)) {
                 ++s_missSameWindow;
                 counted = true;
@@ -1101,13 +1092,7 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
      * every remaining slot was pinned this frame, permanently thinning
      * the cache on each failure -- a ratchet that guaranteed harder
      * eviction work on every later zone entry. */
-    if (s_texPlus) {
-        slot = tex_free_slot();
-    } else {
-        slot = 0;
-        while (slot < s_texSlots && s_texture[slot].bytes) ++slot;
-        if (slot == s_texSlots) slot = PICA_TEXTURE_SLOTS;
-    }
+    slot = tex_free_slot();
     if (slot == PICA_TEXTURE_SLOTS) {
         slot = oldest_unreferenced();
         if (slot == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SLOTS);
@@ -1188,7 +1173,7 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     s_textureTag[slot] = tag;
     s_textureContent[slot] = contentTag;
     s_textureHint[tag >> 24] = slot;
-    if (s_texPlus) tex_index_add(slot, tag);
+    tex_index_add(slot, contentTag);
     s_texture[slot].frame = s_frame;
     s_texture[slot].bytes = bytes;
     /* A deferred texture's alpha is written by finish_uploads. */
@@ -1605,6 +1590,7 @@ const uint16_t *PbW2_PicaResolvedCentreRight(void) {
  * pair can split the shared batch table at the eye boundary. */
 static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
                      unsigned viewportWidth, unsigned height, unsigned first, unsigned last) {
+    s_arenaBusy = true;
     finish_uploads();
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, (unsigned)(0xffffff * clearDepth));
     C3D_FrameDrawOn(target);
@@ -1992,6 +1978,7 @@ static void gp_emit(void) {
 
 /* Game thread: the frame the queued set rode in has been fenced. */
 static void gp_fenced(void) {
+    s_arenaBusy = false;
     gc_fenced(); /* the GPU compositor's set rode in the same frame */
     if (s_gp.queued < 0) return;
     __atomic_store_n(&s_gp.set[s_gp.queued].state, GP_DONE, __ATOMIC_RELEASE);
