@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* 60 fps field: in-between 3D pictures (setting fps60, SYSTEM tab,
+/* 60 fps field: in-between 3D pictures (setting fps60, PERF tab,
  * default on). 60 fps battles (setting battle60) use them too: with
  * that on, a battle draws its 3D on every second tick
  * (source/battle60.c), the same 30-a-second cadence as the field, and
@@ -47,9 +47,9 @@
  *   therefore on screen one refresh (16.7 ms) later than without fps60.
  *
  * Where it applies: field frames composed on the GPU (gpu_compose =
- * DRAW, wide field, 3D slider down), only when the 3D picture changes
- * every 24 to 45 ms (30-tick content; 60-tick scenes and pauses are left
- * alone). Everything else is drawn exactly as before.
+ * DRAW, wide field, 3D slider down). Normally 24 to 45 ms between
+ * source frames. Stable slower movement can use the GPU-only path.
+ * Already smooth content, still images and long pauses stay untouched.
  *
  * Step down on sustained pressure, never a single loading spike. The
  * last twelve moving intervals decide when to stop. Six healthy ones
@@ -61,6 +61,7 @@
  * one refresh; triangles culled or clipped in this tick but visible in
  * between are missing for one refresh. */
 #include "fps60.h"
+#include "field_cadence.h"
 
 #include <math.h>
 #include <string.h>
@@ -128,12 +129,15 @@ static float s_ring[RING];
 static unsigned s_ringCount, s_ringPos;
 static bool s_resting;
 static unsigned s_steady;
+static FieldCadence s_fieldCadence;
+static bool s_shaderOnly;
 
 static struct {
     uint64_t windowStart, midTicks;
     unsigned newFrames, slow, drawn, dropped, noSet, rests, pairedVerts, totalVerts;
     double intervalSum;
     unsigned skipScene, skipGc, skipInterval, skipRest, skipPair;
+    unsigned extra, declined;
 } s_stats;
 static unsigned s_shown; /* present thread, atomic */
 
@@ -370,13 +374,31 @@ static void maybe_log(void) {
                  s_stats.skipScene, s_stats.skipGc, s_stats.skipInterval, s_stats.skipRest, s_stats.skipPair,
                  s_resting ? "resting" : "on", s_lastScene == SCENE_BATTLE ? "battle" : "field");
     }
+    if (s_stats.extra || s_stats.declined)
+        Log_Line("FPS60", "adaptive field: %u GPU halfway plans, %u declined", s_stats.extra, s_stats.declined);
     uint64_t start = now;
     memset(&s_stats, 0, sizeof s_stats);
     s_stats.windowStart = start;
 }
 
 bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width) {
-    s_prepared = false;
+    return PbW2_Fps60PrepareGpu(gc, scene, width, false);
+}
+
+bool PbW2_Fps60ShaderOnly(void) {
+    return s_prepared && s_shaderOnly;
+}
+
+void PbW2_Fps60ShaderDeclined(void) {
+    if (PbW2_Fps60ShaderOnly()) {
+        ++s_stats.declined;
+        s_prepared = false;
+        s_fieldCadence = (FieldCadence){0};
+    }
+}
+
+bool PbW2_Fps60PrepareGpu(bool gc, int scene, unsigned width, bool shader) {
+    s_prepared = s_shaderOnly = false;
     uint64_t now = FPS60_TICK();
     float ms = s_lastNew ? (float)((double)(now - s_lastNew) / TICKS_PER_MS) : 0.0f;
     s_lastNew = now;
@@ -384,8 +406,10 @@ bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width) {
     s_reusedSince = 0;
     int mode = __atomic_load_n(&s_mode, __ATOMIC_RELAXED);
     s_seenScene = scene;
+    bool eligible = shader && gc && (mode & MODE_FIELD) && scene == SCENE_FIELD &&
+                    s_lastScene == SCENE_FIELD && !reusedSince && s_prevValid && width == 320;
+    bool adaptive = FieldCadence_Admit(&s_fieldCadence, eligible, ms);
     if (!mode) return false;
-    bool cadence = ms >= 24.0f && ms <= 45.0f;
     bool on = (scene == SCENE_FIELD && (mode & MODE_FIELD)) || (scene == SCENE_BATTLE && (mode & MODE_BATTLE));
     if (!on) {
         ++s_stats.skipScene;
@@ -400,6 +424,7 @@ bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width) {
         s_prevValid = false;
         ms = 0.0f;
     }
+    bool cadence = ms >= 24.0f && ms <= 45.0f;
     /* A gap after reused (unchanged) frames is the scene standing still,
      * not the field running slow. */
     if (ms > 0.0f && (!reusedSince || cadence)) { /* Count only moving intervals. */
@@ -416,19 +441,22 @@ bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width) {
         ++s_stats.skipGc;
         return false;
     }
-    if (!cadence) {
+    bool extra = adaptive && (!cadence || s_resting);
+    if (!cadence && !extra) {
         ++s_stats.skipInterval;
         return false;
     }
-    if (s_resting) {
+    if (s_resting && !extra) {
         ++s_stats.skipRest;
         return false;
     }
-    if (!s_prevValid || !s_cur->count || s_cur->overflow || pair_runs() < 50 || !s_haveCam) {
+    if (!s_prevValid || !s_cur->count || s_cur->overflow || pair_runs() < (extra ? 90u : 50u) || !s_haveCam) {
+        if (extra) s_fieldCadence = (FieldCadence){0};
         ++s_stats.skipPair;
         return false;
     }
     s_width = width;
+    s_shaderOnly = extra;
     s_prepared = true;
     return true;
 }
@@ -508,6 +536,7 @@ void PbW2_Fps60MidBegin(void) {
 
 void PbW2_Fps60MidEnd(bool drawn) {
     if (drawn) {
+        if (s_shaderOnly) ++s_stats.extra;
         ++s_stats.drawn;
         s_stats.midTicks += FPS60_TICK() - s_midStart;
     } else {
@@ -532,6 +561,7 @@ void PbW2_Fps60EndFrame(bool gpu, bool reused) {
             : s_seenScene == SCENE_BATTLE ? (mode & MODE_BATTLE) != 0
             : s_seenScene < 0             ? mode != 0
                                           : false;
+    if (!s_rec || reused || !complete) s_fieldCadence = (FieldCadence){0};
     if (!s_rec) {
         s_resting = false;
         ring_reset();
@@ -543,6 +573,7 @@ void PbW2_Fps60Reset(void) {
     s_tables[0].count = s_tables[1].count = 0;
     s_tables[0].overflow = s_tables[1].overflow = false;
     s_prevValid = s_prepared = false;
+    s_fieldCadence = (FieldCadence){0};
     s_lastNew = 0;
     s_reusedSince = 0;
     s_resting = false;
@@ -550,6 +581,7 @@ void PbW2_Fps60Reset(void) {
 }
 
 void PbW2_Fps60NoteNoSet(void) {
+    s_fieldCadence = (FieldCadence){0};
     ++s_stats.noSet;
 }
 

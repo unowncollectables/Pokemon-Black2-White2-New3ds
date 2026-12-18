@@ -154,6 +154,40 @@ int main(void) {
             PbW2_Fps60EndFrame(true, false);
         }
     }
+    /* Repeated three-refresh intervals can use GPU-only field poses.
+     * Pauses, reused pictures, stereo and failed plans must disarm them. */
+    PbW2_Fps60Reset();
+    for (int f = 0; f < 120; ++f) {
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        bool shader = f != 24;
+        bool gc = f != 40;
+        bool reused = f == 56;
+        double ms = f == 72 ? 75.0 : f == 92 ? 16.7 : f >= 108 ? 33.4 : 50.0;
+        s_tick += (uint64_t)(ms * 268111.856);
+        bool ok = PbW2_Fps60PrepareGpu(gc, 1, 320, shader);
+        bool extra = PbW2_Fps60ShaderOnly();
+        if (f == 12) {
+            if (!extra) ++fails;
+            PbW2_Fps60ShaderDeclined();
+            if (PbW2_Fps60ShaderOnly()) ++fails;
+        }
+        if (f == 84) PbW2_Fps60NoteNoSet();
+        if ((f < 6 && ok) || (ok && ms == 50.0 && !extra) ||
+            ((f == 13 || f == 24 || f == 25 || f == 40 || f == 41 || f == 57 ||
+              f == 72 || f == 73 || f == 85 || f == 92 || f == 93) && ok) ||
+            ((f == 10 || f == 20 || f == 34 || f == 51 || f == 67 || f == 82 || f == 103) && !extra) ||
+            (f >= 114 && (!ok || extra))) {
+            printf("FAIL adaptive frame %d\\n",f);
+            ++fails;
+        }
+        PbW2_Fps60EndFrame(true, reused);
+    }
+    for (int f = 0; f < 20; ++f) {
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        s_tick += (uint64_t)((f == 13 ? 50.0 : 33.4) * 268111.856);
+        if (PbW2_Fps60PrepareGpu(true, 1, 320, true) && f == 13) ++fails;
+        PbW2_Fps60EndFrame(true, false);
+    }
     /* two copies of one mesh drawn in the other order next tick: each
      * pairs with its own copy (the one that moved least) */
     {

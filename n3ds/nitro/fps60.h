@@ -35,6 +35,11 @@ uint16_t PbW2_Fps60Run(const void *clipFx, uint32_t viewport, const int16_t xyz[
  * with the previous frame's and returns true when the in-between
  * picture is drawn. */
 bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width);
+/* The adaptive field path requires the GPU matrix shader. If its
+ * preflight fails, draw the real picture alone. */
+bool PbW2_Fps60PrepareGpu(bool gc, int scene, unsigned width, bool shader);
+bool PbW2_Fps60ShaderOnly(void);
+void PbW2_Fps60ShaderDeclined(void);
 
 /* The in-between position of one screen-space vertex of the frame just
  * prepared: v = {x, y, z, 1/w, s, t, r, g, b} as the rasterizer keeps
