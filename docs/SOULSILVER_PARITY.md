@@ -48,14 +48,14 @@ configuration for the comparison.
 ### Repeatable math and persistence checks
 
 From the repository root in a POSIX shell with a C compiler, run the following.
-These tests need no game data. The five programs also passed as ARM binaries
+These tests need no game data. These programs also passed as ARM binaries
 in CPU emulation. They do not exercise the PICA GPU, physical displays, audio
 or SD writes.
 
 ```sh
 set -e
 out=$(mktemp -d)
-for test in catch_odds hunt_record field_depth gc_bottom_alpha
+for test in catch_odds hunt_record field_depth gc_bottom_alpha config_batch
 do
     cc -O2 -In3ds/source -In3ds/nitro "n3ds/tests/$test.c" -lm -o "$out/$test"
     "$out/$test"
@@ -84,6 +84,20 @@ Test switching, rain and burn, immunities, status moves and a move with
 zero PP. The page must be absent in doubles. The ARM regression in
 n3ds/tests/damage_notes.c links the game's base damage and type chart
 against simulated battlers.
+
+## Settings performance
+
+All built-in integer settings have permanent cache entries after boot.
+Changing several settings and closing the menu performs one config.txt
+replacement. Changing nothing performs none. During staging, reads see
+the committed values. A failed batch leaves them unchanged. A .prev
+copy covers the gap between FAT renames. A partial .next file is ignored
+at startup. The old .tmp format is considered only if both copies are absent.
+
+The in-memory config_batch test covers collisions, distinct caller fallbacks,
+batch write counts, first boot, failed writes, failed renames and recovery.
+Check the same settings after relaunch on an SD card, including toggling
+both hunt history and overworld encounters in a single visit.
 
 ## Hardware comparison
 

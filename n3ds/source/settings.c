@@ -579,6 +579,7 @@ void Settings_Init(const char *dir) {
     snprintf(s_loggerPath, sizeof s_loggerPath, "%s/logger.cfg", dir);
     snprintf(s_oldPath, sizeof s_oldPath, "%s/display.cfg", dir);
     PbW2_ConfigInit(s_cfgPath);
+    PbW2_ConfigBegin();
     /* stereo_2d seed: SoulSilver ships its mode 4 (FOE DEEPER) in
      * kCfgDefaults even though its menu labels 3 as the gentle
      * default; B2W2 seeds the same effective value (2 here) the
@@ -609,9 +610,10 @@ void Settings_Init(const char *dir) {
         if (loaded) {
             for (unsigned i = 0; i < ROWS; ++i)
                 PbW2_ConfigSetBool(s_options[i].key, (old & s_options[i].flag) != 0);
-            Log_Line("CFG", "migrated display.cfg (%02lx) to config.txt", (unsigned long)old);
+            Log_Line("CFG", "staged display.cfg migration (%02lx)", (unsigned long)old);
         }
     }
+    PbW2_ConfigCommit();
     derive_display();
     Log_Line("CFG", "display flags loaded: %02lx", (unsigned long)s_display);
     apply_display();
@@ -650,8 +652,10 @@ static void cycle_scale(void) {
     static const char *const names[3] = { "1:1", "fit", "top fit" };
     unsigned state = (s_display & DISPLAY_LCD_FIT) ? 1 : (s_display & DISPLAY_TOP_FIT) ? 2 : 0;
     state = (state + 1) % 3;
+    PbW2_ConfigBegin();
     PbW2_ConfigSetBool("lcd_fit", state == 1);
     PbW2_ConfigSetBool("top_fit", state == 2);
+    if (!PbW2_ConfigCommit()) return;
     derive_display();
     apply_display();
     Log_Line("CFG", "scale cycle -> %s", names[state]);
@@ -675,7 +679,8 @@ static void open_menu(void) {
  * the applied state back out of the store: stored == applied by
  * construction, checked and logged (REQ-4 caution). */
 static void commit_stage(void) {
-    bool exportArmed = false;
+    bool exportArmed = false, changeFps = false;
+    PbW2_ConfigBegin();
     for (unsigned t = 0; t < TAB_COUNT; ++t) {
         unsigned n;
         const RowDef *rows = tab_def(t, &n);
@@ -697,12 +702,15 @@ static void commit_stage(void) {
                 PbW2_ConfigSetInt(row->key, s_stage[t][i]);
             }
             Log_Line("CFG", "%s -> %s", row->label, row->labels[s_stage[t][i]]);
-            if (row->key && strcmp(row->key, "fps_counter") == 0) s_fpsOverride = -1;
+            if (row->key && strcmp(row->key, "fps_counter") == 0) changeFps = true;
         }
     }
-    derive_display();
-    apply_display();
-    Log_Line("CFG", "settings applied on close: display flags %02lx", (unsigned long)s_display);
+    if (PbW2_ConfigCommit()) {
+        if (changeFps) s_fpsOverride = -1;
+        derive_display();
+        apply_display();
+        Log_Line("CFG", "settings applied on close: display flags %02lx", (unsigned long)s_display);
+    }
     if (exportArmed) {
         /* Export save: hand the request to the IO worker; the
          * settings screen does no file IO itself. */
