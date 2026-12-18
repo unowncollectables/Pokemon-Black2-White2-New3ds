@@ -24,6 +24,7 @@
 #ifdef PBW2_N3DS
 #include "log.h"
 void PbW2_SampleCatchNotes(BtlServerFlow *flow);
+void PbW2_SampleDamageNotes(BtlServerFlow *flow);
 #endif
 
 // The steps of BattleServer_ProcStart: send the setup, run the battle's start, then send its first commands and wait
@@ -248,6 +249,7 @@ BOOL BattleServer_ProcSelectAction(BtlServer *server, int *seq) {
     case BTL_SERVER_ACTION_SEQ_SELECT_ACTION:
 #ifdef PBW2_N3DS
         PbW2_SampleCatchNotes(server->flow);
+        PbW2_SampleDamageNotes(server->flow);
 #endif
         BattleServer_BroadcastCmd(server, BTL_ACMD_SELECT_ACTION);
         (*seq)++;

@@ -70,6 +70,21 @@ would draw random values, then compared the resulting odds to the notebook.
 All comparisons matched. The fixture used simulated battle data. Verify the
 live turn, HP, status and party selection on a console.
 
+## Damage estimates
+
+Enable BATTLE > Battle notebook and Damage estimates before an offline
+single battle. At SELECT_ACTION the server reads the two active slots,
+including live move order, PP and effective stats. The page uses move slots
+1–4. Each value is an estimate per successful non-critical hit. Special
+damage rules can suppress a range. Items, screens, most abilities and
+conditional bonuses are outside the estimate. No AI simulation, event
+dispatch or battle RNG is used for this page.
+
+Test switching, rain and burn, immunities, status moves and a move with
+zero PP. The page must be absent in doubles. The ARM regression in
+n3ds/tests/damage_notes.c links the game's base damage and type chart
+against simulated battlers.
+
 ## Hardware comparison
 
 Repeat the same walk, doorway, text box, battle menu and attack with one option changed.

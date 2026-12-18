@@ -207,6 +207,8 @@ static const RowDef s_battleRows[] = {
     { "Battle Y info", "catch_overlay", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Press Y in a wild battle for a read-only info overlay (species, level, hunt counts). Enable Battle notebook for extra pages." },
     { "Battle notebook", "battle_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
       "With Battle Y info on, use Left and Right for teams, types, IVs, EVs and single wild catch odds. Next offline battle." },
+    { "Damage estimates", "damage_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
+      "Adds per-hit damage ranges to Battle notebook in singles. Uses the active pair at turn start. Ignores items, screens and most abilities." },
     { "Hunt counter", "hunt_counter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Count wild encounters, shinies and soft resets in hunt.txt in the game SD directory. Never writes the save. Off = no file I/O." },
     { "Hunt history", "hunt_history", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
       "On the ZR hunt page use Left and Right to review other recorded species. A returns to the current hunt." },

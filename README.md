@@ -167,6 +167,7 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | --- | --- | --- |
 | Battle Y info | On | Y in a wild battle shows species, level and hunt counts. |
 | Battle notebook | Off | With Battle Y info enabled, open Y in the next offline wild or trainer battle. Left and Right change pages. Up and Down select a Pokémon. B closes the notebook. |
+| Damage estimates | Off | With Battle notebook enabled, compare the active pair's per-hit ranges by move slot in offline singles. |
 | Hunt counter | On | Counts encounters, shinies and soft resets in `hunt.txt`. |
 | Hunt history | Off | On the ZR page, Left and Right browse recorded species. A returns to your current target and B closes the page. |
 | Hunt page (ZR) | On | ZR in the overworld shows the hunt's counts. |
@@ -262,7 +263,11 @@ L+R+X+Y screenshot, L+R+START+SELECT soft reset.
   In a single wild battle, the catch page compares ten balls at action
   selection. It includes critical captures, current HP, status and turn
   bonuses. It shows the odds per throw regardless of bag contents.
-  Damage estimates are still pending.
+  The optional damage page uses the active pair at action selection.
+  It shows non-critical HP ranges for ordinary attacks in move order.
+  Stat stages, type, same-type bonus, burn and sun or rain are included.
+  It omits items, screens, most abilities and situational move bonuses.
+  “Special rules” means the normal calculation is unsuitable.
 
 ## Reporting a bug
 

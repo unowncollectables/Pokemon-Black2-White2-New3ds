@@ -31,6 +31,20 @@ void PbW2_BattleNotesPublish(const BattleNotes *notes) {
     LightLock_Unlock(&s_notesLock);
 }
 
+int PbW2_DamageNotesEnabled(void) {
+    if (!PbW2_ConfigGetBool("damage_notes", false) || !PbW2_BattleNotesEnabled()) return 0;
+    LightLock_Lock(&s_notesLock);
+    int enabled = s_published.foeCount && s_published.playerCount;
+    LightLock_Unlock(&s_notesLock);
+    return enabled;
+}
+
+void PbW2_DamageNotesPublish(const DamageNotes *damage) {
+    LightLock_Lock(&s_notesLock);
+    s_published.damage = *damage;
+    LightLock_Unlock(&s_notesLock);
+}
+
 int PbW2_CatchNotesEnabled(void) {
     if (!PbW2_BattleNotesEnabled()) return 0;
     LightLock_Lock(&s_notesLock);
@@ -52,6 +66,7 @@ static void open_book(void) {
     LightLock_Lock(&s_notesLock);
     s_book = s_published;
     LightLock_Unlock(&s_notesLock);
+    if (!PbW2_ConfigGetBool("damage_notes", false)) s_book.damage.turn = 0;
     if (!s_book.wild && s_book.foeCount) s_tab = 1;
 }
 
@@ -137,15 +152,27 @@ int Companion_Handle(uint32_t down, uint32_t held) {
         }
     }
     if (s_page == PAGE_BATTLE && s_book.foeCount) {
-        if (s_book.wild && s_book.foeCount == 1) {
-            LightLock_Lock(&s_notesLock);
-            if (s_published.foeCount && s_published.odds.turn) s_book.odds = s_published.odds;
-            LightLock_Unlock(&s_notesLock);
+        LightLock_Lock(&s_notesLock);
+        if (s_published.foeCount) {
+            s_book.odds = s_published.odds;
+            s_book.damage = s_published.damage;
         }
+        LightLock_Unlock(&s_notesLock);
+        if (!PbW2_ConfigGetBool("damage_notes", false)) s_book.damage.turn = 0;
         unsigned first = s_book.wild ? 0 : 1;
-        unsigned last = s_book.odds.turn ? 4 : s_book.playerCount ? 3 : 2;
-        if (down & (KEY_DRIGHT | KEY_R)) s_tab = s_tab == last ? first : s_tab + 1;
-        if (down & (KEY_DLEFT | KEY_L)) s_tab = s_tab == first ? last : s_tab - 1;
+        unsigned last = s_book.damage.turn ? 5 : s_book.odds.turn ? 4 : s_book.playerCount ? 3 : 2;
+        if (s_tab > last) s_tab = first;
+        if (down & (KEY_DRIGHT | KEY_R)) {
+            s_tab = s_tab == last ? first : s_tab + 1;
+            if (s_tab == 4 && !s_book.odds.turn) ++s_tab;
+        } else if (down & (KEY_DLEFT | KEY_L)) {
+            s_tab = s_tab == first ? last : s_tab - 1;
+            if (s_tab == 4 && !s_book.odds.turn) --s_tab;
+        }
+        if (s_tab >= 4) {
+            if (down & KEY_B) s_page = PAGE_NONE;
+            return 1;
+        }
         unsigned *slot = s_tab == 3 ? &s_player : &s_foe;
         unsigned count = s_tab == 3 ? s_book.playerCount : s_book.foeCount;
         if (down & KEY_DUP) *slot = (*slot + count - 1) % count;
@@ -211,7 +238,7 @@ static const char *const kTypes[] = {
 };
 
 static void draw_book(void) {
-    static const char *const titles[] = {"HUNT", "OPPONENTS", "TYPE CHART", "YOUR PARTY", "CATCH ODDS"};
+    static const char *const titles[] = {"HUNT", "OPPONENTS", "TYPE CHART", "YOUR PARTY", "CATCH ODDS", "DAMAGE EST."};
     static const char *const balls[NOTE_BALL_COUNT] = {
         "Poke", "Great", "Ultra", "Quick", "Timer", "Dusk", "Repeat", "Net", "Dive", "Nest"
     };
@@ -229,8 +256,12 @@ static void draw_book(void) {
         hunt_box(fb, 12, 46, 376, 180, 0x10e5);
         hunt_box(fb, 12, 46, 376, 23, 0x1b4d);
         draw_text(fb, 240, 22, 54, titles[s_tab], 0xffff);
-        snprintf(line, sizeof line, "%s  Lv %u   %u/%u", mon->name, mon->level,
-                 (own ? s_player : s_foe) + 1, own ? s_book.playerCount : s_book.foeCount);
+        if (s_tab == 5)
+            snprintf(line, sizeof line, "#%03u vs #%03u   Turn %u", s_book.damage.attacker,
+                     s_book.damage.target, s_book.damage.turn);
+        else
+            snprintf(line, sizeof line, "%s  Lv %u   %u/%u", mon->name, mon->level,
+                     (own ? s_player : s_foe) + 1, own ? s_book.playerCount : s_book.foeCount);
         draw_text(fb, 240, 165, 54, line, 0xffff);
         if (s_tab == 1) {
             unsigned start = (s_foe / 6) * 6;
@@ -256,6 +287,26 @@ static void draw_book(void) {
                           effect > 3 ? 0x7ff5 : effect < 3 ? 0xff4b : 0xbefb);
             }
             draw_text(fb, 240, 23, 189, "Base types only. No abilities or effects.", 0x9e37);
+        } else if (s_tab == 5) {
+            const DamageNotes *damage = &s_book.damage;
+            snprintf(line, sizeof line, "Move slot   PP   Power    Foe HP %u", damage->hp);
+            draw_text(fb, 240, 23, 76, line, 0x9e37);
+            for (unsigned i = 0; i < 4; ++i) {
+                const DamageMove *row = &damage->moves[i];
+                unsigned y = 94 + i * 20;
+                if (row->kind == NOTE_EMPTY) continue;
+                const char *type = row->type < 17 ? kTypes[row->type] : "?";
+                snprintf(line, sizeof line, "%u %-8s  %2u", i + 1, type, row->pp);
+                draw_text(fb, 240, 23, y, line, row->pp ? 0xffff : 0x9e37);
+                if (row->kind == NOTE_DAMAGE) {
+                    snprintf(line, sizeof line, "%3u      %u-%u HP", row->power, row->low, row->high);
+                    draw_text(fb, 240, 161, y, line, row->pp ? 0x7ff5 : 0x9e37);
+                } else {
+                    draw_text(fb, 240, 161, y, row->kind == NOTE_STATUS ? "Status" : "Special rules", 0x9e37);
+                }
+            }
+            draw_text(fb, 240, 23, 175, "Per hit, no crit. Items, screens and", 0x9e37);
+            draw_text(fb, 240, 23, 188, "most abilities excluded.", 0x9e37);
         } else if (s_tab == 4) {
             const CatchNotes *odds = &s_book.odds;
             snprintf(line, sizeof line, "Turn %u    HP %u/%u    Per throw", odds->turn, odds->hp, odds->maxHP);
@@ -284,7 +335,8 @@ static void draw_book(void) {
             draw_text(fb, 240, 23, 189, line, 0x9e37);
         }
         hunt_box(fb, 20, 203, 360, 1, 0x32ac);
-        draw_text(fb, 240, 23, 211, "< > Page    Up/Down Select    B Close", 0xbefb);
+        draw_text(fb, 240, 23, 211, s_tab >= 4 ? "< > Page                      B Close" :
+                  "< > Page    Up/Down Select    B Close", 0xbefb);
     }
 }
 

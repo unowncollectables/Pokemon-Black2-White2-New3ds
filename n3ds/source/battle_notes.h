@@ -16,7 +16,19 @@ typedef struct {
     uint16_t tenths[NOTE_BALL_COUNT];
 } CatchNotes;
 
+enum { NOTE_EMPTY, NOTE_STATUS, NOTE_SPECIAL_CASE, NOTE_DAMAGE };
 typedef struct {
+    uint8_t kind, type, pp, power;
+    uint16_t low, high;
+} DamageMove;
+
+typedef struct {
+    unsigned turn, hp, attacker, target;
+    DamageMove moves[4];
+} DamageNotes;
+
+typedef struct {
+    DamageNotes damage;
     CatchNotes odds;
     unsigned playerCount, foeCount;
     int wild;
@@ -24,6 +36,8 @@ typedef struct {
 } BattleNotes;
 
 int PbW2_BattleNotesEnabled(void);
+int PbW2_DamageNotesEnabled(void);
+void PbW2_DamageNotesPublish(const DamageNotes *damage);
 int PbW2_CatchNotesEnabled(void);
 void PbW2_CatchNotesPublish(const CatchNotes *odds);
 void PbW2_BattleNotesPublish(const BattleNotes *notes);

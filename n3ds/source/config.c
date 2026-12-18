@@ -84,6 +84,7 @@ static const struct {
     { "hunt_history", 0 },
     { "catch_overlay", 1 },
     { "battle_notes", 0 },
+    { "damage_notes", 0 },
     { "net_check", 1 },
     { "cgear_radio", 1 },
     { "stereo_parallax", 1 },
