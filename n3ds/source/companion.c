@@ -31,6 +31,20 @@ void PbW2_BattleNotesPublish(const BattleNotes *notes) {
     LightLock_Unlock(&s_notesLock);
 }
 
+int PbW2_CatchNotesEnabled(void) {
+    if (!PbW2_BattleNotesEnabled()) return 0;
+    LightLock_Lock(&s_notesLock);
+    int enabled = s_published.wild && s_published.foeCount == 1 && s_published.playerCount;
+    LightLock_Unlock(&s_notesLock);
+    return enabled;
+}
+
+void PbW2_CatchNotesPublish(const CatchNotes *odds) {
+    LightLock_Lock(&s_notesLock);
+    s_published.odds = *odds;
+    LightLock_Unlock(&s_notesLock);
+}
+
 static void open_book(void) {
     s_tab = s_foe = s_player = 0;
     s_book.playerCount = s_book.foeCount = 0;
@@ -123,8 +137,13 @@ int Companion_Handle(uint32_t down, uint32_t held) {
         }
     }
     if (s_page == PAGE_BATTLE && s_book.foeCount) {
+        if (s_book.wild && s_book.foeCount == 1) {
+            LightLock_Lock(&s_notesLock);
+            if (s_published.foeCount && s_published.odds.turn) s_book.odds = s_published.odds;
+            LightLock_Unlock(&s_notesLock);
+        }
         unsigned first = s_book.wild ? 0 : 1;
-        unsigned last = s_book.playerCount ? 3 : 2;
+        unsigned last = s_book.odds.turn ? 4 : s_book.playerCount ? 3 : 2;
         if (down & (KEY_DRIGHT | KEY_R)) s_tab = s_tab == last ? first : s_tab + 1;
         if (down & (KEY_DLEFT | KEY_L)) s_tab = s_tab == first ? last : s_tab - 1;
         unsigned *slot = s_tab == 3 ? &s_player : &s_foe;
@@ -192,7 +211,10 @@ static const char *const kTypes[] = {
 };
 
 static void draw_book(void) {
-    static const char *const titles[] = {"HUNT", "OPPONENTS", "TYPE CHART", "YOUR PARTY"};
+    static const char *const titles[] = {"HUNT", "OPPONENTS", "TYPE CHART", "YOUR PARTY", "CATCH ODDS"};
+    static const char *const balls[NOTE_BALL_COUNT] = {
+        "Poke", "Great", "Ultra", "Quick", "Timer", "Dusk", "Repeat", "Net", "Dive", "Nest"
+    };
     static const char *const mult[] = {"0", "1/4", "1/2", "1x", "2x", "4x"};
     static const char *const stats[] = {"HP", "Attack", "Defense", "Speed", "Sp. Atk", "Sp. Def"};
     const BattleNoteMon *foe = &s_book.foe[s_foe];
@@ -234,6 +256,20 @@ static void draw_book(void) {
                           effect > 3 ? 0x7ff5 : effect < 3 ? 0xff4b : 0xbefb);
             }
             draw_text(fb, 240, 23, 189, "Base types only. No abilities or effects.", 0x9e37);
+        } else if (s_tab == 4) {
+            const CatchNotes *odds = &s_book.odds;
+            snprintf(line, sizeof line, "Turn %u    HP %u/%u    Per throw", odds->turn, odds->hp, odds->maxHP);
+            draw_text(fb, 240, 23, 76, line, 0x9e37);
+            unsigned best = 0;
+            for (unsigned i = 0; i < NOTE_BALL_COUNT; ++i)
+                if (odds->tenths[i] > best) best = odds->tenths[i];
+            for (unsigned i = 0; i < NOTE_BALL_COUNT; ++i) {
+                unsigned x = 23 + 184 * (i / 5), y = 94 + 18 * (i % 5);
+                unsigned chance = odds->tenths[i];
+                snprintf(line, sizeof line, "%-6s Ball  %3u.%u%%", balls[i], chance / 10, chance % 10);
+                draw_text(fb, 240, x, y, line, chance == best ? 0x7ff5 : 0xffff);
+            }
+            draw_text(fb, 240, 23, 189, "At turn start. Includes critical catches.", 0x9e37);
         } else {
             unsigned sum = 0;
             for (int i = 0; i < 6; ++i) {
@@ -296,7 +332,8 @@ void Companion_Draw(void) {
         lines[n++] = l0;
         lines[n++] = l1;
         if (l2[0]) lines[n++] = l2;
-        if (s_book.foeCount) lines[n++] = "< > Teams, types and IVs";
+        if (s_book.foeCount)
+            lines[n++] = s_book.odds.turn ? "< > Teams, types, IVs and catch odds" : "< > Teams, types and IVs";
         if (sp && PbW2_ConfigGetBool("hunt_stats", true) && PbW2_ConfigGetInt("zlzr_mode", 0) == 0)
             lines[n++] = "ZR  Hunt page";
     }

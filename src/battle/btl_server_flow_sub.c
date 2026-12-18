@@ -921,6 +921,60 @@ static BOOL ThrowBall(BtlServerFlow *flow, BattleMon *mon, u16 item) {
     return FALSE;
 }
 
+#ifdef PBW2_N3DS
+#include "battle_notes.h"
+#include "catch_odds.h"
+
+/* Snapshot on the game thread at action selection. Mirror CheckBallCapture
+ * up to the random checks. Neither it nor CheckCriticalCapture is safe to
+ * call for a preview since both consume the live battle RNG. */
+void PbW2_SampleCatchNotes(BtlServerFlow *flow) {
+    static const u16 balls[NOTE_BALL_COUNT] = {
+        ITEM_POKE_BALL, ITEM_GREAT_BALL, ITEM_ULTRA_BALL, ITEM_QUICK_BALL, ITEM_TIMER_BALL,
+        ITEM_DUSK_BALL, ITEM_REPEAT_BALL, ITEM_NET_BALL, ITEM_DIVE_BALL, ITEM_NEST_BALL
+    };
+    if (!PbW2_CatchNotesEnabled() || !flow || !flow->mainModule || !flow->pokeCon ||
+        BtlSetup_GetBattleType(flow->mainModule) != BTL_TYPE_WILD ||
+        !flow->mainModule->setup->pokedex) return;
+    BattleMon *target = PokeCon_GetClientPartyMon(flow->pokeCon, 1, 0);
+    BattleMon *user = PokeCon_GetClientPartyMon(flow->pokeCon, 0, 0);
+    if (!target || !user || IsFainted(target)) return;
+    CatchNotes odds = {0};
+    odds.hp = GetBattleMonStat(target, BATTLEMON_HP);
+    odds.maxHP = GetBattleMonStat(target, BATTLEMON_MAX_HP);
+    if (!odds.hp || odds.hp > odds.maxHP) return;
+    odds.turn = flow->turnCount + 1;
+    fx32 base = FX32_CONST(odds.maxHP * 3 - odds.hp * 2);
+    if (BtlSetup_IsBattleType(flow->mainModule, BTL_SETUP_FLAG_DARK_GRASS))
+        base = FX_MUL(base, GetDarkGrassCaptureMod(flow));
+    base *= (u16)PML_PersonalGetParamSingle(GetBattleMonSpecies(target),
+                                            GetBattleMonStat(target, BATTLEMON_FORM), PERSONAL_CATCH_RATE);
+    u32 count = GetDexCaughtCount(flow->mainModule);
+    fx32 bonus = count > 600 ? FX32_CONST(2.5) : count > 450 ? FX32_CONST(2) :
+                 count > 300 ? FX32_CONST(1.5) : count > 150 ? FX32_ONE :
+                 count > 30 ? FX32_CONST(0.5) : 0;
+    u32 status = GetBattleMonStatus(target);
+    for (unsigned i = 0; i < NOTE_BALL_COUNT; ++i) {
+        fx32 mod = GetBallCaptureMod(flow, user, target, balls[i]);
+        fx32 rate = (u32)FX_MUL(base, mod) / (3 * odds.maxHP);
+        if (status == CONDITION_SLEEP || status == CONDITION_FREEZE)
+            rate = FX_MUL(rate, FX32_CONST(2.5));
+        else if (status == CONDITION_PARALYSIS || status == CONDITION_BURN || status == CONDITION_POISON)
+            rate = FX_MUL(rate, FX32_CONST(1.5));
+        fx32 value = PassPower_ApplyCapture(rate);
+        if (value <= 0) continue;
+        if (value >= FX32_CONST(255)) {
+            odds.tenths[i] = 1000;
+            continue;
+        }
+        unsigned critical = (FX_MUL(value, bonus) / 6) >> FX32_SHIFT;
+        unsigned shake = FX_Div(FX32_CONST(65536), FX_Sqrt(FX_Sqrt(FX_Div(FX32_CONST(255), value)))) >> FX32_SHIFT;
+        odds.tenths[i] = PbW2_CatchTenths(shake, critical);
+    }
+    PbW2_CatchNotesPublish(&odds);
+}
+#endif
+
 // Whether a ball catches its target, with how many times it shakes and whether it was a critical capture
 static BOOL CheckBallCapture(BtlServerFlow *flow, BattleMon *mon, BattleMon *target, u16 item, u8 *shakes,
                              u8 *critical) {

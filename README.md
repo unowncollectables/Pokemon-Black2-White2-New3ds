@@ -259,7 +259,10 @@ L+R+X+Y screenshot, L+R+START+SELECT soft reset.
 - The optional Battle notebook shows the opposing lineup, base type matchups
   and your party's IVs and EVs at battle entry. It excludes recorded, link
   and facility battles. Type matchups omit abilities, items and field effects.
-  Catch odds and damage pages are still pending.
+  In a single wild battle, the catch page compares ten balls at action
+  selection. It includes critical captures, current HP, status and turn
+  bonuses. It shows the odds per throw regardless of bag contents.
+  Damage estimates are still pending.
 
 ## Reporting a bug
 

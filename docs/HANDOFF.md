@@ -31,6 +31,18 @@ double and two-trainer battles, a party with eggs, the exit from battle with
 Y open and the 3D slider. Verify that the notebook stays unavailable for
 recordings, link play and facilities.
 
+### Catch page
+
+In single wild battles the server takes a fresh snapshot just before
+SELECT_ACTION. The preview mirrors CheckBallCapture, reuses the actual
+ball and dark grass modifiers and applies Pass Powers. The estimate mixes
+the one-shake and three-shake probabilities without calling BattleRandom.
+It assumes the throw is allowed. The page opens once a snapshot exists.
+Check Quick on turn one, Timer later, Repeat on a caught species and
+low HP with sleep. Compare the same fight with the notebook off.
+The host test in n3ds/tests/catch_odds.c checks the final probability
+calculation separately from the server snapshot.
+
 ## Settings navigation
 
 AUDIO holds sound options. PERF holds frame pacing, 60 fps, prefetch,
