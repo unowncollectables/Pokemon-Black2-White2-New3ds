@@ -4,6 +4,16 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## Settings navigation
+
+AUDIO holds sound options. PERF holds frame pacing, 60 fps, prefetch,
+worker and renderer options. Older log messages may still say SYSTEM.
+Export, wireless, battery and the existing reset setting remain in SYSTEM.
+Keys, defaults and apply-on-close are unchanged. ZL and ZR move seven
+rows, Y restores the current row's value at menu open, and tapping the
+rail scrolls without changing a value. A tab keeps its place during the
+current visit. Check all controls with native text on and off.
+
 ## Hunt history and persistence
 
 BATTLE > Hunt history (off) adds a read-only species browser to the
@@ -24,7 +34,7 @@ eyes, the FPS counter and the ZR remap. No cartridge save code is involved.
 
 ## Bottom menu blends (SoulSilver parity branch)
 
-SYSTEM > Bottom menu blends (`gpu_b_alpha`, off) allows one shown first-target
+PERF > Bottom menu blends (`gpu_b_alpha`, off) allows one shown first-target
 BG among BG1–3 on the GPU bottom path. Each output set used for a blend gets
 one lazy 150 KiB snapshot. Bits in the two RGB5A1 transfers mark the first
 and second targets. The present thread applies the same five-bit arithmetic
@@ -40,7 +50,7 @@ Hardware transfer ordering, alpha tags and timing still need a console test.
 
 ## GPU halfway frames (SoulSilver parity branch)
 
-See [the work order](SOULSILVER_PARITY.md). L+R+Y > SYSTEM > GPU halfway frames
+See [the work order](SOULSILVER_PARITY.md). L+R+Y > PERF > GPU halfway frames
 (`fps60_gpu`, off) reuses the real frame's vertex buffer. The shader receives
 four dot-product rows per span. The batch table, texture state, game clock
 and stereo path are unchanged. A frame with mixed runs in a triangle, a

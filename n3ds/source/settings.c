@@ -187,25 +187,20 @@ static const char *const kZlzrLabels[] = { "OFF", "L / R", "B / Y" };
 static const char *const kCstickLabels[] = { "OFF", "D-PAD" };
 
 enum {
-    TAB_LOOK = 0, TAB_BATTLE = 1, TAB_PLAY = 2, TAB_SYSTEM = 3, TAB_DEBUG = 4,
-    TAB_COUNT = 5,
-    /* Capacity for the widest tab's staged values: SYSTEM (25 rows
-     * with the 2D draw split and GPU present, checked below) and LOOK (ROWS display rows + Scale +
-     * stereo_2d + 3D strength + sharp menu text); the old 8 silently aliased LOOK's rows past index 7 into the
-     * next tab's stage cells. */
-    MAX_ROWS = 48,
+    TAB_LOOK, TAB_BATTLE, TAB_PLAY, TAB_SYSTEM, TAB_AUDIO, TAB_PERF, TAB_DEBUG,
+    TAB_COUNT, MAX_ROWS = 32,
 };
-__attribute__((unused)) static const char *const s_tabNames[TAB_COUNT] = { "LOOK", "BATTLE", "PLAY", "SYSTEM", "DEBUG" };
+static unsigned s_tabRow[TAB_COUNT], s_tabTop[TAB_COUNT];
+#if defined(PBW2_LINK_GAME)
+static const char *const s_tabNames[TAB_COUNT] = {
+    "LOOK", "BATTLE", "PLAY", "SYSTEM", "AUDIO", "PERF", "DEBUG"
+};
+static const char *const s_tabShort[TAB_COUNT] = {
+    "LOOK", "BTL", "PLAY", "SYS", "SND", "PERF", "DBG"
+};
+static int text_w(const char *text);
+#endif
 
-/* Rehousing map (menu-parity.md SS4.1): display rows -> LOOK, Export
- * save -> SYSTEM #1 (SS's SYSTEM export slot), FPS counter -> DEBUG
- * #1 and Save backups -> DEBUG #2 (their exact SS slots), Log mode
- * -> DEBUG #3 (P4, backed by logger.cfg - see s_debugRows), the old
- * System diagnostics -> DEBUG as read-only rows. BATTLE ships with
- * Nate's note row only - no functional battle rows yet, and the
- * must-NOT-copy list binds (no SELECT=reset, no skip-intro, no shiny
- * odds, no no-wild-battles). PLAY row #1 is the follower toggle
- * (Followers Stage 1); further PLAY rows arrive with their features. */
 static RowDef s_lookRows[ROWS + 5];
 static const RowDef s_battleRows[] = {
     { "Battle Y info", "catch_overlay", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Press Y in a wild battle for a read-only info overlay (species, level, hunt counts). Catch odds, damage and trainer pages are not in this pack. Off = unchanged." },
@@ -238,9 +233,12 @@ static const RowDef s_playRows[] = {
 };
 static const RowDef s_systemRows[] = {
     { "Export save", NULL, kExportLabels, 2, ROW_ACTION, ROW_SPECIAL_NONE, "Copy the current save to the export folder when closing." },
-    { "Frame pacing", "frame_pacing", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show each finished game frame exactly once, never a half-updated one. Smoother movement. Off presents on every LCD refresh, as before." },
     { "Soft reset", "soft_reset", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "L+R+START+SELECT relaunches the game, as on the DS. Off keeps the old hang. This does not add SELECT=reset or skip the intro." },
-    { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
+    { "C-Gear wireless", "cgear_radio", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "ON: the game sees wireless as allowed and the DS radio as there with nobody in range, so the C-Gear turns on and searches quietly instead of showing a wireless error. Playing with other 3DS consoles comes later. Never touches the save." },
+    { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },
+    { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
+};
+static const RowDef s_audioRows[] = {
     { "DS pitch clock", "audio_ds_clock", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play music and sound effects at the DS's true sample clock. Off plays everything about 2 cents sharp, as before. Takes effect at next launch." },
     { "Low notes in tune", "audio_low_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Play very low sampled notes (Kyurem's roars, some sweeps) at their true pitch instead of clamping them up to 4 kHz." },
     { "CPU sound mixer (exp.)", "audio_mixer", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Mix all sound on the CPU with the DS sound chip's own math: notes start on time and high notes keep their bite. Takes effect at next launch." },
@@ -248,6 +246,17 @@ static const RowDef s_systemRows[] = {
     { "Loudness", "audio_loudness", kLoudnessLabels, 4, ROW_VALUE, ROW_SPECIAL_NONE, "Needs CPU sound mixer on. ORIGINAL is the DS exactly. CLEAN keeps the DS level but turns loud peaks down instead of clipping. LOUD (+6 dB) and MAX (+9.5 dB) are louder and never clip." },
     { "DS voice limit", "audio_ds_voices", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Uses 16 channels and the DS music priority rules. Effects can use idle channels or replace compatible fading notes if their usual channels are busy. Off allows up to 22 voices." },
     { "3DS sound limiter", "audio_dsp_limiter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Off clamps loud peaks like the DS. On uses the 3DS's own limiter, which turns the music down while a loud sound plays (old behaviour, for comparison)." },
+};
+static const RowDef s_perfRows[] = {
+    { "Frame pacing", "frame_pacing", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show each finished game frame exactly once, never a half-updated one. Smoother movement. Off presents on every LCD refresh, as before." },
+    { "60 fps battles (exp.)", "battle60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Battles run at the DS's full speed: the battle draws its 3D every second frame, like the field, so the rest keeps 60 a second. With the GPU compositor on DRAW a 3D picture halfway between fills the frames in between. Never touches the save." },
+#ifdef PBW2_GPU_GEOMETRY
+    { "GPU halfway frames (exp.)", "fps60_gpu", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
+      "Reuse 3D vertices for supported 60 fps field and battle frames. Falls back to CPU setup when needed." },
+    { "60 fps field (exp.)", "fps60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show a 3D picture halfway between each pair of field frames: smoother walking and camera. Needs the GPU compositor on DRAW. Rests by itself when the field runs slow." },
+    { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
+#endif
+    { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },
     { "Boot prefetch (exp.)", "boot_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With zone prefetch on, pre-stage the area you last played in while the title screen is up. Takes effect at next launch." },
     { "GPU compositor", "gpu_compose", kGpuComposeLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "CENSUS logs which frames the GPU could compose. DRAW composes eligible flat widescreen field frames on the GPU; others stay on the CPU." },
     { "GPU compose windows", "gpu_compose_windows", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the GPU compositor on DRAW, also compose frames that use windows (spotlights, menus, OBJ windows) on the GPU." },
@@ -274,16 +283,6 @@ static const RowDef s_systemRows[] = {
 #ifdef PBW2_GPU_GEOMETRY
     { "Slider-up 3D in one pass (exp.)", "stereo_one_pass", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "With the 3D slider up and the GPU compositor on DRAW, draw both eyes' 3D in one go instead of drawing the left eye and waiting for it before the right. Same picture, less waiting each frame." },
 #endif
-    { "C-Gear wireless", "cgear_radio", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "ON: the game sees wireless as allowed and the DS radio as there with nobody in range, so the C-Gear turns on and searches quietly instead of showing a wireless error. Playing with other 3DS consoles comes later. Never touches the save." },
-    { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },
-    { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
-    { "60 fps battles (exp.)", "battle60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Battles run at the DS's full speed: the battle draws its 3D every second frame, like the field, so the rest keeps 60 a second. With the GPU compositor on DRAW a 3D picture halfway between fills the frames in between. Never touches the save." },
-#ifdef PBW2_GPU_GEOMETRY
-    { "GPU halfway frames (exp.)", "fps60_gpu", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
-      "Reuse 3D vertices for supported 60 fps field and battle frames. Falls back to CPU setup when needed." },
-    { "60 fps field (exp.)", "fps60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show a 3D picture halfway between each pair of field frames: smoother walking and camera. Needs the GPU compositor on DRAW. Rests by itself when the field runs slow." },
-    { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
-#endif
 };
 static const RowDef s_debugRows[] = {
     { "FPS counter", "fps_counter", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show the measured presentation rate on the top screen." },
@@ -307,6 +306,10 @@ static const RowDef s_debugRows[] = {
     { "Tiled sharp scaler", "present_tiled", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Faster sharp-pixel upscale, same picture. Off uses the old per-column loop." },
 };
 
+_Static_assert(ROWS + 5 <= MAX_ROWS, "LOOK rows exceed MAX_ROWS");
+_Static_assert(sizeof s_perfRows / sizeof s_perfRows[0] <= MAX_ROWS, "PERF rows exceed MAX_ROWS");
+_Static_assert(sizeof s_audioRows / sizeof s_audioRows[0] <= MAX_ROWS, "AUDIO rows exceed MAX_ROWS");
+_Static_assert(sizeof s_battleRows / sizeof s_battleRows[0] <= MAX_ROWS, "BATTLE rows exceed MAX_ROWS");
 _Static_assert(sizeof s_systemRows / sizeof s_systemRows[0] <= MAX_ROWS, "SYSTEM rows exceed MAX_ROWS");
 _Static_assert(sizeof s_playRows / sizeof s_playRows[0] <= MAX_ROWS, "PLAY rows exceed MAX_ROWS");
 _Static_assert(sizeof s_debugRows / sizeof s_debugRows[0] <= MAX_ROWS, "DEBUG rows exceed MAX_ROWS");
@@ -316,6 +319,8 @@ static const RowDef *tab_def(unsigned tab, unsigned *count) {
     case TAB_LOOK: *count = ROWS + 5; return s_lookRows;
     case TAB_BATTLE: *count = sizeof s_battleRows / sizeof s_battleRows[0]; return s_battleRows;
     case TAB_PLAY: *count = sizeof s_playRows / sizeof s_playRows[0]; return s_playRows;
+    case TAB_AUDIO: *count = sizeof s_audioRows / sizeof s_audioRows[0]; return s_audioRows;
+    case TAB_PERF: *count = sizeof s_perfRows / sizeof s_perfRows[0]; return s_perfRows;
     case TAB_SYSTEM: *count = sizeof s_systemRows / sizeof s_systemRows[0]; return s_systemRows;
     default: *count = sizeof s_debugRows / sizeof s_debugRows[0]; return s_debugRows;
     }
@@ -613,12 +618,12 @@ void Settings_Init(const char *dir) {
     /* Same self-report pattern for zone prefetch (prefetch-audit.md
      * SS2.3): the toggle takes effect at launch, so the boot line is
      * what tells a run log which world it is in. */
-    Log_Line("FS", "zone prefetch: %s (setting zone_prefetch, SYSTEM tab)",
+    Log_Line("FS", "zone prefetch: %s (setting zone_prefetch, PERF tab)",
              PbW2_ConfigGetBool("zone_prefetch", true) ? "on" : "off");
-    Log_Line("FS", "boot prefetch: %s at boot (setting boot_prefetch, SYSTEM tab; needs zone_prefetch)",
+    Log_Line("FS", "boot prefetch: %s at boot (setting boot_prefetch, PERF tab; needs zone_prefetch)",
              PbW2_ConfigGetBool("boot_prefetch", true) ? "on" : "off");
 #ifdef PBW2_GPU_GEOMETRY
-    Log_Line("PRES", "gpu present: %s at boot (setting gpu_present, SYSTEM tab)",
+    Log_Line("PRES", "gpu present: %s at boot (setting gpu_present, PERF tab)",
              PbW2_ConfigGetBool("gpu_present", false) ? "on" : "off");
 #endif
 }
@@ -650,6 +655,8 @@ bool Settings_Open(void) {
 static void open_menu(void) {
     snapshot_stage();
     s_open = true;
+    memset(s_tabRow, 0, sizeof s_tabRow);
+    memset(s_tabTop, 0, sizeof s_tabTop);
     s_row = 0;
     s_top = 0;
     Log_Line("CFG", "settings open");
@@ -721,9 +728,12 @@ static void clamp_scroll(void) {
 }
 
 static void switch_tab(unsigned tab) {
+    if (tab >= visible_tabs()) return;
+    s_tabRow[s_tab] = s_row;
+    s_tabTop[s_tab] = s_top;
     s_tab = tab;
-    s_row = 0;
-    s_top = 0;
+    s_row = s_tabRow[tab];
+    s_top = s_tabTop[tab];
 }
 
 
@@ -903,6 +913,13 @@ bool Settings_Handle(uint32_t down, uint32_t held) {
     unsigned n;
     tab_def(s_tab, &n);
     if (n > 0) {
+        if (down & KEY_ZL) s_row = s_row >= ROWS_VISIBLE ? s_row - ROWS_VISIBLE : 0;
+        if (down & KEY_ZR) s_row = s_row + ROWS_VISIBLE < n ? s_row + ROWS_VISIBLE : n - 1;
+        if (down & KEY_Y) {
+            s_stage[s_tab][s_row] = s_openVal[s_tab][s_row];
+            clamp_scroll();
+            return true;
+        }
         if (down & KEY_DUP) s_row = (s_row + n - 1) % n;
         if (down & KEY_DDOWN) s_row = (s_row + 1) % n;
     }
@@ -916,7 +933,16 @@ bool Settings_Handle(uint32_t down, uint32_t held) {
         unsigned tx = touch.px * 4 / 5, ty = touch.py * 4 / 5;
         if (ty < TAB_H) {
             switch_tab(tx * visible_tabs() / CANVAS_W);
-        } else if (ty >= LIST_Y && n > 0) {
+        } else if (ty >= LIST_Y && ty < LIST_Y + ROWS_VISIBLE * ROW_PITCH - 2 && n > 0) {
+            /* The right edge is a scroll rail, never a setting change.
+             * The last row ends above the button legend. */
+            if (tx >= 246 && n > ROWS_VISIBLE) {
+                unsigned range = n - ROWS_VISIBLE;
+                unsigned height = ROWS_VISIBLE * ROW_PITCH - 3;
+                s_top = ((ty - LIST_Y) * range + height / 2) / height;
+                s_row = s_top + ROWS_VISIBLE / 2;
+                return true;
+            }
             unsigned rel = ty - LIST_Y;
             unsigned k = rel / ROW_PITCH;
             if (rel % ROW_PITCH < ROW_H && s_top + k < n) {
@@ -930,7 +956,11 @@ bool Settings_Handle(uint32_t down, uint32_t held) {
                 bool onPill = false;
                 if (def->kind == ROW_VALUE || def->kind == ROW_ACTION) {
                     const char *val = def->labels[s_stage[s_tab][row]];
+#if defined(PBW2_LINK_GAME)
+                    unsigned pw = (unsigned)text_w(val) + 10;
+#else
                     unsigned pw = strlen(val) * 8 + 10;
+#endif
                     if (pw < 30) pw = 30;
                     unsigned x1 = (n > ROWS_VISIBLE) ? 246 : 253;
                     unsigned xr = x1 - (row == s_row ? 11 : 4);
@@ -1180,6 +1210,26 @@ static const char *readonly_value(unsigned tab, unsigned row, char *buf, size_t 
     return buf;
 }
 
+/* A long label must leave room for the value and both arrows. */
+static void row_name(int x, int y, int right, const char *label) {
+    if (x + text_w(label) <= right) {
+        cv_text(x, y, label, COL_NAME);
+        return;
+    }
+    char shortName[96];
+    unsigned kept = 0;
+    while (label[kept]) {
+        unsigned code, step = next_code(label + kept, &code);
+        if (!step || kept + step + 4 > sizeof shortName) break;
+        memcpy(shortName + kept, label + kept, step);
+        memcpy(shortName + kept + step, "...", 4);
+        if (x + text_w(shortName) > right) break;
+        kept += step;
+    }
+    memcpy(shortName + kept, "...", 4);
+    cv_text(x, y, shortName, COL_NAME);
+}
+
 static void draw_canvas(void) {
     /* Backdrop: vertical gradient in B2W2's teals. */
     cv_grad(0, 0, CANVAS_W, CANVAS_H, COL_BG_TOP, COL_BG_BOT);
@@ -1192,11 +1242,12 @@ static void draw_canvas(void) {
         bool on = t == s_tab;
         cv_box(x0, 2, x1, TAB_H, on ? COL_TAB_ON : COL_TAB_OFF, COL_BG_BOT, 1);
         if (on) cv_fill(x0 + 2, TAB_H - 3, x1 - 2, TAB_H - 1, COL_TAB_ON_EDGE);
-        cv_text((x0 + x1) / 2 - text_w(s_tabNames[t]) / 2, 6, s_tabNames[t], COL_TAB_TEXT);
+        const char *label = s_tabNames[t];
+        if (text_w(label) > x1 - x0 - 2) label = s_tabShort[t];
+        cv_text((x0 + x1) / 2 - text_w(label) / 2, 6, label, COL_TAB_TEXT);
     }
 
-    /* Band: current tab name at left, "N settings" at right. Note
-     * rows are not settings, so BATTLE honestly reads 0. */
+    /* Always spell out the selected tab here, even on the narrow strip. */
     unsigned n;
     const RowDef *rows = tab_def(s_tab, &n);
     unsigned nSettings = 0;
@@ -1205,7 +1256,10 @@ static void draw_canvas(void) {
     cv_grad(2, BAND_Y, 254, BAND_Y + BAND_H, COL_BAND_A, COL_BAND_B);
     cv_text(7, BAND_Y + 2, s_tabNames[s_tab], COL_BAND_TEXT);
     char count[24];
-    snprintf(count, sizeof count, nSettings == 1 ? "1 setting" : "%u settings", nSettings);
+    if (n > ROWS_VISIBLE)
+        snprintf(count, sizeof count, "%u-%u / %u", s_top + 1, s_top + ROWS_VISIBLE, n);
+    else
+        snprintf(count, sizeof count, nSettings == 1 ? "1 setting" : "%u settings", nSettings);
     cv_text(249 - text_w(count), BAND_Y + 2, count, COL_BAND_TEXT);
 
     /* List: full-width row cards, value as a right-aligned pill,
@@ -1219,13 +1273,14 @@ static void draw_canvas(void) {
         int y0 = LIST_Y + (int)k * ROW_PITCH, y1 = y0 + ROW_H;
         bool sel = i == s_row;
         cv_box(x0, y0, x1, y1, sel ? COL_SEL_FILL : COL_CARD, sel ? COL_SEL_EDGE : COL_CARD_EDGE, sel ? 2 : 1);
-        cv_text(x0 + 6, y0 + 4, row->label, COL_NAME);
+        int labelRight = x1 - 4;
         if (row->kind == ROW_VALUE || row->kind == ROW_ACTION) {
             const char *val = row->labels[s_stage[s_tab][i]];
             bool isOn = strcmp(val, "ON") == 0, isOff = strcmp(val, "OFF") == 0;
             int xr = x1 - (sel ? 11 : 4);
             int px0 = cv_pill(xr, y0 + 3, val, isOn ? COL_PILL_ON : isOff ? COL_PILL_OFF : COL_PILL_OTHER,
                               isOff ? COL_PILL_OFF_TEXT : COL_PILL_TEXT);
+            labelRight = px0 - (sel ? 10 : 4);
             if (sel) {
                 cv_arrow(px0 - 6, y0 + 5, -1, COL_ARROW);
                 cv_arrow(xr + 3, y0 + 5, 1, COL_ARROW);
@@ -1236,8 +1291,9 @@ static void draw_canvas(void) {
             char buf[24];
             const char *val = readonly_value(s_tab, i, buf, sizeof buf);
             int xr = x1 - 4;
-            cv_pill(xr, y0 + 3, val, COL_PILL_OTHER, COL_PILL_TEXT);
+            labelRight = cv_pill(xr, y0 + 3, val, COL_PILL_OTHER, COL_PILL_TEXT) - 4;
         }
+        row_name(x0 + 6, y0 + 4, labelRight, row->label);
     }
     if (scroll) {
         int h = ROWS_VISIBLE * ROW_PITCH - 2;
@@ -1313,13 +1369,15 @@ void Settings_DrawTop(void) {
     const RowDef *rows = tab_def(s_tab, &count);
     const RowDef *row = &rows[s_row < count ? s_row : 0];
     char breadcrumb[96];
-    snprintf(breadcrumb, sizeof breadcrumb, "%s > %s", s_tabNames[s_tab], row->label);
+    snprintf(breadcrumb, sizeof breadcrumb, "%s   %u / %u", s_tabNames[s_tab], s_row + 1, count);
     cv_text(20, 81, breadcrumb, COL_TAB_ON_EDGE);
     cv_text(20, 98, row->label, COL_TAB_TEXT);
     describe_row(20, 114, row->description);
 
     cv_fill(LEFT + 2, 153, RIGHT - 2, BOTTOM - 2, COL_BG_BOT);
-    cv_text(20, 157, "Changes are saved when you close.", COL_TAB_TEXT);
+    cv_text(20, 157, s_stage[s_tab][s_row] != s_openVal[s_tab][s_row]
+                    ? "Y Undo row    B Apply"
+                    : "ZL ZR Page    B Apply", COL_TAB_TEXT);
 
     for (unsigned x = 0; x < width; ++x) {
         for (unsigned y = 0; y < stride; ++y) {

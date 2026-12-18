@@ -137,9 +137,11 @@ A or right and X or left change it, and B, START or L+R+Y closes the menu; chang
 changed keeps your value when you update; settings you never touched take the
 new defaults. To go back to the defaults, delete `config.txt`.
 
-Rows marked *(exp.)* in the menu are experimental: they work on the author's
-console but may still have rough edges. If something looks wrong, turning one
-off is the first thing to try.
+Use ZL and ZR to page through a long list, or tap the scrollbar.
+Y undoes the selected row before closing. Each tab keeps its position
+until you close the menu. SELECT shows or hides DEBUG.
+
+Rows marked *(exp.)* are experimental and may still need hardware testing.
 
 ### LOOK
 
@@ -188,10 +190,15 @@ off is the first thing to try.
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Export save | | Copies the save to the `export` folder. |
-| Frame pacing | On | Shows each finished frame exactly once. |
 | Soft reset | On | L+R+START+SELECT restarts the game. |
-| Zone prefetch *(exp.)* | On | Learns your routes and loads the next area early. |
-| Boot prefetch *(exp.)* | On | Loads your last area while the title screen is up. |
+| C-Gear wireless | On | The C-Gear searches quietly instead of showing a wireless error. |
+| Online check (test) | On | At launch, tests Wi-Fi and the Nintendo WFC host names and writes the result to `log.txt`. |
+| Low battery warning | On | Shows LOW BATTERY when the battery is nearly empty. |
+
+### AUDIO
+
+| Setting | Default | What it does |
+| --- | --- | --- |
 | DS pitch clock | On | Sound at the DS's true sample clock. |
 | Low notes in tune | On | Very low notes keep their true pitch. |
 | CPU sound mixer *(exp.)* | On | Mixes sound with the DS sound chip's math. |
@@ -199,6 +206,14 @@ off is the first thing to try.
 | Loudness | CLEAN | ORIGINAL, CLEAN, LOUD or MAX. Needs the CPU mixer. |
 | DS voice limit | On | 16 channels with the DS's priority rules. |
 | 3DS sound limiter | Off | The 3DS's own limiter (older behaviour, for comparison). |
+
+### PERF
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Frame pacing | On | Shows each finished frame exactly once. |
+| Zone prefetch *(exp.)* | On | Learns your routes and loads the next area early. |
+| Boot prefetch *(exp.)* | On | Loads your last area while the title screen is up. |
 | Bottom menu blends *(exp.)* | Off | Use GPU bottom composition for supported single-layer alpha effects. Requires GPU composition on DRAW, bottom composition, bottom fill and sharp scaling. |
 | GPU compositor | DRAW | Compose the screens on the GPU. |
 | GPU compose windows / bottom | On | Also compose windowed scenes and the bottom screen on the GPU. |
@@ -222,9 +237,6 @@ off is the first thing to try.
 | 60 fps field *(exp.)* | On | In-between pictures in the overworld. |
 | 60 fps battles *(exp.)* | Off | Battles at the DS's full speed. See known issues. |
 | GPU present *(exp.)* | Off | Upscale the top screen on the GPU; shows a few frames late. |
-| C-Gear wireless | On | The C-Gear searches quietly instead of showing a wireless error. |
-| Online check (test) | On | At launch, tests Wi-Fi and the Nintendo WFC host names and writes the result to `log.txt`. |
-| Low battery warning | On | Shows LOW BATTERY when the battery is nearly empty. |
 
 **Hotkeys:** L+R+Y settings, L+R+SELECT scale, L+R+START FPS counter,
 L+R+X+Y screenshot, L+R+START+SELECT soft reset.
