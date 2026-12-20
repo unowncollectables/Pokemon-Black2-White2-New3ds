@@ -851,15 +851,9 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
      * the follower feed's publication point, so the rasterizer can
      * classify the frames this update produces as field frames. */
     PbW2_G3RasterNoteFieldFrame();
-    /* Zone prefetch (prefetch-audit.md SS2.1): note the zone at the
-     * same publication point — the first field frame after any
-     * Field_Create carries the new zone, so walking transitions and
-     * warps are both covered (Field_Create notes it first, before the
-     * loads) — and adopt staged blocks on this
-     * per-field-frame cadence. Publish-only, like the follower feed:
-     * no game state is written. Both calls are inert while the
-     * feature's toggle is off. */
-    PbW2_PrefetchNoteZone(field->zoneId);
+    /* Field_Create covers warps before loading. Seamless crossings keep
+     * that Field alive, so track the player's current zone after movement. */
+    PbW2_PrefetchNoteZone(Field_GetPlayerStateZoneID(field));
     PbW2_FsPrefetchAdopt();
     PBW2_UPD_END(UPD_R_PORT);
     PBW2_UPD_BEGIN(UPD_R_EFF);

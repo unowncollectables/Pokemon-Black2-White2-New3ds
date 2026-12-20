@@ -17,5 +17,12 @@ int main(void) {
     for (int i = 0; i < 120; ++i)
         assert(FieldCadence_Admit(&c, true, i % 2 ? 33.f : 50.f) == (i >= 5));
     assert(!FieldCadence_Admit(&c,true, 330.f));
+    for (int i = 0; i < 6; ++i) assert(FieldCadence_Admit(&c,true,50.f) == (i == 5));
+    assert(!FieldCadence_Admit(&c,true,56.f));
+    assert(FieldCadence_Admit(&c,true,50.f));
+    assert(!FieldCadence_Admit(&c,true,57.f));
+    for (int i = 0; i < 6; ++i) assert(FieldCadence_Admit(&c,true,50.f) == (i == 5));
+    assert(!FieldCadence_Admit(&c,true,60.1f));
+    assert(!FieldCadence_Admit(&c,true,50.f));
     return 0;
 }
