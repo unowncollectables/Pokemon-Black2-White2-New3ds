@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="t d">
+  <title id="t">Pokémon Black 2 and White 2 for New 3DS</title>
+  <desc id="d">Abstract cover: a black half and a white half split by a diagonal, with a dual-screen handheld outline and the project title.</desc>
+  <defs>
+    <linearGradient id="bk" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d0d11"/>
+      <stop offset="1" stop-color="#2a2c35"/>
+    </linearGradient>
+    <linearGradient id="wh" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#c9ccd6"/>
+    </linearGradient>
+    <clipPath id="left"><polygon points="0,0 700,0 500,420 0,420"/></clipPath>
+    <clipPath id="right"><polygon points="700,0 1200,0 1200,420 500,420"/></clipPath>
+  </defs>
+  <rect width="1200" height="420" fill="url(#bk)" clip-path="url(#left)"/>
+  <rect width="1200" height="420" fill="url(#wh)" clip-path="url(#right)"/>
+  <line x1="700" y1="0" x2="500" y2="420" stroke="#8d93a6" stroke-width="3"/>
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle">
+    <text x="300" y="150" font-size="34" fill="#b9bdc9" letter-spacing="8">POKÉMON</text>
+    <text x="300" y="235" font-size="84" font-weight="700" fill="#ffffff">BLACK 2</text>
+    <text x="900" y="150" font-size="34" fill="#5b6070" letter-spacing="8">POKÉMON</text>
+    <text x="900" y="235" font-size="84" font-weight="700" fill="#14151a">WHITE 2</text>
+  </g>
+  <rect x="470" y="318" width="260" height="56" rx="28" fill="#0d0d11" stroke="#8d93a6" stroke-width="3"/>
+  <text x="600" y="355" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="600" fill="#ffffff" letter-spacing="5">FOR NEW 3DS</text>
+</svg>
