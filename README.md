@@ -40,7 +40,7 @@
 
 <table>
   <tr>
-    <td width="33%"><a href="#features">Features</a></td>
+    <td width="33%"><a href="#see-it-in-play">See it in play</a> · <a href="#features">Features</a></td>
     <td width="33%"><a href="#about">About</a></td>
     <td width="33%"><a href="#setup">Setup</a></td>
   </tr>
@@ -55,6 +55,50 @@
     <td><a href="#credits">Credits</a> · <a href="#legal">Legal</a></td>
   </tr>
 </table>
+
+---
+
+## See it in play
+
+<p align="center">
+  <sub>Fresh captures from <code>main</code> at <a href="https://github.com/unowncollectables/Pokemon-Black2-White2-New3ds/commit/978718d6d9">978718d</a> (build 125), 21 December 2026.</sub>
+</p>
+
+### Unova in Wide View
+
+The overworld draws out to the sides of the wide top screen. Your lead Pokémon walks behind you, and wild Pokémon wander the map around you.
+
+<table>
+  <tr>
+    <td align="center" width="50%" valign="top">
+      <img src="assets/screens/field-follower.png" alt="A Unova town in Wide View with a following Pokémon behind the player, a wild Pokémon by the bridge, and the C-Gear on the touch screen" width="360"><br>
+      <sub>Wide View, a Pokémon following you, and one of Unova's wild Pokémon out on the map.</sub>
+    </td>
+    <td align="center" width="50%" valign="top">
+      <img src="assets/screens/field-wild.png" alt="A wild Pokémon standing close to the player and a following Pokémon beside a town fountain, drawn across the full wide top screen" width="360"><br>
+      <sub>The top screen alone: a follower at your side and a wild Pokémon close by, with the town's own people around the fountain.</sub>
+    </td>
+  </tr>
+</table>
+
+### The Settings app
+
+Open it with <kbd>L</kbd> + <kbd>R</kbd> + <kbd>Y</kbd>. Every feature the port adds is a toggle here, and the top screen explains the row you're on.
+
+<table>
+  <tr>
+    <td align="center" width="50%" valign="top">
+      <img src="assets/screens/settings-wide.png" alt="The Settings app on the LOOK tab with Widescreen 3D selected and on" width="360"><br>
+      <sub>LOOK: Widescreen 3D, stereo depth, scale and sharp menu text.</sub>
+    </td>
+    <td align="center" width="50%" valign="top">
+      <img src="assets/screens/settings-follower.png" alt="The Settings app on the PLAY tab with Following Pokémon selected and on" width="360"><br>
+      <sub>PLAY: Following Pokémon, the follower slot, text options and auto-run.</sub>
+    </td>
+  </tr>
+</table>
+
+<sub>Captured in standard <a href="https://azahar-emu.org/">Azahar</a> 2127.1.1 in New 3DS mode at native resolution, on a throwaway copy of a save, so nothing here touched a real save. Images show mono output: stereo depth and real-hardware frame rate can't be shown by screenshots. The Hunt page and battle overlays aren't pictured yet. <a href="assets/screens/README.md">Capture notes</a>.</sub>
 
 ---
 
