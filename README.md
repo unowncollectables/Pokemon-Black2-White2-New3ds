@@ -217,6 +217,8 @@ PBW2_LINK_GAME=1 bash scripts/n3ds_build.sh
 
 103 species have no overworld sprite in any DS game. If you give the builder the fan-made overworld pack (the same bring-your-own way as the game), those species use it instead of the fallback sprite. Only art whose authors allow free use with credit is included, and the builder writes a `FOLLOWER_CREDITS.txt` naming them (Unova Overworlds by csandoval/myumorph, shiny set by 2and2makes5, compiled by MissingLukey). A few forms are left out where an artist asks for permission first. The pack is never in this repository.
 
+You can download the pack from its [PokéCommunity thread](https://www.pokecommunity.com/threads/all-overworld-pokemon-shinys-and-forms-included-up-to-black-and-white.330824/).
+
 <details>
 <summary><strong>Save files and SD card layout</strong></summary>
 
@@ -428,7 +430,7 @@ PBW2_LINK_GAME=1 make -C n3ds b2   # Black 2 (also: w2)
 - The port is by [unowncollectables](https://github.com/unowncollectables), who leads the project and tests on hardware. Claude (Anthropic), OpenAI's Codex and Grok Bot contributed code, tooling and documentation.
 - The [SoulSilver New 3DS port](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds) and the [Platinum port](https://github.com/unowncollectables/3ds-platinum) are the sister projects: their rendering, input, settings, hunt, date-effect and soft-reset ideas and code were adapted here under the GPL, with the details kept in the third-party notices.
 - The ORIGINAL sound driver builds on the NitroSDK sound driver decompilation from [pret/pokediamond](https://github.com/pret/pokediamond). Sound and graphics behaviour was also checked against [melonDS](https://github.com/melonDS-emu/melonDS) and [DeSmuME](https://github.com/TASEmulators/desmume).
-- Optional follower sprites: Unova Overworlds by csandoval/myumorph, shiny set by 2and2makes5, compiled by MissingLukey.
+- Optional follower sprites: Unova Overworlds by csandoval/myumorph, shiny set by 2and2makes5, compiled by MissingLukey ([PokéCommunity thread](https://www.pokecommunity.com/threads/all-overworld-pokemon-shinys-and-forms-included-up-to-black-and-white.330824/)).
 - [devkitPro](https://devkitpro.org/), libctru and citro3d provide the 3DS toolchain.
 - Thanks to everyone who tests builds and shares logs. See [THIRD_PARTY.md](THIRD_PARTY.md) and [n3ds/THIRD_PARTY.md](n3ds/THIRD_PARTY.md) for full attributions.
 
