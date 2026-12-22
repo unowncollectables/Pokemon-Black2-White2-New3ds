@@ -18,6 +18,8 @@
   <a href="#status"><img alt="Black 2 played on hardware, White 2 not yet" src="https://img.shields.io/badge/Black_2_on_hardware-White_2_not_yet-3d5a80?style=flat-square"></a>
   &nbsp;
   <a href="#features"><img alt="Wide View + stereo 3D" src="https://img.shields.io/badge/Wide_View_%2B_stereo_3D-3d5a80?style=flat-square"></a>
+  &nbsp;
+  <a href="https://discord.gg/wMVpZcK7X"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-Unown_Collectables-5865f2?style=flat-square"></a>
 </p>
 
 <p align="center">
@@ -30,6 +32,8 @@
   <a href="#status"><strong>Status &amp; what's new</strong></a>
   &nbsp;·&nbsp;
   <a href="docs/BUILDING.md"><strong>Build from source</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://discord.gg/wMVpZcK7X"><strong>Join the Discord</strong></a>
 </p>
 
 <p align="center">
@@ -349,6 +353,8 @@ Online and local wireless features do **not** work yet: no Union Room, trades, G
 ## Status
 
 This is a work in progress that gets tested on real hardware. The build number is on the Settings card and in the log header.
+
+**Discord.** The project has a Discord, [Unown Collectables](https://discord.gg/wMVpZcK7X). Ask for help and post bug reports as pasted text. No ROMs, dumps, BIOS files, keys or saves.
 
 - **Black 2 works on New 3DS hardware:** boot, intro, title, new game and continue, the overworld with GPU geometry and widescreen 3D, interiors and the Pokémon Center, door fade-ins on the GPU, battles, sharp game text, saves, soft reset, the sound driver, the follower, and the hunt tools.
 - **White 2** builds from the same source with the same checks, but has not been played on hardware yet. It follows Black 2's testing.
