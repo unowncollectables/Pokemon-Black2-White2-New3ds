@@ -5,6 +5,36 @@ Both Gen 5 builds use the same changes. Keep the original game clocks, DS save f
 New gameplay and experimental paths start off in L+R+Y. Preserve existing config values.
 Source and tests only on this branch. No installer, dumps, user data or version edits.
 
+## Player controls
+
+Open Settings with **L+R+Y**. ZL and ZR page through a list. You can
+also tap the scrollbar. Y restores the selected row to its value when
+you opened Settings. SELECT toggles the DEBUG tab.
+
+| Option | How to use it |
+| --- | --- |
+| Field notes | Leave ZL/ZR remapping off. Press ZL on the normal C-Gear screen to view party HP, supplies, seasonal encounters and day care. Left and Right switch pages. Up and Down change habitat. B or ZL closes the page. |
+| Hunt history | Leave ZL/ZR remapping off. Press ZR and use Left and Right to browse species. A returns to your target and B closes the page. |
+| Battle notebook | Turn on Battle Y info before entering an offline wild or trainer battle. Press Y to open, Left and Right to turn pages, Up and Down to select a Pokémon, and B to close. |
+| Damage estimates | Enable the notebook to compare move ranges for the active pair in singles. See the limitations below. |
+| 3D look | With field parallax active, DEEP moves scenery behind the screen and POP brings nearby objects forward. |
+| Adaptive audio | Compare the mixer target and underrun counts on the same route with this option off and on. |
+| GPU halfway frames | Turn on GPU composition and the field or battle 60 fps option, then lower the stereo slider. |
+| Bottom menu blends | Enable GPU composition, bottom composition, FULL bottom size and sharp scaling for supported single-layer effects. |
+
+## Field loading and frame timing
+
+Walking across a connected map now updates prefetch from the player's
+current zone. Warp loads still report the destination before reading its
+files. The loader also learns up to eight small late block misses per
+zone entry. A separate six-entry cache reuses decoded wild sprites across
+companion slots. Species, form, sex and shininess must all match.
+
+For a hardware check, walk from Floccesy Town onto Route 20, then north
+to Floccesy Ranch. Repeat the trip with visible encounters enabled. Check
+the zone sequence, whether the sprites look correct, and frame times as
+groups appear. Use the same save, display settings and route for comparisons.
+
 ## Work in order
 
 1. Stabilize field and battle frame delivery. Reuse vertex data for the halfway frame,

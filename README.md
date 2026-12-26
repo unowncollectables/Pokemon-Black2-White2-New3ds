@@ -137,11 +137,9 @@ A or right and X or left change it, and B, START or L+R+Y closes the menu; chang
 changed keeps your value when you update; settings you never touched take the
 new defaults. To go back to the defaults, delete `config.txt`.
 
-Use ZL and ZR to page through a long list, or tap the scrollbar.
-Y undoes the selected row before closing. Each tab keeps its position
-until you close the menu. SELECT shows or hides DEBUG.
-
-Rows marked *(exp.)* are experimental and may still need hardware testing.
+Rows marked *(exp.)* in the menu are experimental: they work on the author's
+console but may still have rough edges. If something looks wrong, turning one
+off is the first thing to try.
 
 ### LOOK
 
@@ -157,7 +155,6 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | Stereo parallax 3D *(exp.)* | On | Real depth with the 3D slider up. |
 | Stereo 2D depth | FOE DEEPER | Depth for flat layers in 3D: OFF, GENTLE or FOE DEEPER. |
 | 3D strength | 1X | How far the 3D slider separates the eyes. |
-| 3D look *(exp.)* | CLASSIC | With stereo parallax active, DEEP places scenery behind the screen. POP brings nearby objects forward. Field only. |
 | Sharp menu text | On | Draw this menu with the game's font. |
 | Bottom screen fill | On | Fill the bottom LCD. |
 
@@ -166,10 +163,7 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Battle Y info | On | Y in a wild battle shows species, level and hunt counts. |
-| Battle notebook | Off | With Battle Y info enabled, open Y in the next offline wild or trainer battle. Left and Right change pages. Up and Down select a Pokémon. B closes the notebook. |
-| Damage estimates | Off | With Battle notebook enabled, compare the active pair's per-hit ranges by move slot in offline singles. |
 | Hunt counter | On | Counts encounters, shinies and soft resets in `hunt.txt`. |
-| Hunt history | Off | On the ZR page, Left and Right browse recorded species. A returns to your current target and B closes the page. |
 | Hunt page (ZR) | On | ZR in the overworld shows the hunt's counts. |
 
 ### PLAY
@@ -180,8 +174,7 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | Follower slot | LEAD | Which party member follows. |
 | Overworld Pokémon | WILD + TOWNS | Wild Pokémon on the map; TOWNS adds residents. |
 | Overworld count | AUTO | How many wild Pokémon can be out at once (up to 5). |
-| Field notes (ZL) | Off | In the field with the normal C-Gear screen, use ZL to see party HP, 18 supplies, seasonal encounters and day care. Left/Right switch pages. Up/Down change habitat. B or ZL closes. Touch returns to the native screen. |
-| ZL / ZR buttons | Off | ZL/ZR as L/R, or as B and Y. Leave off to use Field notes and Hunt history. |
+| ZL / ZR buttons | Off | ZL/ZR as L/R, or as B and Y. |
 | C-Stick | D-PAD | The C-Stick moves like the D-pad. |
 | Special date effects | Off | Holiday and birthday particles. |
 | Auto-run | Off | Run by default; B walks. |
@@ -194,33 +187,17 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Export save | | Copies the save to the `export` folder. |
+| Frame pacing | On | Shows each finished frame exactly once. |
 | Soft reset | On | L+R+START+SELECT restarts the game. |
-| C-Gear wireless | On | The C-Gear searches quietly instead of showing a wireless error. |
-| Online check (test) | On | At launch, tests Wi-Fi and the Nintendo WFC host names and writes the result to `log.txt`. |
-| Low battery warning | On | Shows LOW BATTERY when the battery is nearly empty. |
-
-### AUDIO
-
-| Setting | Default | What it does |
-| --- | --- | --- |
+| Zone prefetch *(exp.)* | On | Learns your routes and loads the next area early. |
+| Boot prefetch *(exp.)* | On | Loads your last area while the title screen is up. |
 | DS pitch clock | On | Sound at the DS's true sample clock. |
 | Low notes in tune | On | Very low notes keep their true pitch. |
 | CPU sound mixer *(exp.)* | On | Mixes sound with the DS sound chip's math. |
 | Sound driver *(exp.)* | ORIGINAL | The game's own sound driver, or PORT for the port's older player. |
 | Loudness | CLEAN | ORIGINAL, CLEAN, LOUD or MAX. Needs the CPU mixer. |
 | DS voice limit | On | 16 channels with the DS's priority rules. |
-| Adaptive audio *(exp.)* | Off | Temporarily adds up to six blocks (about 31 ms) when the CPU mixer or ORIGINAL driver queue runs low. |
-| Mixer target / Audio underruns | Read only | Current target in blocks and the number of times the mixer ran dry since launch. |
 | 3DS sound limiter | Off | The 3DS's own limiter (older behaviour, for comparison). |
-
-### PERF
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| Frame pacing | On | Shows each finished frame exactly once. |
-| Zone prefetch *(exp.)* | On | Learns your routes and loads the next area early. |
-| Boot prefetch *(exp.)* | On | Loads your last area while the title screen is up. |
-| Bottom menu blends *(exp.)* | Off | Use GPU bottom composition for supported single-layer alpha effects. Requires GPU composition on DRAW, bottom composition, bottom fill and sharp scaling. |
 | GPU compositor | DRAW | Compose the screens on the GPU. |
 | GPU compose windows / bottom | On | Also compose windowed scenes and the bottom screen on the GPU. |
 | GPU compose 3D *(exp.)* | On | Keep the top screen on the GPU with the 3D slider up. |
@@ -239,18 +216,15 @@ Rows marked *(exp.)* are experimental and may still need hardware testing.
 | 3D hand-off *(exp.)* | Off | With the 3D worker thread on, hand the field's 3D drawing to it whole, leaving the game more time each frame. |
 | Faster 3D slider *(exp.)* | Off | With the 3D slider up, keep the fast 3D paths running so the field stutters less. |
 | Slider-up 3D in one pass *(exp.)* | Off | With the 3D slider up, draw both eyes' 3D in one go instead of one after the other. Same picture, less waiting each frame. |
-| GPU halfway frames *(exp.)* | Off | Reuse geometry on supported frames with 60 fps field or battles enabled. Requires GPU composition and the slider down. |
 | 60 fps field *(exp.)* | On | In-between pictures in the overworld. |
 | 60 fps battles *(exp.)* | Off | Battles at the DS's full speed. See known issues. |
 | GPU present *(exp.)* | Off | Upscale the top screen on the GPU; shows a few frames late. |
+| C-Gear wireless | On | The C-Gear searches quietly instead of showing a wireless error. |
+| Online check (test) | On | At launch, tests Wi-Fi and the Nintendo WFC host names and writes the result to `log.txt`. |
+| Low battery warning | On | Shows LOW BATTERY when the battery is nearly empty. |
 
 **Hotkeys:** L+R+Y settings, L+R+SELECT scale, L+R+START FPS counter,
 L+R+X+Y screenshot, L+R+START+SELECT soft reset.
-
-The FPS counter shows the rate of distinct top-screen pictures. AVG and
-MAX measure host work. GAP is the longest time between completed host
-presents, including waits. >50 MS counts gaps over 50 ms during the last
-roughly half-second. A static picture can lower FPS without a long GAP.
 
 ## Known issues
 
@@ -265,17 +239,7 @@ roughly half-second. A static picture can lower FPS without a long GAP.
   GTS and Mystery Gift do not work. The online check only writes a test
   result to the log; it doesn't connect you to anything or touch your save.
   You can turn it off in the SYSTEM tab.
-- The optional Battle notebook shows the opposing lineup, base type matchups
-  and your party's IVs and EVs at battle entry. It excludes recorded, link
-  and facility battles. Type matchups omit abilities, items and field effects.
-  In a single wild battle, the catch page compares ten balls at action
-  selection. It includes critical captures, current HP, status and turn
-  bonuses. It shows the odds per throw regardless of bag contents.
-  The optional damage page uses the active pair at action selection.
-  It shows non-critical HP ranges for ordinary attacks in move order.
-  Stat stages, type, same-type bonus, burn and sun or rain are included.
-  It omits items, screens, most abilities and situational move bonuses.
-  “Special rules” means the normal calculation is unsuitable.
+- Battle Y info has no catch odds, damage or trainer pages.
 
 ## Reporting a bug
 

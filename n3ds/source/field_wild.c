@@ -390,7 +390,9 @@ static void ambient_spawn(EncountSystem *sys, unsigned shelter) {
 }
 
 BOOL PbW2_WildPlaceEncounter(EncountSystem *sys, BtlSetup *setup, int encType, u8 nIndex) {
-    if (!wild_mode() || Field_GetResolvedControllerTypeID(sys->field) != FIELDMAP_CTRL_TYPE_GRID) {
+    /* Off must also skip controller queries from the diagnostic below. */
+    if (!wild_mode()) return FALSE;
+    if (Field_GetResolvedControllerTypeID(sys->field) != FIELDMAP_CTRL_TYPE_GRID) {
         static BOOL s_told;
         if (!s_told) {
             s_told = TRUE;
