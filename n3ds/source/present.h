@@ -35,6 +35,8 @@ typedef struct {
     unsigned fps;
     unsigned avgFrameMs10;
     unsigned worstFrameMs10;
+    unsigned worstGapMs10; /* Includes VBlank and waits between host presents. */
+    unsigned slow;         /* Host intervals over 50 ms in this window. */
 } PresentStats;
 bool Present_ReadStats(PresentStats *out);
 

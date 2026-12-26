@@ -24,6 +24,8 @@
 #include "field/weather/field_environment.h"
 #include "follower.h"
 #include "g3_raster.h"
+#include "fps60.h"
+#include "field_transition.h"
 #include "gfl/sound.h"
 #include "log.h"
 #include "pml/poke_party.h"
@@ -388,7 +390,9 @@ static void ambient_spawn(EncountSystem *sys, unsigned shelter) {
 }
 
 BOOL PbW2_WildPlaceEncounter(EncountSystem *sys, BtlSetup *setup, int encType, u8 nIndex) {
-    if (!wild_mode() || Field_GetResolvedControllerTypeID(sys->field) != FIELDMAP_CTRL_TYPE_GRID) {
+    /* Off must also skip controller queries from the diagnostic below. */
+    if (!wild_mode()) return FALSE;
+    if (Field_GetResolvedControllerTypeID(sys->field) != FIELDMAP_CTRL_TYPE_GRID) {
         static BOOL s_told;
         if (!s_told) {
             s_told = TRUE;
@@ -615,9 +619,47 @@ static void track_player(const PbW2FollowerFeed *feed) {
     s_loud = feed->exState == FLD_PLAYER_EXSTATE_CYCLING || (s_stillFrames < 30 && s_fastFrames < 30);
 }
 
+/* Field_Create's zone can stay unchanged across a seamless crossing.
+ * Use the live player zone and check the next few tiles in front. */
+static bool transition_guard(Field *field, bool *edge) {
+    static FieldTransition state;
+    const PbW2FollowerFeed *f = &g_PbW2FollowerFeed;
+    if (!f->valid) {
+        if (state.known) PbW2_Fps60Transition();
+        state.known = false;
+        return true;
+    }
+    u16 zone = Field_GetPlayerStateZoneID(field);
+    bool approaching = false;
+    if (f->faceDir <= DIR_RIGHT) {
+        EncountSystem *sys = Field_GetEncountSystem(field);
+        MapMatrix *matrix = sys && sys->gameData ? GetMapMatrixSystem(sys->gameData) : NULL;
+        int x = f->gridX + 4 * GetDirectionVectorCompX(f->faceDir);
+        int z = f->gridZ + 4 * GetDirectionVectorCompZ(f->faceDir);
+        if (matrix && x >= 0 && z >= 0 && x < 32767 && z < 32767) {
+            VecFx32 probe;
+            ConvGXZToVector(x, z, &probe);
+            if (RangeCheckChunkCoordinateWorld(matrix, probe.x, probe.z)) {
+                u16 next = GetZoneIDAtMatrixXZWorld(matrix, probe.x, probe.z);
+                approaching = next != MATRIX_ZONE_NONE && next != zone;
+            }
+        }
+    }
+    bool crossed = state.known && (state.zone != zone || state.generation != f->mapGeneration);
+    if (FieldTransition_Update(&state, zone, f->mapGeneration, approaching)) {
+        PbW2_Fps60Transition();
+        Log_Line("FIELD", "transition zone=%u generation=%lu edge=%d", zone, (unsigned long)f->mapGeneration, approaching);
+    }
+    if (approaching) PbW2_Fps60Transition();
+    *edge = approaching;
+    return crossed;
+}
+
 void PbW2_WildUpdate(Field *field) {
     int mode = wild_mode();
-    if (!mode || Field_GetResolvedControllerTypeID(field) != FIELDMAP_CTRL_TYPE_GRID) {
+    bool atEdge = false;
+    if (!mode || Field_GetResolvedControllerTypeID(field) != FIELDMAP_CTRL_TYPE_GRID ||
+        transition_guard(field, &atEdge)) {
         if (s_field) PbW2_WildClear();
         return;
     }
@@ -652,12 +694,12 @@ void PbW2_WildUpdate(Field *field) {
     }
     track_player(feed);
     if (s_callCool) --s_callCool;
-    if (mode == 2 && s_townWait == 0) {
+    if (!atEdge && mode == 2 && s_townWait == 0) {
         populate_town(sys, night);
         s_townWait = 120;
     }
     if (s_townWait) --s_townWait;
-    ambient_spawn(sys, shelter);
+    if (!atEdge) ambient_spawn(sys, shelter);
     BOOL moving = s_stillFrames < 30;
     for (unsigned i = 0; i < WILD_COUNT; ++i) {
         FieldWild *wild = &s_wild[i];

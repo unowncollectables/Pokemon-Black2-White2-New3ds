@@ -921,6 +921,149 @@ static BOOL ThrowBall(BtlServerFlow *flow, BattleMon *mon, u16 item) {
     return FALSE;
 }
 
+#ifdef PBW2_N3DS
+#include "battle_notes.h"
+#include "catch_odds.h"
+#include "battle/btl_calc.h"
+#include "battle/btl_field.h"
+
+/* These moves replace the ordinary power, damage, or type calculation.
+ * Leave a visible gap instead of presenting a misleading range. */
+static BOOL pbw2_special_damage(u16 move) {
+    switch (move) {
+    case MOVE_GUILLOTINE: case MOVE_HORN_DRILL: case MOVE_SHEER_COLD: case MOVE_FISSURE:
+    case MOVE_SONIC_BOOM: case MOVE_DRAGON_RAGE: case MOVE_SEISMIC_TOSS: case MOVE_NIGHT_SHADE:
+    case MOVE_SUPER_FANG: case MOVE_COUNTER: case MOVE_MIRROR_COAT: case MOVE_BIDE:
+    case MOVE_ENDEAVOR: case MOVE_FINAL_GAMBIT: case MOVE_METAL_BURST: case MOVE_PRESENT:
+    case MOVE_RETURN: case MOVE_FRUSTRATION: case MOVE_LOW_KICK: case MOVE_GRASS_KNOT:
+    case MOVE_HEAVY_SLAM: case MOVE_HEAT_CRASH: case MOVE_GYRO_BALL: case MOVE_ELECTRO_BALL:
+    case MOVE_MAGNITUDE: case MOVE_FLAIL: case MOVE_REVERSAL: case MOVE_BEAT_UP:
+    case MOVE_ERUPTION: case MOVE_WATER_SPOUT: case MOVE_CRUSH_GRIP: case MOVE_WRING_OUT:
+    case MOVE_TRUMP_CARD: case MOVE_STORED_POWER: case MOVE_PUNISHMENT: case MOVE_SPIT_UP:
+    case MOVE_HIDDEN_POWER: case MOVE_WEATHER_BALL: case MOVE_NATURAL_GIFT: case MOVE_FLING:
+    case MOVE_TECHNO_BLAST: case MOVE_JUDGMENT: case MOVE_TRIPLE_KICK: case MOVE_ROLLOUT:
+    case MOVE_FURY_CUTTER: case MOVE_ICE_BALL: case MOVE_ECHOED_VOICE:
+    case MOVE_FACADE: case MOVE_HEX: case MOVE_ACROBATICS: case MOVE_VENOSHOCK:
+    case MOVE_SMELLING_SALT: case MOVE_WAKE_UP_SLAP: case MOVE_BRINE:
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Follow ServerEvent_CalcDamage's rounding order without running events,
+ * changing simulationDepth, or asking BattleRandom for a roll. */
+static u16 pbw2_damage_roll(u32 base, u32 roll, u32 stab, u32 effect, BOOL burn) {
+    if (effect == TYPE_EFFECTIVENESS_IMMUNE) return 0;
+    u32 value = fixed_round(base * roll / 100, stab);
+    value = TypeEffectivenessPowerMod(value, effect);
+    if (burn) value /= 2;
+    return value ? value : 1;
+}
+
+void PbW2_SampleDamageNotes(BtlServerFlow *flow) {
+    if (!PbW2_DamageNotesEnabled()) return;
+    DamageNotes notes = {0};
+    if (!flow || !flow->mainModule || !flow->pokeCon ||
+        BtlSetup_GetBattleStyle(flow->mainModule) != BTL_STYLE_SINGLE) goto publish;
+    BattleMon *user = PokeCon_GetClientPartyMon(flow->pokeCon, 0, 0);
+    BattleMon *target = PokeCon_GetClientPartyMon(flow->pokeCon, 1, 0);
+    if (!target || !user || IsFainted(user) || IsFainted(target)) goto publish;
+    notes.hp = GetBattleMonStat(target, BATTLEMON_HP);
+    notes.attacker = GetBattleMonSpecies(user);
+    notes.target = GetBattleMonSpecies(target);
+    notes.turn = flow->turnCount + 1;
+    u32 level = GetBattleMonStat(user, BATTLEMON_LEVEL);
+    u32 ability = GetBattleMonStat(user, BATTLEMON_EFFECTIVE_ABILITY);
+    u32 other = GetBattleMonStat(target, BATTLEMON_EFFECTIVE_ABILITY);
+    u32 weather = GetFieldWeather();
+    if (ability == ABILITY_CLOUD_NINE || ability == ABILITY_AIR_LOCK ||
+        other == ABILITY_CLOUD_NINE || other == ABILITY_AIR_LOCK) weather = 0;
+    u8 count = GetBattleMonMoveCount(user);
+    for (u8 i = 0; i < count && i < 4; ++i) {
+        DamageMove *row = &notes.moves[i];
+        u8 maxPP;
+        u16 move = BattleMon_GetMoveInfo(user, i, &row->pp, &maxPP);
+        if (!move) continue;
+        row->type = PML_MoveGetType(move);
+        u32 category = PML_MoveGetCategory(move);
+        if (category != MOVE_CATEGORY_PHYSICAL && category != MOVE_CATEGORY_SPECIAL) {
+            row->kind = NOTE_STATUS;
+            continue;
+        }
+        row->kind = NOTE_SPECIAL_CASE;
+        if (row->type >= 17 || pbw2_special_damage(move)) continue;
+        row->power = PML_MoveGetBasePower(move);
+        if (row->power <= 1) continue;
+        BOOL physical = category == MOVE_CATEGORY_PHYSICAL;
+        BOOL vsDefense = physical || move == MOVE_PSYSHOCK || move == MOVE_PSYSTRIKE || move == MOVE_SECRET_SWORD;
+        u32 attack = GetBattleMonStat(move == MOVE_FOUL_PLAY ? target : user,
+                                      physical ? BATTLEMON_ATTACK : BATTLEMON_SP_ATTACK);
+        u32 defense = GetBattleMonStat(target, vsDefense ? BATTLEMON_DEFENSE : BATTLEMON_SP_DEFENSE);
+        if (!defense || !attack) continue;
+        u32 base = CalcBaseDamage(row->power, attack, level, defense);
+        base = fixed_round(base, WeatherPowerMod(weather, row->type));
+        u32 stab = DoesMonHaveType(user, row->type) ?
+            (ability == ABILITY_ADAPTABILITY ? FX32_CONST(2) : FX32_CONST(1.5)) : FX32_ONE;
+        u32 effect = BtlCalc_GetTypePairEffectiveness(row->type, GetPokeType(target));
+        BOOL burn = physical && GetBattleMonStatus(user) == CONDITION_BURN && ability != ABILITY_GUTS;
+        row->low = pbw2_damage_roll(base, 85, stab, effect, burn);
+        row->high = pbw2_damage_roll(base, 100, stab, effect, burn);
+        row->kind = NOTE_DAMAGE;
+    }
+publish:
+    PbW2_DamageNotesPublish(&notes);
+}
+
+/* Snapshot on the game thread at action selection. Mirror CheckBallCapture
+ * up to the random checks. Neither it nor CheckCriticalCapture is safe to
+ * call for a preview since both consume the live battle RNG. */
+void PbW2_SampleCatchNotes(BtlServerFlow *flow) {
+    static const u16 balls[NOTE_BALL_COUNT] = {
+        ITEM_POKE_BALL, ITEM_GREAT_BALL, ITEM_ULTRA_BALL, ITEM_QUICK_BALL, ITEM_TIMER_BALL,
+        ITEM_DUSK_BALL, ITEM_REPEAT_BALL, ITEM_NET_BALL, ITEM_DIVE_BALL, ITEM_NEST_BALL
+    };
+    if (!PbW2_CatchNotesEnabled() || !flow || !flow->mainModule || !flow->pokeCon ||
+        BtlSetup_GetBattleType(flow->mainModule) != BTL_TYPE_WILD ||
+        !flow->mainModule->setup->pokedex) return;
+    BattleMon *target = PokeCon_GetClientPartyMon(flow->pokeCon, 1, 0);
+    BattleMon *user = PokeCon_GetClientPartyMon(flow->pokeCon, 0, 0);
+    if (!target || !user || IsFainted(target)) return;
+    CatchNotes odds = {0};
+    odds.hp = GetBattleMonStat(target, BATTLEMON_HP);
+    odds.maxHP = GetBattleMonStat(target, BATTLEMON_MAX_HP);
+    if (!odds.hp || odds.hp > odds.maxHP) return;
+    odds.turn = flow->turnCount + 1;
+    fx32 base = FX32_CONST(odds.maxHP * 3 - odds.hp * 2);
+    if (BtlSetup_IsBattleType(flow->mainModule, BTL_SETUP_FLAG_DARK_GRASS))
+        base = FX_MUL(base, GetDarkGrassCaptureMod(flow));
+    base *= (u16)PML_PersonalGetParamSingle(GetBattleMonSpecies(target),
+                                            GetBattleMonStat(target, BATTLEMON_FORM), PERSONAL_CATCH_RATE);
+    u32 count = GetDexCaughtCount(flow->mainModule);
+    fx32 bonus = count > 600 ? FX32_CONST(2.5) : count > 450 ? FX32_CONST(2) :
+                 count > 300 ? FX32_CONST(1.5) : count > 150 ? FX32_ONE :
+                 count > 30 ? FX32_CONST(0.5) : 0;
+    u32 status = GetBattleMonStatus(target);
+    for (unsigned i = 0; i < NOTE_BALL_COUNT; ++i) {
+        fx32 mod = GetBallCaptureMod(flow, user, target, balls[i]);
+        fx32 rate = (u32)FX_MUL(base, mod) / (3 * odds.maxHP);
+        if (status == CONDITION_SLEEP || status == CONDITION_FREEZE)
+            rate = FX_MUL(rate, FX32_CONST(2.5));
+        else if (status == CONDITION_PARALYSIS || status == CONDITION_BURN || status == CONDITION_POISON)
+            rate = FX_MUL(rate, FX32_CONST(1.5));
+        fx32 value = PassPower_ApplyCapture(rate);
+        if (value <= 0) continue;
+        if (value >= FX32_CONST(255)) {
+            odds.tenths[i] = 1000;
+            continue;
+        }
+        unsigned critical = (FX_MUL(value, bonus) / 6) >> FX32_SHIFT;
+        unsigned shake = FX_Div(FX32_CONST(65536), FX_Sqrt(FX_Sqrt(FX_Div(FX32_CONST(255), value)))) >> FX32_SHIFT;
+        odds.tenths[i] = PbW2_CatchTenths(shake, critical);
+    }
+    PbW2_CatchNotesPublish(&odds);
+}
+#endif
+
 // Whether a ball catches its target, with how many times it shakes and whether it was a critical capture
 static BOOL CheckBallCapture(BtlServerFlow *flow, BattleMon *mon, BattleMon *target, u16 item, u8 *shakes,
                              u8 *critical) {

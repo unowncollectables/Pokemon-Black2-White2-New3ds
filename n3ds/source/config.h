@@ -11,10 +11,10 @@
  * - Reads resolve file value -> built-in defaults table -> the
  *   caller's fallback, and are cached per key; a read never touches
  *   the SD card after boot (PbW2_ConfigFileReads proves it).
- * - Writes are write-through: the setter updates the cached line and
- *   rewrites the whole file (staged .tmp + rename, like display.cfg),
- *   so the file and the cache can never disagree. A failed write is
- *   logged loudly, never silent.
+ * - Ordinary setters commit immediately. The settings thread can group
+ *   changes in one Begin/Commit pair for a single file replacement.
+ *   Reads during staging see the committed values. Failed batches retain
+ *   the previous values. Only the settings thread may write.
  *
  * This store is the root dependency for the ported QOL features: new
  * settings register a key here instead of growing display.cfg's
@@ -24,6 +24,8 @@
 void PbW2_ConfigInit(const char *path);
 int PbW2_ConfigGetInt(const char *key, int fallback);
 bool PbW2_ConfigGetBool(const char *key, bool fallback);
+void PbW2_ConfigBegin(void);
+bool PbW2_ConfigCommit(void);
 void PbW2_ConfigSetInt(const char *key, int value);
 void PbW2_ConfigSetBool(const char *key, bool value);
 bool PbW2_ConfigHas(const char *key);

@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include "btl_prof.h"
 #include "g3_fast.h"
+#include "field_depth.h"
+#include "native_wide.h"
 #include "fps60.h"
 #include "g3_intercept.h"
 
@@ -81,6 +83,7 @@ static bool s_hasAlpha[2];
 static unsigned s_nativeDisplayed, s_nativeDraw;
 static unsigned s_nativeReader = NATIVE_BUFFERS;
 static bool s_nativeFrame, s_haveNative;
+static bool s_unitBuffer[NATIVE_BUFFERS];
 /* Async readback (Build 24): display state of the GPU frame currently
  * in flight, recorded when it is queued and applied when it resolves
  * at the next publish. */
@@ -92,25 +95,36 @@ static unsigned s_width = WIDTH, s_displayWidth = WIDTH;
 static bool s_frameCapture, s_publishedCapture;
 static unsigned char s_wideEnabled;
 static bool s_widePrimitive;
+static int s_nativeWide;
+static bool s_unitTop, s_expandField;
+
+void PbW2_G3SetNativeWide(int mode) {
+    __atomic_store_n(&s_nativeWide, mode, __ATOMIC_RELAXED);
+}
+
+bool PbW2_G3NativeUnit(void) {
+#ifdef PBW2_GPU_GEOMETRY
+    return s_nativeReader < NATIVE_BUFFERS && s_unitBuffer[s_nativeReader];
+#else
+    return false;
+#endif
+}
 
 void PbW2_G3SetWide(bool enabled) {
     __atomic_store_n(&s_wideEnabled, enabled, __ATOMIC_RELAXED);
 }
 
 bool PbW2_G3WideCamera(void) {
-    /* D1 attempt (flat-wide lane, Nov 29, 2026): the wide camera
-     * follows the wide_field toggle alone. The POWCNT routing bit
+    /* The wide camera follows wide_field. The POWCNT routing bit
      * (0x04000304 bit 15) no longer narrows the render: when the bit
      * was low the frame was rasterized 256-wide, leaving no margins
      * in memory for the compositor to present, so flat frames fell
      * to bare centre even with wide_field on (uniformity drop D1,
      * class K2). Rendering wide costs ~25% more raster on frames
      * whose margins are then discarded (main engine routed to the
-     * bottom screen, whose present path cannot show sides); the
-     * trade is deliberate, Nate's hardware verdict decides, and
-     * this function is the single revert point. The box test in
-     * g3_intercept.c reads the same decision, so margin-crossing
-     * geometry passes the game's own culling exactly when it can
+     * bottom screen, whose present path cannot show sides).
+     * The box test conservatively includes native margins, so
+     * geometry can pass the game's culling before it needs to
      * be drawn. This decision is shared: start_frame samples
      * s_width once for both the flat frame and the stereo eye
      * frames, so stereo renders follow the toggle the same way. */
@@ -194,6 +208,13 @@ static int s_frameSd;
 static bool s_frameBattle;
 static int s_frameScene = PBW2_G3_SCENE_OTHER;
 static int s_frameStereo2d;
+static unsigned s_fieldLook;
+static FieldDepth s_fieldDepth;
+
+void PbW2_G3RasterSetFieldLook(int mode) {
+    unsigned value = mode == 1 || mode == 2 ? (unsigned)mode : 0;
+    __atomic_store_n(&s_fieldLook, value, __ATOMIC_RELAXED);
+}
 /* Per-draw battle zone override: set by emit_vertex around the two
  * submit_triangle calls that make up ONE quad (or one quad of a
  * quad strip), cleared immediately after. The battle lock's foe
@@ -202,7 +223,7 @@ static int s_frameStereo2d;
  * deriving the zone from each triangle's own mean screen y lets
  * the two halves of a single sprite or backdrop panel take
  * OPPOSITE zones and shear along the shared diagonal by 2e
- * (hardware, Run 25: the split through Snivy's tail and the field
+ * (the split through a battle sprite and the field
  * behind it). While this is set, submit_triangle takes the zone
  * from the whole draw's mean screen y instead of the triangle's.
  * Only the zone SIGN is carried; the magnitude is computed in
@@ -235,6 +256,11 @@ void PbW2_G3RasterSetStereo2dMode(int mode) {
 
 void PbW2_G3RasterNoteBattle(bool inBattle) {
     s_battleNote = inBattle ? 1 : 0;
+}
+
+bool PbW2_G3NativeBounds(void) {
+    int mode = __atomic_load_n(&s_nativeWide, __ATOMIC_RELAXED);
+    return (mode == 1 || mode == 2) && !s_battleNote;
 }
 
 bool PbW2_G3RasterInBattle(void) {
@@ -323,7 +349,7 @@ static LightState s_lights[4];
  * per-light loop. */
 /* grok/mega-perf-10: 256 colours instead of one. Battle models use
  * smooth per-vertex normals, so consecutive NORMALs almost never repeat
- * (Run 36: lit memo 0/658 per battle frame) but the same normals recur
+ * but the same normals recur
  * across a model's strips. The table is direct-mapped on the normal
  * word; an entry counts only under the current generation, which moves
  * on every drop and whenever the vector matrix differs from the one the
@@ -366,7 +392,7 @@ static FogState s_fog;
  * game thread. It used to drain the g3_thread queue from there, which
  * races the game thread's recording: the drain's target went stale and
  * it waited forever, freezing the screen while the game and sound ran
- * on (Nathan's 2026-12-03 log, closing the menu after a sound change).
+ * on after a settings change.
  * The setter now only stores the wish; start_frame, which runs in queue
  * order on whichever thread rasterizes, takes it for the next frame. */
 static bool s_gpuFogSetting = true;
@@ -527,7 +553,7 @@ static void report_geometry_rate(bool gpu, bool reused) {
     if (elapsed >= 4 * ticksPerSecond) {
         unsigned rate = (unsigned)(frames * ticksPerSecond * 10 / elapsed);
         /* The fallback mask rides the periodic line so one read of a
-         * hardware log shows which scenes are leaving the GPU path
+         * diagnostics show which scenes are leaving the GPU path
          * (1 edge, 2 fog, 4 toon, 8 shadow, 16 capacity, 32 batch). */
         Log_Line("PERF", "GX swaps %u.%u fps (%u GPU, %u CPU, %u reused, fallback 0x%02x)",
                  rate / 10, rate % 10, gpuFrames, frames - gpuFrames - reusedFrames, reusedFrames,
@@ -571,6 +597,7 @@ void PbW2_G3RasterSetWBuffer(bool enabled) {
 }
 
 void PbW2_G3RasterReset(void) {
+    field_depth_begin(&s_fieldDepth, 0);
     PbW2_G3DeferDrain(); /* queued commands first (g3_thread) */
     s_requestedWBuffer = false;
     lock_display();
@@ -635,7 +662,7 @@ static void apply_fog(void);
  * g3_replay.c: its contents are dead after publish. */
 typedef struct {
     unsigned width;
-    bool frameCapture, widePrimitive;
+    bool frameCapture, widePrimitive, unitTop, expandField;
     int frameStarted, inPrimitive;
     unsigned primitive, count;
     ClipVertex strip[4];
@@ -673,6 +700,8 @@ void PbW2_G3RasterStateSave(void *dst) {
     RasterState *state = dst;
     state->width = s_width;
     state->frameCapture = s_frameCapture;
+    state->unitTop = s_unitTop;
+    state->expandField = s_expandField;
     state->widePrimitive = s_widePrimitive;
     state->frameStarted = s_frameStarted;
     state->inPrimitive = s_inPrimitive;
@@ -722,6 +751,8 @@ void PbW2_G3RasterStateRestore(const void *src) {
     const RasterState *state = src;
     s_width = state->width;
     s_frameCapture = state->frameCapture;
+    s_unitTop = state->unitTop;
+    s_expandField = state->expandField;
     s_widePrimitive = state->widePrimitive;
     s_frameStarted = state->frameStarted;
     s_inPrimitive = state->inPrimitive;
@@ -946,7 +977,23 @@ static void start_frame(void) {
             s_frameStereoActive = true;
         }
     }
+    s_unitTop = NativeWide_UsesUnit(__atomic_load_n(&s_nativeWide, __ATOMIC_RELAXED),
+                                    r->wide && !s_frameCapture, s_frameScene == PBW2_G3_SCENE_FIELD);
+    s_expandField = s_unitTop && s_frameScene == PBW2_G3_SCENE_FIELD && !s_frameStereoActive;
+    /* Sample once before either eye. Scene changes and the slider
+     * reset the samples before the next field can consume them. */
+    unsigned look = s_frameStereoActive && s_frameScene == PBW2_G3_SCENE_FIELD
+                        ? __atomic_load_n(&s_fieldLook, __ATOMIC_RELAXED) : 0;
+    field_depth_begin(&s_fieldDepth, look);
 #ifdef PBW2_GPU_GEOMETRY
+    if (look) {
+        static unsigned frames, mapped;
+        mapped += s_fieldDepth.gain > 0;
+        if (++frames == 300) {
+            Log_Line("PERF", "field depth: %u/%u frames adapted, look %u", mapped, frames, look);
+            frames = mapped = 0;
+        }
+    }
     s_reusedFrame = false;
     s_gpuFrame = r->pica;
     if (s_gpuFrame && s_edgeEnabled && !r->picaSkipEdges) {
@@ -1280,23 +1327,26 @@ static u16 sample_texture(const Texture *t, float s, float v, unsigned *alpha) {
  * wide stereo frames the backdrop was still clipped at exactly the
  * presented edge — and each eye's per-vertex shift (far content
  * moves a full sd px outward) then vacated an sd-wide strip of
- * clear colour on the eye's inner edge (Run 24: "left eye has a
- * border on right, right eye has a border on left in 3d"). With
+ * clear colour on the eye's inner edge. With
  * the allowance on top, submitted backdrop geometry survives the
  * clip out to 1.25 + sd/128 and the shifted eyes stay covered to
  * the edge. Narrow stereo frames are unchanged (their base is w,
  * where max and sum already agreed). */
 static float clip_limit_x(const Vertex *v) {
-    float limit = s_widePrimitive ? 1.25f * v->w : v->w;
+    float limit = s_widePrimitive ? (s_expandField ? 1.5625f : 1.25f) * v->w : v->w;
     if (s_frameStereoActive) {
         limit += (float)s_frameSd * (v->w * (1.0f / 128.0f));
     }
     return limit;
 }
 
+static inline float clip_limit_y(const Vertex *v) {
+    return s_expandField && s_widePrimitive ? 1.25f * v->w : v->w;
+}
+
 static float plane_distance(const Vertex *v, unsigned plane) {
     float coordinate = plane < 2 ? v->x : (plane < 4 ? v->y : v->z);
-    float limit = plane < 2 ? clip_limit_x(v) : v->w;
+    float limit = plane < 2 ? clip_limit_x(v) : plane < 4 ? clip_limit_y(v) : v->w;
     return limit + ((plane & 1) ? -coordinate : coordinate);
 }
 
@@ -2035,8 +2085,7 @@ static float repeat_shift(float a, float b, float c, float period) {
  * dozen. Trace frames only. */
 static void log_shown_variety(unsigned frame) {
     /* A GPU-composed frame read nothing back, so s_display still holds
-     * an older image, often a fade's single colour (Run 47: "1 colours"
-     * on every composed frame in Floccesy Town). */
+     * an older image, often a fade's single colour. */
     if (__atomic_load_n(&s_publishedGc, __ATOMIC_RELAXED) && !(s_nativeFrame && s_haveNative)) {
         Log_Line("GPU", "scene frame %u: 3D layer on screen was composed on the GPU and not read back; no colour count",
                  frame);
@@ -2196,6 +2245,23 @@ static void draw_prof_frame(u64 start) {
     memset(&s_drawProf, 0, sizeof s_drawProf);
 }
 
+/* Preflight before writing either picture. A triangle whose three
+ * vertices use different transforms stays on the CPU halfway path. */
+static bool plan_mid_shader(bool wBuffer) {
+    unsigned prev = ~0u;
+    for (unsigned i = 0; i < s_gpuCount; ++i) {
+        const u16 *runs = s_gpuTriangles[i].run;
+        if (runs[0] != runs[1] || runs[0] != runs[2]) return false;
+        if (runs[0] == prev) continue;
+        float rows[16];
+        if (!PbW2_Fps60MidMatrix(runs[0], wBuffer, rows)) return false;
+        if (s_unitTop && s_nativeFrame) NativeWide_MidMatrix(rows);
+        if (!PbW2_PicaPlanMid(i, rows)) return false;
+        prev = runs[0];
+    }
+    return s_gpuCount != 0;
+}
+
 static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *textures, bool wBuffer,
                                  float depthScale, float clearDepth, bool trace, int pairRole) {
     u64 eyeStart = svcGetSystemTick();
@@ -2246,7 +2312,25 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
      * tick; the second walk is the real picture, as before. A failure
      * in the first walk only drops the in-between picture. */
     bool mid = eye == 0 && !pairRole && s_fps60Frame, midFailed = false;
-    if (mid) PbW2_Fps60MidBegin();
+    bool shaderMid = false;
+    unsigned nextSpan = 0;
+    if (mid) {
+        PbW2_Fps60MidBegin();
+        if (PbW2_PicaMidShader()) {
+            static unsigned attempted, accepted;
+            shaderMid = plan_mid_shader(wBuffer);
+            accepted += shaderMid;
+            if (++attempted == 240) {
+                Log_Line("PERF", "GPU halfway: %u/%u frames reused vertex data, %u CPU walks",
+                         accepted, attempted, attempted - accepted);
+                attempted = accepted = 0;
+            }
+            if (shaderMid) {
+                PbW2_Fps60MidEnd(true);
+                mid = false;
+            }
+        }
+    }
     u32 clear = s_fog.gpu ? fogged_clear(s_clearColor) : s_clearColor;
     u32 color = ((clear & 31) * 255 / 31) << 24 | (((clear >> 5) & 31) * 255 / 31) << 16
                 | (((clear >> 10) & 31) * 255 / 31) << 8 | ((clear >> 16) & 31) * 255 / 31;
@@ -2269,6 +2353,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
 walk:
     stats = trace && !mid && walkEye == eye;
     for (unsigned i = 0; i < s_gpuCount; ++i) {
+        if (shaderMid && i == nextSpan) nextSpan = PbW2_PicaMarkMid(i);
         const GpuTriangle *tri = &s_gpuTriangles[i];
         unsigned material = tri->material;
         const Texture *tex = &s_gpuMaterials[material];
@@ -2314,6 +2399,13 @@ walk:
                 p->s * w * invWidth[material], p->t * w * invHeight[material],
                 p->r * w / 31.0f, p->g * w / 31.0f, p->b * w / 31.0f, alphaFloat,
             };
+        }
+        /* Keep interpolation in DS coordinates until the final GPU projection. */
+        if (s_unitTop && s_nativeFrame) {
+            for (unsigned j = 0; j < 3; ++j) {
+                vertex[j].x *= 0.8f;
+                vertex[j].y *= 0.8f;
+            }
         }
         /* Keep repeating coordinates nonnegative. Moving an entire
          * triangle by a whole repeat period preserves perspective and
@@ -2404,6 +2496,7 @@ walk:
             return refuse_pica(PBW2_GPU_REFUSE_ARENA);
         }
     }
+    if (shaderMid) PbW2_PicaUseMidPlan();
     if (mid) {
         bool kept = PbW2_PicaFinishMid(!midFailed);
         PbW2_Fps60MidEnd(kept);
@@ -2428,12 +2521,14 @@ walk:
         for (s_nativeDraw = 0; s_nativeDraw < NATIVE_BUFFERS; ++s_nativeDraw) {
             if (s_nativeDraw != s_nativeDisplayed && s_nativeDraw != s_nativeReader) break;
         }
+        s_unitBuffer[s_nativeDraw] = s_unitTop;
         unlock_display();
     }
     bool native = eye == 0 && s_nativeFrame;
     PbW2_PicaSetFrameWidth(s_width, native ? s_nativeFrames[s_nativeDraw] : NULL, s_drawAlpha[eye],
                            native ? s_nativeAlpha[s_nativeDraw] : NULL);
     PbW2_PicaSetNativeFine(native ? s_nativeFine[s_nativeDraw] : NULL);
+    PbW2_PicaSetNativeUnit(native && s_unitTop);
     /* A capture frame must read back its own pixels, not the previous
      * frame's: force this finish synchronous under async readback.
      * Stereo frames force it too — unless this eye is part of a
@@ -2495,8 +2590,13 @@ walk:
         PbW2_GpuComposeNoteStereoTranslucent();
     }
     if (s_gcStereo && eye == 1 && !PbW2_PicaGcStereoLeftDone()) s_gcStereo = false;
-    if (s_gcStereo) PbW2_PicaArmGcStereo(&s_gcFrame, eye);
-    else if (native && PbW2_GpuComposeBuildFrame(&s_gcFrame)) PbW2_PicaArmGc(&s_gcFrame);
+    if (s_gcStereo) {
+        s_gcFrame.unitScale = s_unitTop;
+        PbW2_PicaArmGcStereo(&s_gcFrame, eye);
+    } else if (native && PbW2_GpuComposeBuildFrame(&s_gcFrame)) {
+        s_gcFrame.unitScale = s_unitTop;
+        PbW2_PicaArmGc(&s_gcFrame);
+    }
     if (!draw_finished(finishStart, PbW2_PicaFinish(color, clearDepth, target)))
         return refuse_pica(PBW2_GPU_REFUSE_FRAME_BEGIN);
     s_eyesOnePass = walkEye == 1 && PbW2_PicaTakeBothEyes();
@@ -2523,7 +2623,9 @@ static const char *pair_fail_name(int reason) {
  * back normally. */
 static bool reuse_keeps_gc(void) {
     if (!__atomic_load_n(&s_publishedGc, __ATOMIC_RELAXED)) return true;
-    return s_nativeFrame && PbW2_GpuComposeBuildFrame(&s_gcFrame) && PbW2_PicaGcRecompose(&s_gcFrame);
+    if (!s_nativeFrame || !PbW2_GpuComposeBuildFrame(&s_gcFrame)) return false;
+    s_gcFrame.unitScale = s_unitTop;
+    return PbW2_PicaGcRecompose(&s_gcFrame);
 }
 
 static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
@@ -2539,7 +2641,7 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
     s_nativeFrame = s_width == WIDE_WIDTH && !(reg_GX_DISPCAPCNT & REG_GX_DISPCAPCNT_E_MASK) &&
                     !s_frameStereoActive;
     PicaFrameKey frame = {
-        s_gpuCount, s_gpuMaterialCount, s_width, s_alphaRef, s_alphaTest | (s_nativeFrame << 1) | ((swapFlags & 3) << 2),
+        s_gpuCount, s_gpuMaterialCount, s_width, s_alphaRef, s_alphaTest | (s_nativeFrame << 1) | ((swapFlags & 3) << 2) | (s_unitTop << 4) | (s_expandField << 5),
         s_clearColor, s_clearDepth, fog_key(),
     };
     bool trace = scene_trace_frame(s_sceneSwaps);
@@ -2644,8 +2746,7 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
             /* Perf round 3: name the refusal. The old line fired
              * once per boot and claimed stereo "stays force-sync";
              * in fact the degrade is per-frame and the next frame
-             * retries (Run 26: one refusal amid a texture-cache
-             * eviction storm, pairs flowing again the next window).
+             * retries after a temporary texture-cache eviction storm.
              * Log the first occurrence of each reason with its
              * running count; the counts themselves ride the next
              * occurrence of another reason, so a log reader can
@@ -2952,8 +3053,7 @@ static void submit_triangle_impl(const ClipVertex *a, const ClipVertex *b, const
              * screen x, but Gen 5's backdrop is continuous 3D
              * scenery: a per-polygon gradient shifted every polygon
              * by its own amount and sheared the stage along polygon
-             * boundaries all over it (Run 20: the background
-             * "split... like seams"). The offset is therefore
+             * boundaries. The offset is therefore
              * quantised to two zones stepped on the draw's mean
              * screen y against the battle split row: every
              * foe-zone polygon takes the gradient's deep endpoint
@@ -2989,19 +3089,26 @@ static void submit_triangle_impl(const ClipVertex *a, const ClipVertex *b, const
             for (unsigned i = 0; i < count; ++i) shR[i] = base + e;
         } else {
             float par[12];
+            if (s_fieldDepth.mode) {
+                bool centre = fabsf(input[0].x - s_width * 0.5f) < 25.6f &&
+                              fabsf(input[0].y - HEIGHT * 0.5f) < 24.0f;
+                field_depth_add(&s_fieldDepth, input[0].w, input[0].z, centre);
+            }
             bool degenerate = false;
             for (unsigned i = 0; i < count; ++i) {
                 float zf = input[i].z;
                 float wClip = 1.0f / input[i].w;
                 if (wClip < 1e-3f || zf < -0.001f || zf > 1.001f) degenerate = true;
                 float z2 = zf * zf, z4 = z2 * z2;
-                par[i] = 0.3f + 0.7f * z4 * z4;
+                par[i] = s_fieldDepth.gain > 0 ? field_depth_shift(&s_fieldDepth, input[i].w)
+                                               : 0.3f + 0.7f * z4 * z4;
             }
             if (degenerate) {
                 /* One bad vertex flattens the whole triangle to the
-                 * uniform 0.65 parallax so it cannot shear between
+                 * uniform parallax so it cannot shear between
                  * the eyes. */
-                for (unsigned i = 0; i < count; ++i) par[i] = 0.65f;
+                float uniform = s_fieldDepth.gain > 0 ? 0.25f : 0.65f;
+                for (unsigned i = 0; i < count; ++i) par[i] = uniform;
             } else if ((s_texture >> 26) & 7) {
                 /* Sprite rule: a small textured quad (<= 64 x 64
                  * texels) takes one parallax from its feet — the
@@ -3078,8 +3185,7 @@ static bool arm_draw_zone(const ClipVertex *v0, const ClipVertex *v1,
  * vertex's clip coordinates are a pure function of its three 4.12
  * coordinates and the clip matrix, and field geometry submits the
  * same corner again and again (quads and strips sharing edges, tiles
- * sharing corners) under one matrix. 256 direct-mapped entries (64
- * until the Run 38 Pokemon Center profile showed an 18% hit rate)
+ * sharing corners) under one matrix. 256 direct-mapped entries
  * keyed on the coordinates, tagged with an epoch that moves whenever the clip
  * matrix content differs from the memo's copy (compared in full on
  * every vertex, like the lighting memo), so a hit returns the floats
@@ -3164,9 +3270,9 @@ static void emit_vertex(const MtxFx44 *clip, const MtxFx44 *tex) {
                 s_vertexColor & 31, (s_vertexColor >> 5) & 31, (s_vertexColor >> 10) & 31};
     /* A strip or quad can submit a vertex more than once. Its clip
      * coordinates are already fixed at emission, so classify it once. */
-    float limit = clip_limit_x(&v);
+    float limit = clip_limit_x(&v), limitY = clip_limit_y(&v);
     unsigned outside = (v.x < -limit) | ((v.x > limit) << 1)
-                     | ((v.y < -v.w) << 2) | ((v.y > v.w) << 3)
+                     | ((v.y < -limitY) << 2) | ((v.y > limitY) << 3)
                      | ((v.z < -v.w) << 4) | ((v.z > v.w) << 5);
     ClipVertex *current = &s_strip[s_count & 3];
     *current = (ClipVertex){v, outside, FPS60_NO_RUN};
@@ -3384,6 +3490,14 @@ static void publish_swap(u32 flags, bool afterVBlank) {
             s_xformValid = true;
         }
         unlock_display();
+    } else if (PbW2_PicaAsyncPending()) {
+        /* Failed fence. Keep the pending image and its original scene,
+         * width and eye metadata together for the next publish. */
+        PbW2_Fps60EndFrame(false, true);
+        s_fps60Frame = false;
+        s_previousGpuFrame = false;
+        s_frameStarted = s_inPrimitive = 0;
+        return;
     }
     if (s_gpuFrame && !render_with_pica(flags, afterVBlank)) {
         if (s_gpuCount) {
@@ -3713,8 +3827,7 @@ void PbW2_G3RasterCommand(u32 op, const u32 *p, const MtxFx44 *clip,
  * Near pixels cross in front with the opposite sign, and the offset
  * vanishes at the convergence depth 0.35. Builds 18-22 shipped this
  * offset with the opposite sign, which put the far plane in front of
- * the screen and near geometry behind it (Run 15: stereo "does not
- * look proper"). */
+ * the screen and near geometry behind it. */
 static int stereo_sample_offset(int eyeShiftPx, bool hasDepth, float depthNorm) {
     if (!hasDepth) return -eyeShiftPx;
     return -(int)lroundf(eyeShiftPx * (depthNorm - 0.35f) * (1.0f / 0.65f));
@@ -3877,11 +3990,8 @@ bool PbW2_G3RasterCompositeStereo(u16 *rgb565, const u8 *window, u8 *planes, u16
         /* One unambiguous line per change of the stereo path or its
          * magnitude — engagement, slider moves, renderer/depth
          * transitions — naming the path actually compositing the
-         * eyes and the disparity in use. (Run 15's log could not say
-         * which path produced its 3D: with the GPU renderer every
-         * frame is replay-ineligible and publishes no depth, so the
-         * uniform reprojection ran with nothing in the log to show
-         * it.) */
+         * eyes and the disparity in use. With the GPU renderer
+         * frames are replay-ineligible and publish no depth. */
         int mode = transform ? 3 : (replay ? 2 : (hasDepth ? 1 : 0));
         int mag = eyeShiftPx < 0 ? -eyeShiftPx : eyeShiftPx;
         if (mode != s_stereoLogMode || mag != s_stereoLogMag) {

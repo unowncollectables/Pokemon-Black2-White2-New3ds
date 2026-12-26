@@ -8,6 +8,8 @@
  *   ./fps60_host
  */
 #include "fps60.h"
+#include "native_wide.h"
+#include "field_transition.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -43,6 +45,36 @@ static void check(const char *what, double got, double want, double tol) {
     if (fabs(got - want) > tol) { printf("FAIL %s: got %f want %f\n", what, got, want); ++fails; }
 }
 
+/* Match the four dp4s in g3_mid.v.pica against the CPU path, including
+ * perspective division, camera fallback, and the stored depth sign. */
+static void check_mid(uint16_t run, const float v[9], unsigned width, bool wBuffer) {
+    float rows[16], m[9];
+    memcpy(m, v, sizeof m);
+    PbW2_Fps60MidVertex(run, m);
+    if (!PbW2_Fps60MidMatrix(run, wBuffer, rows)) {
+        if (!wBuffer) { printf("FAIL shader matrix rejected\n"); ++fails; }
+        return;
+    }
+    float w = 1 / v[3], mw = 1 / m[3];
+    float in[] = {(v[0] * 2 / width - 1) * w, (v[1] / 96 - 1) * w,
+                  wBuffer ? 0.25f - w : -v[2] * w, w};
+    float want[] = {(m[0] * 2 / width - 1) * mw, (m[1] / 96 - 1) * mw,
+                    wBuffer ? 0.25f - mw : -m[2] * mw, mw};
+    for (int i = 0; i < 4; ++i) {
+        float out = 0;
+        for (int j = 0; j < 4; ++j) out += rows[4 * i + j] * in[j];
+        check("shader", out, want[i], 0.0001);
+    }
+    NativeWide_MidMatrix(rows);
+    in[0] *= 0.8f;
+    in[1] *= 0.8f;
+    for (int i = 0; i < 4; ++i) {
+        float out = 0;
+        for (int j = 0; j < 4; ++j) out += rows[4 * i + j] * in[j];
+        check("native shader", out, i < 2 ? 0.8f * want[i] : want[i], 0.0001);
+    }
+}
+
 int main(void) {
     const uint32_t vp = 0 | (0 << 8) | (255u << 16) | (191u << 24);
     const int16_t verts[4][3] = {{-4096, 0, 0}, {4096, 0, 0}, {0, 4096, -8192}, {2048, -2048, 4096}};
@@ -52,6 +84,8 @@ int main(void) {
     camera(mid, 0.5, 9.5, 0.25);
     PbW2_Fps60SetMode(1);
     PbW2_Fps60EndFrame(true, false); /* start recording */
+    float rows[16];
+    if (PbW2_Fps60MidMatrix(FPS60_NO_RUN, false, rows)) ++fails;
     /* tick 1: camera a; also an extra mesh that will vanish */
     for (int i = 0; i < 4; ++i) PbW2_Fps60Run(a, vp, verts[i]);
     s_tick = 1000;
@@ -68,6 +102,9 @@ int main(void) {
         project(mid, verts[i], 320, vp, want);
         /* the halfway clip position: average of the two clip positions,
          * which for this test equals the halfway camera (linear in tx, tz) */
+        check_mid(runs[i], v, 320, false);
+        check_mid(runs[i], v, 320, true);
+        check_mid(FPS60_NO_RUN, v, 320, false);
         PbW2_Fps60MidVertex(runs[i], v);
         for (int k = 0; k < 4; ++k) check("pos", v[k], want[k], k == 3 ? 1e-4 : 0.05);
         check("s", v[4] / v[3], 3.0, 1e-3);
@@ -102,6 +139,77 @@ int main(void) {
         PbW2_Fps60EndFrame(true, false);
     }
     if (!on) { printf("FAIL never came back on\n"); ++fails; } else printf("back on after %d frames\n", on);
+    if (!on || on > 6) { printf("FAIL slow recovery %d\n", on); ++fails; }
+    /* Loading spikes and repeated slow sections must never accumulate
+     * an escalating lockout. Alternate intervals with measured field jitter. */
+    for (int round = 0; round < 8; ++round) {
+        for (int f = 0; f < 70; ++f) {
+            for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+            double ms = f < 20 ? 40.0 : f == 36 ? 330.0 : f % 10 == 0 ? 50.0 : 33.4;
+            s_tick += (uint64_t)(ms * 268111.856);
+            bool drawn = PbW2_Fps60Prepare(true, 1, 320);
+            if ((f == 19 && drawn) || (ms >= 50.0 && drawn) || (f >= 27 && ms < 36 && !drawn)) {
+                printf("FAIL cadence round %d frame %d\n", round, f);
+                ++fails;
+            }
+            PbW2_Fps60EndFrame(true, false);
+        }
+    }
+    /* Repeated three-refresh intervals can use GPU-only field poses.
+     * Pauses, reused pictures, stereo and failed plans must disarm them. */
+    PbW2_Fps60Reset();
+    for (int f = 0; f < 120; ++f) {
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        bool shader = f != 24;
+        bool gc = f != 40;
+        bool reused = f == 56;
+        double ms = f == 72 ? 75.0 : f == 92 ? 16.7 : f >= 108 ? 33.4 : 50.0;
+        s_tick += (uint64_t)(ms * 268111.856);
+        bool ok = PbW2_Fps60PrepareGpu(gc, 1, 320, shader);
+        bool extra = PbW2_Fps60ShaderOnly();
+        if (f == 12) {
+            if (!extra) ++fails;
+            PbW2_Fps60ShaderDeclined();
+            if (PbW2_Fps60ShaderOnly()) ++fails;
+        }
+        if (f == 84) PbW2_Fps60NoteNoSet();
+        if ((f < 6 && ok) || (ok && ms == 50.0 && !extra) ||
+            ((f == 13 || f == 24 || f == 25 || f == 40 || f == 41 || f == 57 ||
+              f == 72 || f == 73 || f == 85 || f == 92 || f == 93) && ok) ||
+            ((f == 10 || f == 20 || f == 34 || f == 51 || f == 67 || f == 82 || f == 103) && !extra) ||
+            (f >= 114 && (!ok || extra))) {
+            printf("FAIL adaptive frame %d\\n",f);
+            ++fails;
+        }
+        PbW2_Fps60EndFrame(true, reused);
+    }
+    for (int f = 0; f < 20; ++f) {
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        s_tick += (uint64_t)((f == 13 ? 50.0 : 33.4) * 268111.856);
+        if (PbW2_Fps60PrepareGpu(true, 1, 320, true) && f == 13) ++fails;
+        PbW2_Fps60EndFrame(true, false);
+    }
+    /* Exercise seamless travel, backtracking and a same-zone reload.
+     * Signal the boundary while geometry is being recorded. */
+    FieldTransition crossing = {0};
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        unsigned zone = pass == 1 ? 444 : 446;
+        unsigned generation = pass == 3 ? 2 : 1;
+        for (unsigned f = 0; f < 42; ++f) {
+            bool edge = f >= 36;
+            bool changed = FieldTransition_Update(&crossing, zone, generation, edge);
+            if (changed != (f == 0 || f == 36)) ++fails;
+            for (int i = 0; i < 4; ++i) {
+                PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+                if (i == 1 && (changed || edge)) PbW2_Fps60Transition();
+            }
+            s_tick += (uint64_t)((pass & 1 ? 50.0 : 33.4) * 268111.856);
+            bool ok = PbW2_Fps60PrepareGpu(true, 1, 320, true);
+            if ((ok && (edge || f < 12)) || (!ok && f >= 20 && !edge)) ++fails;
+            PbW2_Fps60EndFrame(true, false);
+        }
+    }
+    PbW2_Fps60Reset();
     /* two copies of one mesh drawn in the other order next tick: each
      * pairs with its own copy (the one that moved least) */
     {

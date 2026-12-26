@@ -41,3 +41,21 @@
 | ZL/ZR and C-stick button modes (setting idea only; `n3ds/source/input.c` authored for B2W2) | [Pokemon-HeartGold-SoulSilver-New3ds](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds) `soulsilver3ds/platform` input settings | GPL-3.0-or-later |
 | soc:U IPC command numbers and buffer layouts (socket, connect, poll, fcntl, send/recv through static buffers, gethostbyname, gethostid, context setup and shutdown), re-sent under the port's own names in `n3ds/source/net_soc.c` because the game's GameSpy code owns the BSD socket names | [libctru](https://github.com/devkitPro/libctru) `libctru/source/services/soc/` | zlib |
 | Wireless staging and the online check's questions (3DS sockets, community DNS redirect, conntest first; reference, no code copied) | [Pokemon-HeartGold-SoulSilver-New3ds](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds) `docs/WIRELESS.md` and `soulsilver3ds/platform/ss3ds_net.c` | GPL-3.0-or-later |
+
+## Halfway vertex reuse
+
+The optional `fps60_gpu` path follows the matrix-run and shared vertex buffer design in
+[the SoulSilver port's g3gpu.c](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds/blob/main/soulsilver3ds/platform/g3gpu.c)
+(GPL-3.0). The coordinate conversion, span planning and shader here target the B2W2 rasterizer.
+
+## Bottom-screen menu blending
+
+The optional `gpu_b_alpha` path adapts the two-picture blend from
+[SoulSilver's gpucomp.c](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds/blob/main/soulsilver3ds/platform/gpucomp.c)
+(GPL-3.0). B2W2 uses RGB5A1 tags and its own five-bit channel arithmetic.
+
+## Adaptive stereoscopic field depth
+
+`field_depth.h` adapts the DEEP and POP field depth model in
+[SoulSilver's g3soft.cpp](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds/blob/main/soulsilver3ds/platform/g3soft.cpp)
+(GPL-3.0). The B2W2 rasterizer bins reciprocal W directly after clipping.

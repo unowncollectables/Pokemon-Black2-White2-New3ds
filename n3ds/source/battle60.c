@@ -40,7 +40,7 @@
 static struct {
     u64 windowStart, lastTick;
     unsigned ticks, draws, late;
-    bool odd, on;
+    bool odd, on, stalled;
 } s_b60;
 
 static void battle60_log(u64 now) {
@@ -64,6 +64,11 @@ int PbW2_Battle60SkipDraw(void) {
         s_b60.on = on;
         s_b60.odd = false;
     }
+    /* Refresh immediately on resuming from a long stall. Only do this
+     * on entry, so a sustained slow scene still gets its skipped draws. */
+    bool stalled = s_b60.lastTick && now - s_b60.lastTick >= (u64)(TICKS_PER_MS * 100.0);
+    if (stalled && !s_b60.stalled) s_b60.odd = false;
+    s_b60.stalled = stalled;
     /* A gap of over a second is a new battle or a pause, not a tick. */
     if (s_b60.lastTick && now - s_b60.lastTick < (u64)(TICKS_PER_MS * 1000.0)) {
         if (now - s_b60.lastTick > (u64)(TICKS_PER_MS * 20.0)) ++s_b60.late;

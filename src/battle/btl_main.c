@@ -36,6 +36,7 @@
 #ifdef PBW2_N3DS
 #include "g3_raster.h"
 #include "pbw2_hunt.h"
+#include "battle_notes.h"
 #endif
 #include "nitro/hw.h"
 #include "pml/poke_party.h"
@@ -175,6 +176,65 @@ static inline BOOL BtlMainSeq_Run(BtlMainSeq *seq) {
 
 
 #ifdef PBW2_N3DS
+/* Read only ordinary offline setup parties. Work on a copy because
+ * PokeParty_GetParam temporarily decrypts its argument. The LCD gets
+ * values, never a party pointer or a reference to an overlay. */
+static unsigned pbw2_collect_party(PokeParty *party, BattleNoteMon *out, BOOL player) {
+    unsigned used = 0;
+    int count = party ? PokeParty_GetPkmCount(party) : 0;
+
+    for (int i = 0; i < count && i < 6; ++i) {
+        PartyPkm *source = PokeParty_GetPkm(party, i);
+        if (!source) continue;
+        PartyPkm copy = *source;
+        if (PokeParty_GetParam(&copy, PKM_PARAM_EGG_OR_BAD_EGG, NULL)) continue;
+        u32 species = PokeParty_GetParam(&copy, PKM_PARAM_SPECIES, NULL);
+        if (!species || species > 649) continue;
+
+        BattleNoteMon *mon = &out[used++];
+        mon->species = (u16)species;
+        mon->level = (u8)PokeParty_GetParam(&copy, PKM_PARAM_LEVEL, NULL);
+        u16 name[11] = {0};
+        PokeParty_GetParam(&copy, PKM_PARAM_NICKNAME_RAW, name);
+        for (int j = 0; j < 10 && name[j] && name[j] != 0xffff; ++j)
+            mon->name[j] = name[j] >= 32 && name[j] < 127 ? (char)name[j] : '?';
+        if (player) {
+            for (int j = 0; j < 6; ++j) {
+                mon->iv[j] = (u8)PokeParty_GetParam(&copy, PKM_PARAM_IV_HP + j, NULL);
+                mon->ev[j] = (u8)PokeParty_GetParam(&copy, PKM_PARAM_EV_HP + j, NULL);
+            }
+        } else {
+            u8 a = (u8)PokeParty_GetParam(&copy, PKM_PARAM_TYPE1, NULL);
+            u8 b = (u8)PokeParty_GetParam(&copy, PKM_PARAM_TYPE2, NULL);
+            mon->type[0] = a;
+            mon->type[1] = b;
+            if (a >= 17 || b >= 17) continue;
+            for (u8 t = 0; t < 17; ++t) {
+                u32 effect = GetTypeEffectiveness(t, a);
+                if (a != b) effect = GetTypeEffectivenessMultiplier(effect, GetTypeEffectiveness(t, b));
+                mon->matchup[t] = (u8)effect;
+            }
+        }
+    }
+    return used;
+}
+
+static void pbw2_collect_notes(BtlSetup *setup) {
+    if (!PbW2_BattleNotesEnabled() || !setup || setup->fieldSituation.recPlay || setup->fieldSituation.commMode ||
+        setup->fieldSituation.netHandle || (setup->battleType != BTL_TYPE_TRAINER && setup->battleType != BTL_TYPE_WILD))
+        return;
+    unsigned mode = setup->fieldSituation.multiMode;
+    if (mode == BTL_MULTI_MODE_NET_VS_AI || mode == BTL_MULTI_MODE_NET_VS_NET) return;
+
+    BattleNotes notes = {0};
+    notes.wild = setup->battleType == BTL_TYPE_WILD;
+    notes.playerCount = pbw2_collect_party(setup->party[0], notes.player, TRUE);
+    notes.foeCount = pbw2_collect_party(setup->party[1], notes.foe, FALSE);
+    if (mode == BTL_MULTI_MODE_TRAINER_1V2 || mode == BTL_MULTI_MODE_TRAINER_2V2)
+        notes.foeCount += pbw2_collect_party(setup->party[3], notes.foe + notes.foeCount, FALSE);
+    PbW2_BattleNotesPublish(&notes);
+}
+
 /* Pack C: publish a wild encounter to the hunt sidecar / Y overlay.
  * Read-only observation of the setup party. Rec playback is ignored. */
 static void pbw2_note_wild_start(BtlSetup *setup) {
@@ -312,6 +372,7 @@ BOOL BtlMain_ProcInit(GameProc *proc, u32 *state, void *param, void *work) {
                 IncRecord(mainModule, 4);
             }
 #ifdef PBW2_N3DS
+            pbw2_collect_notes(mainModule->setup);
             pbw2_note_wild_start(mainModule->setup);
 #endif
             return TRUE;
@@ -370,6 +431,7 @@ BOOL BtlMain_ProcExit(GameProc *proc, u32 *state, void *param, void *work) {
     /* Stereo parallax scene signal: battle over (the exit is a
      * master-brightness fade; the lock releases with the proc). */
     PbW2_G3RasterNoteBattle(FALSE);
+    PbW2_BattleNotesPublish(NULL);
     pbw2_note_wild_end(mainModule->setup);
 #endif
     switch (*state) {

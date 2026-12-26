@@ -4,6 +4,104 @@ Self-contained notes so another agent can take over this New 3DS port.
 Phases: [PLAN.md](PLAN.md). Build extras: [BUILDING.md](BUILDING.md).
 Short rules pointer: [AGENTS.md](../AGENTS.md).
 
+## 3D look
+
+LOOK > 3D look defaults to CLASSIC. With stereo parallax and the slider up,
+DEEP places the near field at the screen and POP uses the screen centre.
+The raster builds a reciprocal-W histogram during the field frame and
+uses the previous frame's anchors for both eyes. Shallow or inconsistent
+samples cannot set a new curve. Bad samples can retain a good curve for
+30 frames, then use classic depth. Leaving the field clears the curve.
+Battles retain their platform depth lock. Check the PERF field depth count,
+walking, warps and sprite feet on hardware. See n3ds/tests/field_depth.c.
+
+## Battle notebook
+
+BATTLE > Battle notebook (off) extends Battle Y info. Enable both before
+entering a normal offline wild or trainer battle. The game thread samples
+setup parties once after successful initialization. Party reads use local
+copies. No live game pointers cross into the LCD thread. The battle proc
+clears the data on exit. The menu displays ASCII nicknames with a question
+mark for unsupported glyphs. The chart uses the Gen 5 battle functions
+against the opponent's entry types. It cannot predict ability or move effects.
+
+Left/Right or L/R cycle the hunt (wild only), opponent list, type chart
+and own-party IV/EV pages. Up/Down changes the selected member. Check single,
+double and two-trainer battles, a party with eggs, the exit from battle with
+Y open and the 3D slider. Verify that the notebook stays unavailable for
+recordings, link play and facilities.
+
+### Catch page
+
+In single wild battles the server takes a fresh snapshot just before
+SELECT_ACTION. The preview mirrors CheckBallCapture, reuses the actual
+ball and dark grass modifiers and applies Pass Powers. The estimate mixes
+the one-shake and three-shake probabilities without calling BattleRandom.
+It assumes the throw is allowed. The page opens once a snapshot exists.
+Check Quick on turn one, Timer later, Repeat on a caught species and
+low HP with sleep. Compare the same fight with the notebook off.
+The host test in n3ds/tests/catch_odds.c checks the final probability
+calculation separately from the server snapshot.
+
+## Settings navigation
+
+AUDIO holds sound options. PERF holds frame pacing, 60 fps, prefetch,
+worker and renderer options. Older log messages may still say SYSTEM.
+Export, wireless, battery and the existing reset setting remain in SYSTEM.
+Keys, defaults and apply-on-close are unchanged. ZL and ZR move seven
+rows, Y restores the current row's value at menu open, and tapping the
+rail scrolls without changing a value. A tab keeps its place during the
+current visit. Check all controls with native text on and off.
+
+## Hunt history and persistence
+
+BATTLE > Hunt history (off) adds a read-only species browser to the
+ZR hunt page. Use Left and Right to move between recorded species, A to
+return to the active target. The cursor never changes the recorded target.
+The hunt sidecar and overlay share a lock initialized before the game thread.
+
+The previous reader consumed the first numeric count as a name, shifting
+every following column on reload. The reader now distinguishes the numeric
+format from older named rows, checks bounds and accepts missing trailing
+fields. Already overwritten counts cannot be reconstructed. Repeated
+encounters of the same species retain elapsed time. Failed sidecar commits
+keep the dirty state and replacements can recover from hunt.txt.prev.
+
+Check `n3ds/tests/hunt_record.c` and test a new hunt, a second encounter,
+a relaunch and a different species on a throwaway SD directory. Check both
+eyes, the FPS counter and the ZR remap. No cartridge save code is involved.
+
+## Bottom menu blends (SoulSilver parity branch)
+
+PERF > Bottom menu blends (`gpu_b_alpha`, off) allows one shown first-target
+BG among BG1–3 on the GPU bottom path. Each output set used for a blend gets
+one lazy 150 KiB snapshot. Bits in the two RGB5A1 transfers mark the first
+and second targets. The present thread applies the same five-bit arithmetic
+as the software compositor and flushes once for repeated acquisitions.
+Insufficient linear memory, windows, sharp glyph tiles, unsupported layer
+combinations and unsupported sprites keep CPU composition.
+
+Run `n3ds/tests/gc_bottom_alpha.c` for coefficient, channel and mask checks.
+Compare GPUC bottom reasons and PERF bottom blend times with the setting
+off and on during Fight, move selection, Bag and battle fades. Check the
+backdrop, transparent holes, cursor, foreground sprites and repeated frames.
+Hardware transfer ordering, alpha tags and timing still need a console test.
+
+## GPU halfway frames (SoulSilver parity branch)
+
+See [the work order](SOULSILVER_PARITY.md). L+R+Y > PERF > GPU halfway frames
+(`fps60_gpu`, off) reuses the real frame's vertex buffer. The shader receives
+four dot-product rows per span. The batch table, texture state, game clock
+and stereo path are unchanged. A frame with mixed runs in a triangle, a
+partial viewport, unsupported W depth or more than 96 matrix spans uses the
+existing CPU halfway walk. An unavailable shader also uses that walk.
+
+On hardware compare the same walk with the slider down and GPU composition
+set to DRAW. Check [PERF] GPU halfway for the accepted fraction, [FPS60]
+for shown frames and step-downs, and the triangle walk and game tick times.
+Verify camera turns, warps, fog, translucent geometry, battles and the slider
+transition visually. A shader plan alone does not prove a frame reached the LCD.
+
 ## Sharp text reuse that reuses (claude/project-thread-sm39kp-inkmiss)
 
 - Symptom (build 122): with `text_reuse` on, every `[PRES] sharp text over the GPU top` line read

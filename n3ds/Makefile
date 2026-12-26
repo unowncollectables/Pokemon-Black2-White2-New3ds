@@ -145,7 +145,7 @@ $(BUILD)/orignns/%.o: ../build/n3ds/$(GAME_SYM)/obj/lib/nnsys/src/snd/%.o nitro/
 ifneq ($(PBW2_GPU_GEOMETRY),0)
 CFLAGS += -DPBW2_GPU_GEOMETRY
 SHELL_SRC += nitro/g3_pica.c nitro/fps60.c
-GPU_SHADER := $(BUILD)/g3_pass.o
+GPU_SHADER := $(BUILD)/g3_pass.o $(BUILD)/g3_mid.o
 LIBS := -lcitro3d $(LIBS)
 .PHONY: test-g3
 test-g3: $(BUILD)/g3_fidelity.3dsx
@@ -329,11 +329,11 @@ $(BUILD)/$(TARGET).elf: $(SHELL_SRC) $(GPU_SHADER) $(SND_DRIVER_OBJS) include/pb
 	$(CC) $(CFLAGS) $(GAMEFLAGS) $(SHELL_SRC) $(GPU_SHADER) $(SND_DRIVER_OBJS) $(LDFLAGS) $(SND_DRIVER_WRAP) $(GAME_LDFLAGS) $(LIB_GAME_OBJS) $(LIBPATHS) $(LIBS) \
 		-Wl,-Map,$(BUILD)/$(TARGET).map -o $@
 
-$(BUILD)/g3_pass.o: shaders/g3_pass.v.pica
+$(BUILD)/g3_pass.o $(BUILD)/g3_mid.o: $(BUILD)/%.o: shaders/%.v.pica
 	@mkdir -p $(BUILD)
-	picasso -o $(BUILD)/g3_pass.shbin $<
+	picasso -o $(BUILD)/$*.shbin $<
 	cd $(BUILD) && arm-none-eabi-objcopy -I binary -O elf32-littlearm -B arm \
-		--rename-section .data=.rodata,alloc,load,readonly,data,contents g3_pass.shbin g3_pass.o
+		--rename-section .data=.rodata,alloc,load,readonly,data,contents $*.shbin $*.o
 
 clean:
 	rm -rf build

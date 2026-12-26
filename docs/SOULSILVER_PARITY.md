@@ -1,0 +1,243 @@
+# SoulSilver parity for Black 2 and White 2
+
+The reference is [HeartGold and SoulSilver for New 3DS](https://github.com/unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds).
+Both Gen 5 builds use the same changes. Keep the original game clocks, DS save format and DS build.
+New gameplay and experimental paths start off in L+R+Y. Preserve existing config values.
+Source and tests only on this branch. No installer, dumps, user data or version edits.
+
+## Player controls
+
+Open Settings with **L+R+Y**. ZL and ZR page through a list. You can
+also tap the scrollbar. Y restores the selected row to its value when
+you opened Settings. SELECT toggles the DEBUG tab.
+
+| Option | How to use it |
+| --- | --- |
+| Field notes | Leave ZL/ZR remapping off. Press ZL on the normal C-Gear screen to view party HP, supplies, seasonal encounters and day care. Left and Right switch pages. Up and Down change habitat. B or ZL closes the page. |
+| Hunt history | Leave ZL/ZR remapping off. Press ZR and use Left and Right to browse species. A returns to your target and B closes the page. |
+| Battle notebook | Turn on Battle Y info before entering an offline wild or trainer battle. Press Y to open, Left and Right to turn pages, Up and Down to select a Pokémon, and B to close. |
+| Damage estimates | Enable the notebook to compare move ranges for the active pair in singles. See the limitations below. |
+| 3D look | With field parallax active, DEEP moves scenery behind the screen and POP brings nearby objects forward. |
+| Adaptive audio | Compare the mixer target and underrun counts on the same route with this option off and on. |
+| GPU halfway frames | Turn on GPU composition and the field or battle 60 fps option, then lower the stereo slider. |
+| Bottom menu blends | Enable GPU composition, bottom composition, FULL bottom size and sharp scaling for supported single-layer effects. |
+
+## Field loading and frame timing
+
+Walking across a connected map now updates prefetch from the player's
+current zone. Warp loads still report the destination before reading its
+files. The loader also learns up to eight small late block misses per
+zone entry. A separate six-entry cache reuses decoded wild sprites across
+companion slots. Species, form, sex and shininess must all match.
+
+For a hardware check, walk from Floccesy Town onto Route 20, then north
+to Floccesy Ranch. Repeat the trip with visible encounters enabled. Check
+the zone sequence, whether the sprites look correct, and frame times as
+groups appear. Use the same save, display settings and route for comparisons.
+
+## Work in order
+
+1. Stabilize field and battle frame delivery. Reuse vertex data for the halfway frame,
+   check bottom-screen blend fallbacks, compare core layouts and stereo work, and measure
+   cache churn and audio underruns on hardware.
+2. Align the settings, controls, sharp text, wide layouts and stereo depth choices.
+   Keep performance experiments separate from everyday player options.
+3. Build out the Y battle pages and ZR hunting tools. Use Gen 5 data for type hints,
+   catch odds, damage ranges, trainer teams and IV/EV views. Verify against battle fixtures.
+4. Give the C-Gear map, party, bag, encounter search, breeding and daily activity pages.
+   Yield touch and buttons to native screens, cutscenes and wireless flows.
+5. Expand follower interactions, visible encounters, residents and weather using Unova rules.
+   Verify encounters match their field previews, including forms, shinies and season changes.
+6. Connect Mobile PC and Tap to Fly to the game's existing eligibility checks and transitions.
+   No automatic saves, resets or relaunches.
+7. Verify Mystery Gift, GTS, local trades and battles separately with Gen 5 protocols.
+   Test local exchanges on two New 3DS systems before claiming support.
+8. Only after all game-specific work is verified, extract proven common pieces with
+   Platinum and SoulSilver. Keep game data, timing, rules and save ownership per game.
+
+## First playable test checklist
+
+The first eight branch commits implement parts of steps 1–3. Both editions
+linked with devkitARM and passed the 3DSX relocation check. The new platform
+code was rebuilt from scratch against each game's object set. The three
+edited battle files produced unchanged preprocessed DS code in both editions.
+The DS matching ROM rebuild and New 3DS hardware checks remain open.
+
+Use L+R+Y to change one setting at a time. Keep a copy of the original
+configuration for the comparison.
+
+| Area | First check | Watch for |
+| --- | --- | --- |
+| Settings | Switch between AUDIO, PERF and SYSTEM. Page with ZL/ZR, tap the rail, undo a row with Y. | Each tab should remember the row until the menu closes. |
+| Field | With 60 fps field on and the slider down, enable GPU halfway frames. | Check walking past fences and turning at doorways. Compare worker and GPU times. |
+| Menus | With GPU composition on DRAW, bottom composition and sharp scaling on, and Bottom size set to FULL, enable Bottom menu blends. | Compare the cursor, text, sprites and fades in Fight and Bag. |
+| Stereo | With parallax on and the slider up, compare CLASSIC, DEEP and POP. | Check the ground under the player, warps, battles and return to the field. |
+| Hunts | Enable Hunt history. Leave ZL / ZR buttons off. Use ZR, Left/Right and A. | Check two species and a relaunch. Older counts already lost cannot be recovered. |
+| Battles | Enable Battle Y info and Battle notebook before a normal offline encounter. Press Y and use Left/Right. | Check the opposing team, type chart and party IV/EV values. In a single wild encounter compare Quick and Timer on different turns. |
+
+### Repeatable math and persistence checks
+
+From the repository root in a POSIX shell with a C compiler, run the following.
+These tests need no game data. These programs also passed as ARM binaries
+in CPU emulation. They do not exercise the PICA GPU, physical displays, audio
+or SD writes.
+
+```sh
+set -e
+out=$(mktemp -d)
+for test in catch_odds hunt_record field_depth gc_bottom_alpha config_batch mix_lead field_notes present_interval
+do
+    cc -O2 -In3ds/source -In3ds/nitro "n3ds/tests/$test.c" -lm -o "$out/$test"
+    "$out/$test"
+done
+cc -O2 -DPBW2_FPS60_HOST_TEST -In3ds/nitro n3ds/tests/fps60_host.c n3ds/nitro/fps60.c -lm -o "$out/fps60_host"
+"$out/fps60_host"
+```
+
+An additional local comparison used 1,320 synthetic battle states and ten
+balls per state for each edition. It recorded the thresholds where the game
+would draw random values, then compared the resulting odds to the notebook.
+All comparisons matched. The fixture used simulated battle data. Verify the
+live turn, HP, status and party selection on a console.
+
+## Damage estimates
+
+Enable BATTLE > Battle notebook and Damage estimates before an offline
+single battle. At SELECT_ACTION the server reads the two active slots,
+including live move order, PP and effective stats. The page uses move slots
+1–4. Each value is an estimate per successful non-critical hit. Special
+damage rules can suppress a range. Items, screens, most abilities and
+conditional bonuses are outside the estimate. No AI simulation, event
+dispatch or battle RNG is used for this page.
+
+Test switching, rain and burn, immunities, status moves and a move with
+zero PP. The page must be absent in doubles. The ARM regression in
+n3ds/tests/damage_notes.c links the game's base damage and type chart
+against simulated battlers.
+
+## Settings performance
+
+All built-in integer settings have permanent cache entries after boot.
+Changing several settings and closing the menu performs one config.txt
+replacement. Changing nothing performs none. During staging, reads see
+the committed values. A failed batch leaves them unchanged. A .prev
+copy covers the gap between FAT renames. A partial .next file is ignored
+at startup. The old .tmp format is considered only if both copies are absent.
+
+The in-memory config_batch test covers collisions, distinct caller fallbacks,
+batch write counts, first boot, failed writes, failed renames and recovery.
+Check the same settings after relaunch on an SD card, including toggling
+both hunt history and overworld encounters in a single visit.
+
+## Adaptive audio
+
+AUDIO > Adaptive audio is off by default. With the CPU mixer or ORIGINAL
+driver running, the queue target rises by two blocks after an underrun
+or one when only a single block remains at a target of four or more.
+The target can rise at most six blocks above the existing audio_mix_lead,
+up to 22 blocks in all. Each 1,920 clean driver ticks drains one extra
+block. The sample rate and the 170/171 frame pattern stay unchanged.
+
+Record Mixer target and Audio underruns before and after walking the same
+route and entering a battle. Compare with the setting off. The counter
+covers the mixed output queue only. Check for audible gaps, response time,
+and whether the target settles back down after streaming finishes.
+
+## Field notes alongside the C-Gear
+
+Enable PLAY > Field notes (ZL), keep ZL / ZR buttons off and press ZL
+while the default field subscreen is idle. The top screen shows four
+read-only pages. The native C-Gear retains the touch screen. The game
+thread snapshots data only on request. Close and reopen to refresh.
+
+- Party shows HP, levels and egg cycles. Unsupported nickname glyphs show as ?.
+- Bag counts 18 common supplies directly from the item and medicine pockets.
+- Encounters uses the zone's loaded seasonal tables and the Lucky Encounter
+  row. Up and Down skip empty habitats. Each percentage is the share of
+  base slots for the species and form in that habitat. Swarms, roaming
+  encounters, abilities and Repels can change the result. F indicates a
+  form number and Any indicates a random form.
+- Day care shows occupancy, egg readiness, friendship and egg cycles.
+
+Check scripted scenes, normal and wireless subscreens, battle entry,
+doorways, a held button after closing, touch and the ZL remaps.
+The field notes do not pause the game or open the native PC, bag or map.
+
+## Follower party refresh
+
+On the existing field cadence, compare each whole party record with its
+last observed bytes. Reuse unchanged slots, read changed slots on a copy
+with the game's usual checks and recompute the first healthy lead. The
+ARM test in n3ds/tests/follower_feed.c checks 1,000 unchanged refreshes,
+a faint, an egg, healing, status, reordered same-species members and
+removing the party. Compare periodic field update spikes on hardware
+with a full party. The synthetic test counts getter calls only.
+
+## Frame pacing diagnostics
+
+L+R+START shows the FPS counter in both eyes. Adjacent reporting windows
+share their boundary timestamp. Present intervals include waits even if
+the frame pacing loop skipped a swap. GAP and >50 MS cover all host
+presents including repetitions. FPS compares CPU picture hashes or GPU submission sequence numbers. A
+repeated GPU sequence counts as held. A new submission can still contain
+unchanged pixels, and switching compositor paths counts once.
+Compare on the same route with the same slider position. A gap can also
+include loading or system suspension.
+
+## Renderer and interface checks
+
+Stock and extended caches use a content index and track in-flight slots.
+The stock path keeps write stamps and its lowest-slot eviction tie break.
+A failed GPU fence keeps the prior image and eye metadata for a retry.
+The CPU stereo pass retains the left eye's LCD routing and touch layout.
+The optional LOOK setting Wide menu edges checks each side of the top
+screen independently. It only extends a margin when all eight outer
+columns match on every row. Capture, 3D and authored layouts take priority.
+
+Hold Up or Down to scroll Settings, drag the right rail to jump through
+a list, or use ZL and ZR for pages. Y restores the selected row to its
+value when Settings opened. Close with B or START to apply.
+
+Run these checks from the repository root with a C compiler.
+
+```sh
+cc -O2 n3ds/tests/menu_edges.c -o menu_edges && ./menu_edges
+cc -O2 -In3ds/source n3ds/tests/present_interval.c -o present_interval && ./present_interval
+cc -O2 -DPBW2_TEST_NO_TIMING n3ds/tests/present_sharp.c -o present_sharp && ./present_sharp
+```
+
+Hardware acceptance is open for both editions. Check cold and repeated
+doorways, sound during area changes, movement and battle timing, both
+eyes through LCD swaps, touch alignment with Bottom size set to 1:1, and
+CLASSIC, DEEP and POP at the same slider position. Keep existing
+performance defaults until the same route has been compared on device.
+
+## Hardware comparison
+
+Repeat the same walk, doorway, text box, battle menu and attack with one option changed.
+Record the build, config, scene, slider position and route. Separate steady walking from loads.
+Compare game ticks, GX swaps and displayed halfway pictures separately. Check missed VBlanks,
+worker waits, GPU fallbacks, visual errors, audio underruns and input latency. A higher LCD
+counter alone cannot show that the game is keeping up. Repeat on both editions.
+
+## Field pacing and native size
+
+After a slowdown, six consecutive 24-36 ms updates can restart halfway
+frames. A second check accepts steady movement with occasional jitter.
+The previous doubling delay is gone. Halfway rendering still needs
+eligible mono GPU frames, 24-45 ms source intervals and matched geometry.
+Long loads, stereo and unchanged frames do not produce extra poses.
+
+L+R+Y opens Settings. The first two LOOK rows are Native wide and Bottom size.
+Native wide needs Widescreen 3D and defaults to OFF. FIELD maps a DS scene
+pixel to one LCD pixel on the 400x240 mono field target and extends
+full-viewport geometry clipping. Objects outside the game's own draw list
+can still disappear at the edges. ALL also centres fixed game screens
+at 1:1. Stereo and fallback pictures keep their available source pixels
+and can have borders. Bottom size uses the existing bottom_fill key.
+FULL fills 320x240. At 1:1 the touch area is 256x192 at (32,24), even
+when LCD fit is enabled. Settings retain full-size touch controls.
+
+Run n3ds/tests/native_wide.c and n3ds/tests/fps60_host.c for the layout
+and halfway matrix checks. Check the field edges, dialogue, the Bag, battle
+windows and touch accuracy on the device after changing either size.

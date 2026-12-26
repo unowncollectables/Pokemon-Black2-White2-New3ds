@@ -176,6 +176,7 @@ typedef struct GcFrame {
      * frame's top picture. NULL = the bottom stays on the CPU. Only
      * quads, count, backdrop and bright are used. */
     const struct GcFrame *bottom;
+    bool unitScale; /* top UI at 1:1 */
 } GcFrame;
 
 /* g3_pica.c: whether the GPU pass can draw a blended frame (its

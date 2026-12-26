@@ -3,6 +3,7 @@
 
 #include "fps60.h"
 #include "gc_atlas.h"
+#include "gc_bottom_alpha.h"
 
 #include "host.h"
 #include "log.h"
@@ -28,7 +29,7 @@ enum { GC_3D_TILE = 40, GC_3D_QUADS_MAX = (LCD_WIDTH / GC_3D_TILE) * (LCD_HEIGHT
  * part LRU thrash against the old budget. Textures allocate from
  * the linear heap; the init log below prints the free headroom and
  * the window line's failure counter must stay zero -- a TexInit
- * failure is counted there, so the hardware log itself verdicts
+ * failure is counted there, so the diagnostics can measure
  * whether the heap sustains this budget. */
 enum { TEXTURE_CACHE_BYTES = 16 * 1024 * 1024 };
 /* Linear memory the texture cache leaves free for everyone else (see
@@ -59,6 +60,22 @@ static uint32_t s_fogColor;
 
 static DVLB_s *s_shader;
 static shaderProgram_s s_program;
+
+/* The real frame keeps its original batch boundaries. Only the halfway
+ * draw splits batches at matrix changes. Bound extra uniforms/draws. */
+extern const u8 _binary_g3_mid_shbin_start[], _binary_g3_mid_shbin_end[];
+static DVLB_s *s_midShader;
+static shaderProgram_s s_midProgram;
+static int s_midUniform = -1;
+static bool s_midWanted, s_midPlanned, s_emittingMid;
+enum { MID_SPANS = 96 };
+typedef struct {
+    unsigned triangle, vertex;
+    float rows[16];
+} MidSpan;
+static MidSpan s_spans[MID_SPANS];
+static unsigned s_spanCount, s_spanCursor;
+
 static C3D_RenderTarget *s_target;
 static unsigned s_renderWidth = WIDTH;
 static u16 *s_native;
@@ -85,12 +102,18 @@ static bool s_widePairUnavailable;
 /* The native frame's low colour bits (3 per channel), for the exact
  * 3D-over-2D blend (PbW2_G3OverFine). NULL: not kept. */
 static u16 *s_nativeFine;
+static bool s_nativeUnit;
+void PbW2_PicaSetNativeUnit(bool unit) {
+    s_nativeUnit = unit;
+}
+
 void PbW2_PicaSetNativeFine(u16 *fine) {
     s_nativeFine = fine;
 }
 
 void PbW2_PicaSetFrameWidth(unsigned width, u16 *native, u8 *centreAlpha, u8 *nativeAlpha) {
     s_renderWidth = width;
+    s_nativeUnit = false;
     s_native = native;
     s_centreAlpha = centreAlpha;
     s_nativeAlpha = nativeAlpha;
@@ -121,22 +144,17 @@ static u32 key_tag(const PicaTextureKey *key) {
 
 /* Bigger texture cache (setting tex_cache_plus, off by default).
  *
- * Off: 1024 slots, found and chosen by the scans in find_texture,
- * PbW2_PicaUpload and oldest_unreferenced, exactly as before.
+ * Both modes index by content so a miss can check for an earlier
+ * write stamp in the same chain. Stock keeps 1024 slots and checks
+ * the full key including all stamps. Both allocate the lowest free
+ * slot and pin every hit until the next frame.
  *
- * On: 4096 slots, and none of those scans. A hash index (bucket by
- * the tag's top bits, chained through s_texChain) finds a key; a
- * bitmap of used slots gives the lowest free slot; and a list ordered
- * by last use gives the least recently used texture, whose tail is
- * oldest_unreferenced's answer (every texture used this frame was
- * moved to the head, so a pinned tail means every slot is pinned).
- * The key also drops the write stamps revision[0..3] and keeps the
+ * Plus uses 4096 slots, drops revision[0..3] and keeps the
  * content hashes revision[4..6] (texel and palette bytes, see
  * texture_cache_key in g3_raster.c), so a texture whose VRAM was
  * written again with bytes already cached -- an animated tile coming
  * round to a frame it showed before -- is a hit rather than a new
- * upload. The structures are kept only while it is on; switching
- * empties the cache at the next PbW2_PicaBegin (tex_plus_switch). */
+ * upload. Switching modes empties the cache at the next begin. */
 enum { TEX_NONE = 0xffff, TEX_BUCKET_SHIFT = 20, TEX_BUCKETS = 1u << (32 - TEX_BUCKET_SHIFT) };
 static bool s_texPlus;
 static unsigned char s_texPlusWanted; /* Settings write it, PbW2_PicaBegin applies it. */
@@ -280,6 +298,7 @@ typedef struct {
     u8 *centreAlphaRight;
     uint64_t queueTicks;
     u16 *nativeFine;
+    bool unitScale;
 } PicaPending;
 
 static PicaPending s_pending;
@@ -305,6 +324,7 @@ static struct {
     } set[GP_SETS];
     unsigned emitted, fenced, dropped, idleFrames;
 } s_gp = { .queued = -1 };
+static bool s_arenaBusy;
 static void gp_fenced(void);
 static void gp_abandon(void);
 static void gp_ensure(void);
@@ -367,6 +387,7 @@ int PbW2_PicaPairFail(void) {
 
 bool PbW2_PicaInit(void) {
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return false;
+    tex_index_reset();
     s_ready = true;
     s_target = C3D_RenderTargetCreate(WIDTH, HEIGHT, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
     s_vertices = linearAlloc(sizeof(*s_vertices) * VERTICES);
@@ -384,6 +405,11 @@ bool PbW2_PicaInit(void) {
     }
     shaderProgramInit(&s_program);
     shaderProgramSetVsh(&s_program, &s_shader->DVLE[0]);
+    s_midShader = DVLB_ParseFile((u32 *)_binary_g3_mid_shbin_start,
+                                  _binary_g3_mid_shbin_end - _binary_g3_mid_shbin_start);
+    if (s_midShader && R_SUCCEEDED(shaderProgramInit(&s_midProgram)) &&
+        R_SUCCEEDED(shaderProgramSetVsh(&s_midProgram, &s_midShader->DVLE[0])))
+        s_midUniform = shaderInstanceGetUniformLocation(s_midProgram.vertexShader, "mid");
     Log_Line("GPU", "PICA init: linear free %u KiB, texture cache budget %u KiB",
              (unsigned)(linearSpaceFree() / 1024), TEXTURE_CACHE_BYTES / 1024);
     return true;
@@ -411,7 +437,7 @@ void PbW2_PicaMemoryStats(unsigned *cacheKiB, unsigned *linearFreeKiB, unsigned 
 static void evict(unsigned i) {
     if (!s_texture[i].bytes) return;
     ++s_evictionsWindow;
-    if (s_texPlus) tex_index_remove(i, s_textureTag[i]);
+    tex_index_remove(i, s_textureContent[i]);
     s_evictedTags[s_evictedNext++ % TEX_EVICTED_RING] = s_textureContent[i];
     s_textureContent[i] = 0;
     C3D_TexDelete(&s_texture[i].texture);
@@ -429,7 +455,7 @@ static void evict(unsigned i) {
  * the key is content-bearing, so resident entries self-validate and
  * stale ones age out via the LRU. See PbW2_PicaDropPending. (The
  * evict-all PbW2_PicaInvalidate remains for any caller that truly
- * needs a cold cache.) Hits/uploads stay cumulative so tester
+ * needs a cold cache.) Hits/uploads stay cumulative so performance
  * comparisons across entries still work; invalidations counts the
  * full resets themselves. */
 static bool pica_async(void) {
@@ -465,6 +491,7 @@ static void drop_pending(void) {
 }
 
 void PbW2_PicaInvalidate(void) {
+    if (s_arenaBusy && !fence_pending()) return;
     /* A pending async frame may still be sampling resident textures;
      * fence it before any eviction (the playdoh lesson). */
     drop_pending();
@@ -493,12 +520,7 @@ void PbW2_PicaDropPending(void) {
     s_pairStage.staged = false;
 }
 
-/* Exit-ladder step line for the GPU teardown: flushed to the card
- * immediately, like Shutdown's milestones (the main loop's drip is
- * gone by now). Run 25's log ended at "workers joined" with the
- * whole of PbW2_PicaExit a black box behind it; these steps make the
- * next hang name its exact stage. Exit path only — nothing here runs
- * during play. */
+/* Flush each shutdown milestone after the main loop stops. */
 static void pica_exit_step(const char *what) {
     Log_Line("3DS", "exit: %s", what);
     Log_Flush();
@@ -509,7 +531,7 @@ void PbW2_PicaExit(void) {
     finish_uploads();
     /* Round 3: the unparked shutdown state, decided once. A park was
      * requested (so this is Shutdown, not the PicaInit failure path)
-     * and the game side never parked — in Run 26 (Build 44) it was
+     * and the game side never parked because it was
      * still fenced inside its own C3D frame fence when the deadline
      * expired, i.e. GSP event delivery is starved and the GX command
      * queue can never drain. In that state two of the teardown steps
@@ -517,9 +539,7 @@ void PbW2_PicaExit(void) {
      *   - C3D_RenderTargetDelete on a non-linked target (the port
      *     never calls C3D_RenderTargetSetOutput, so all three of its
      *     targets are non-linked) runs C3Di_WaitAndClearQueue(-1) =
-     *     gxCmdQueueWait(queue, -1) — no timeout. Run 26's log ends
-     *     right after "pica: texture cache evicted", i.e. inside the
-     *     first of these deletes.
+     *     gxCmdQueueWait(queue, -1) without a timeout.
      *   - C3D_Fini's C3Di_RenderQueueExit opens with the same
      *     WaitAndClearQueue(-1).
      * (Both verified in the citro3d 1.7.1 source and in the shipped
@@ -546,7 +566,7 @@ void PbW2_PicaExit(void) {
              * on GSP events (gxCmdQueueWait / gspWaitForAnyEvent in
              * citro3d's render queue). An unparked game side at this
              * point means the thread is stuck inside exactly that
-             * class of wait (Run 25: it never left gspWaitForVBlank),
+             * class of unbounded wait,
              * i.e. GSP event delivery is already starved — the fence
              * would hang the exit on the same dead wait, and the
              * ladder would end here with the process never exiting.
@@ -572,6 +592,12 @@ void PbW2_PicaExit(void) {
                                     : "pica: gpu present buffers freed, target deleted");
     }
     gc_pass_free(!skipGpuWaits);
+    if (s_midShader) {
+        if (s_midProgram.vertexShader) shaderProgramFree(&s_midProgram);
+        DVLB_Free(s_midShader);
+        s_midShader = NULL;
+        s_midUniform = -1;
+    }
     if (s_shader) {
         if (s_program.vertexShader) shaderProgramFree(&s_program);
         DVLB_Free(s_shader);
@@ -664,10 +690,7 @@ static void set_alpha_ref(unsigned alphaRef) {
  * next frame's textures in the new mode. */
 static void tex_plus_switch(void) {
     bool on = __atomic_load_n(&s_texPlusWanted, __ATOMIC_ACQUIRE) != 0;
-    /* The last frame's commands may still sample textures even with no
-     * async frame pending (the frame-reuse path submits none), so
-     * fence before every slot is freed at once. */
-    if (!s_pending.active) fence_pending();
+    /* Begin has already fenced any readers. */
     PbW2_PicaInvalidate();
     s_texPlus = on;
     s_texSlots = on ? PICA_TEXTURE_SLOTS : PICA_TEXTURE_SLOTS_STOCK;
@@ -689,6 +712,13 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
         s_refusal = PBW2_GPU_REFUSE_DISABLED;
         return false;
     }
+    /* GPU composition can still own the vertices and textures even
+     * without a CPU readback pending. Wait before the walk overwrites
+     * either, unless the idle or sync path fenced it already. */
+    if (s_pending.active || (s_arenaBusy && !fence_pending())) {
+        s_refusal = PBW2_GPU_REFUSE_FRAME_BEGIN;
+        return false;
+    }
     gp_ensure();
     s_uploadBatchOpen = false;
     finish_uploads();
@@ -701,9 +731,38 @@ bool PbW2_PicaBegin(unsigned alphaRef) {
     s_pairStage.staged = false;
     s_pairForceNewBatch = false;
     s_midMarked = false;
+    s_midPlanned = false;
+    s_spanCount = s_spanCursor = 0;
     s_eyeMarked = false;
     set_alpha_ref(alphaRef);
     return true;
+}
+
+void PbW2_PicaSetMidShader(bool enabled) {
+    __atomic_store_n(&s_midWanted, enabled, __ATOMIC_RELAXED);
+}
+
+bool PbW2_PicaMidShader(void) {
+    return __atomic_load_n(&s_midWanted, __ATOMIC_RELAXED) && s_midUniform >= 0;
+}
+
+bool PbW2_PicaPlanMid(unsigned triangle, const float rows[16]) {
+    if (s_spanCount && !memcmp(s_spans[s_spanCount - 1].rows, rows, sizeof s_spans[0].rows)) return true;
+    if (s_spanCount == MID_SPANS) return false;
+    MidSpan *span = &s_spans[s_spanCount++];
+    span->triangle = triangle;
+    memcpy(span->rows, rows, sizeof span->rows);
+    return true;
+}
+
+unsigned PbW2_PicaMarkMid(unsigned triangle) {
+    if (s_spanCursor < s_spanCount && s_spans[s_spanCursor].triangle == triangle)
+        s_spans[s_spanCursor++].vertex = s_vertexCount;
+    return s_spanCursor < s_spanCount ? s_spans[s_spanCursor].triangle : ~0u;
+}
+
+void PbW2_PicaUseMidPlan(void) {
+    s_midPlanned = s_spanCount && s_spanCursor == s_spanCount;
 }
 
 bool PbW2_PicaFinishMid(bool complete) {
@@ -753,13 +812,13 @@ static GPU_TEXTURE_WRAP_PARAM wrap(unsigned repeat, unsigned mirror) {
 }
 
 static unsigned oldest_unreferenced(void) {
-    if (s_texPlus) {
-        return s_lruTail != TEX_NONE && s_texture[s_lruTail].frame != s_frame ? s_lruTail : PICA_TEXTURE_SLOTS;
-    }
-    unsigned oldest = PICA_TEXTURE_SLOTS;
-    for (unsigned i = 0; i < s_texSlots; ++i) {
-        if (s_texture[i].bytes && s_texture[i].frame != s_frame
-            && (oldest == PICA_TEXTURE_SLOTS || s_texture[i].frame < s_texture[oldest].frame)) oldest = i;
+    unsigned oldest = s_lruTail;
+    if (oldest == TEX_NONE || s_texture[oldest].frame == s_frame) return PICA_TEXTURE_SLOTS;
+    if (s_texPlus) return oldest;
+    /* Preserve stock's lowest-slot tie break within the oldest frame. */
+    for (unsigned i = s_lruPrev[oldest]; i != TEX_NONE && s_texture[i].frame == s_texture[oldest].frame;
+         i = s_lruPrev[i]) {
+        if (i < oldest) oldest = i;
     }
     return oldest;
 }
@@ -974,21 +1033,10 @@ static bool texture_matches(unsigned slot, u32 tag, const PicaTextureKey *key) {
         && !memcmp(&s_texture[slot].key, key, sizeof *key);
 }
 
-static unsigned find_texture(u32 tag, const PicaTextureKey *key) {
-    if (s_texPlus) {
-        bool first = true;
-        for (unsigned slot = s_texBucket[tag >> TEX_BUCKET_SHIFT]; slot != TEX_NONE; slot = s_texChain[slot]) {
-            if (texture_matches(slot, tag, key)) {
-                if (!first) ++s_textureScanHits;
-                return slot;
-            }
-            first = false;
-        }
-        return PICA_TEXTURE_SLOTS;
-    }
+static unsigned find_texture(u32 tag, const PicaTextureKey *key, u32 contentTag) {
     u16 *hint = &s_textureHint[tag >> 24];
     if (texture_matches(*hint, tag, key)) return *hint;
-    for (unsigned i = 0; i < s_texSlots; ++i) {
+    for (unsigned i = s_texBucket[contentTag >> TEX_BUCKET_SHIFT]; i != TEX_NONE; i = s_texChain[i]) {
         if (texture_matches(i, tag, key)) {
             *hint = i;
             ++s_textureScanHits;
@@ -1005,22 +1053,22 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
      * stamps); off, it is the key exactly as given. */
     const PicaTextureKey key = s_texPlus ? content_key(&texture->key) : texture->key;
     u32 tag = key_tag(&key);
-    unsigned slot = find_texture(tag, &key);
+    const PicaTextureKey content = s_texPlus ? key : content_key(&texture->key);
+    const u32 contentTag = s_texPlus ? tag : key_tag(&content);
+    unsigned slot = find_texture(tag, &key, contentTag);
     if (slot < PICA_TEXTURE_SLOTS) {
         s_texture[slot].frame = s_frame;
-        if (s_texPlus && s_lruHead != slot) {
+        if (s_lruHead != slot) {
             lru_unlink(slot);
             lru_front(slot);
         }
         ++s_hits;
         return slot;
     }
-    const PicaTextureKey content = s_texPlus ? key : content_key(&texture->key);
-    const u32 contentTag = s_texPlus ? tag : key_tag(&content);
     ++s_missWindow;
     bool counted = false;
     if (!s_texPlus) {
-        for (unsigned i = 0; i < s_texSlots && !counted; ++i) {
+        for (unsigned i = s_texBucket[contentTag >> TEX_BUCKET_SHIFT]; i != TEX_NONE && !counted; i = s_texChain[i]) {
             if (s_textureContent[i] == contentTag && s_texture[i].bytes && same_content(&s_texture[i].key, &content)) {
                 ++s_missSameWindow;
                 counted = true;
@@ -1044,13 +1092,7 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
      * every remaining slot was pinned this frame, permanently thinning
      * the cache on each failure -- a ratchet that guaranteed harder
      * eviction work on every later zone entry. */
-    if (s_texPlus) {
-        slot = tex_free_slot();
-    } else {
-        slot = 0;
-        while (slot < s_texSlots && s_texture[slot].bytes) ++slot;
-        if (slot == s_texSlots) slot = PICA_TEXTURE_SLOTS;
-    }
+    slot = tex_free_slot();
     if (slot == PICA_TEXTURE_SLOTS) {
         slot = oldest_unreferenced();
         if (slot == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_SLOTS);
@@ -1079,8 +1121,7 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
         if (oldest == PICA_TEXTURE_SLOTS) return upload_fail(PBW2_GPU_REFUSE_UPLOAD_BUDGET); /* Unreachable: the budget was proven above. */
         evict(oldest);
     }
-    /* Linear memory, not the byte budget, is the real limit (Run 28's
-     * lesson; Run 29 fell to software with the cache at 15.4 of 16 MiB).
+    /* Linear memory may run out before the byte budget.
      * The budget counts only this cache, but the same linear heap also
      * holds the present lane, the wide readback buffers, the vertex
      * arena and the wave player's 512 KiB PCM buffers, and the cache's
@@ -1131,7 +1172,7 @@ int PbW2_PicaUpload(const PicaTexture *texture) {
     s_textureTag[slot] = tag;
     s_textureContent[slot] = contentTag;
     s_textureHint[tag >> 24] = slot;
-    if (s_texPlus) tex_index_add(slot, tag);
+    tex_index_add(slot, contentTag);
     s_texture[slot].frame = s_frame;
     s_texture[slot].bytes = bytes;
     /* A deferred texture's alpha is written by finish_uploads. */
@@ -1236,6 +1277,7 @@ typedef struct {
     u16 *native, *centre;
     u8 *centreAlpha, *nativeAlpha;
     u16 *nativeFine;
+    bool unitScale;
 } ConvertJob;
 
 static int16_t s_rowMap[LCD_HEIGHT];
@@ -1281,6 +1323,15 @@ static void convert_rows(const ConvertJob *job, unsigned y0, unsigned y1) {
             }
         }
         if (native) {
+            /* 1:1 readback takes the centre 320x192 without resampling. */
+            if (job->unitScale) {
+                if (y >= 24 && y < 216) {
+                    unsigned row = (y - 24) * renderWidth;
+                    memcpy(centre + row, dst + 40, renderWidth * sizeof(*dst));
+                    memcpy(centreAlpha + row, alpha + 40, renderWidth);
+                }
+                continue;
+            }
             int centreRow = rowMap[y];
             if (centreRow >= 0) {
                 /* Map DS pixel centers to the nearest native sample for legacy capture. */
@@ -1362,7 +1413,7 @@ unsigned PbW2_PicaSplitFrames(void) {
 
 static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
                           unsigned outputWidth, unsigned renderWidth,
-                          u16 *native, u16 *centre, u8 *centreAlpha, u8 *nativeAlpha, u16 *nativeFine) {
+                          u16 *native, u16 *centre, u8 *centreAlpha, u8 *nativeAlpha, u16 *nativeFine, bool unitScale) {
     static bool rowMapReady;
     if (native && !rowMapReady) {
         for (unsigned y = 0; y < LCD_HEIGHT; ++y) s_rowMap[y] = -1;
@@ -1370,7 +1421,7 @@ static void convert_frame(const u32 *pixels, unsigned stride, unsigned height,
         rowMapReady = true;
     }
     ConvertJob job = {pixels, stride, height, outputWidth, renderWidth, native, centre, centreAlpha, nativeAlpha,
-                      nativeFine};
+                      nativeFine, unitScale};
     if (!s_splitEnabled || s_splitDead || height < 16 || !split_ensure()) {
         convert_rows(&job, 0, height);
         return;
@@ -1511,7 +1562,7 @@ bool PbW2_PicaResolvePending(void) {
     s_invalidateTicks += svcGetSystemTick() - invalidateStart;
     convert_frame(s_pending.pixels, s_pending.stride, s_pending.height, s_pending.outputWidth,
                   s_pending.renderWidth, s_pending.native, s_stage, s_pending.centreAlpha, s_pending.nativeAlpha,
-                  s_pending.nativeFine);
+                  s_pending.nativeFine, s_pending.unitScale);
     if (s_pending.pair) {
         /* The right eye converts in the same resolve, from the same
          * fence: the pair is never half-converted, so the raster can
@@ -1520,7 +1571,7 @@ bool PbW2_PicaResolvePending(void) {
         GSPGPU_InvalidateDataCache(s_pending.pixelsRight,
                                    s_pending.stride * s_pending.height * sizeof(*s_pending.pixelsRight));
         convert_frame(s_pending.pixelsRight, s_pending.stride, s_pending.height, s_pending.outputWidth,
-                      s_pending.renderWidth, NULL, s_stageRight, s_pending.centreAlphaRight, NULL, NULL);
+                      s_pending.renderWidth, NULL, s_stageRight, s_pending.centreAlphaRight, NULL, NULL, false);
     }
     s_resolvedPair = s_pending.pair;
     uint64_t resolveTicks = svcGetSystemTick() - start;
@@ -1548,11 +1599,13 @@ const uint16_t *PbW2_PicaResolvedCentreRight(void) {
  * pair can split the shared batch table at the eye boundary. */
 static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearDepth,
                      unsigned viewportWidth, unsigned height, unsigned first, unsigned last) {
+    s_arenaBusy = true;
     finish_uploads();
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, (unsigned)(0xffffff * clearDepth));
     C3D_FrameDrawOn(target);
     C3D_SetViewport(0, 0, viewportWidth, height);
-    C3D_BindProgram(&s_program);
+    C3D_BindProgram(s_emittingMid ? &s_midProgram : &s_program);
+    unsigned span = 0, loaded = ~0u;
     C3D_AttrInfo *attrs = C3D_GetAttrInfo();
     AttrInfo_Init(attrs);
     AttrInfo_AddLoader(attrs, 0, GPU_FLOAT, 4);
@@ -1616,7 +1669,27 @@ static void emit_eye(C3D_RenderTarget *target, uint32_t clearColor, float clearD
         if (!previous || batch->writeDepth != previous->writeDepth) {
             C3D_DepthTest(true, GPU_LEQUAL, batch->writeDepth ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
         }
-        C3D_DrawArrays(GPU_TRIANGLES, batch->first, batch->count);
+        if (!s_emittingMid) {
+            C3D_DrawArrays(GPU_TRIANGLES, batch->first, batch->count);
+        } else {
+            unsigned end = batch->first + batch->count;
+            for (unsigned at = batch->first; at < end;) {
+                /* Empty spans can share an offset when textures are blank. */
+                while (span + 1 < s_spanCount && s_spans[span + 1].vertex <= at) ++span;
+                if (loaded != span) {
+                    for (int row = 0; row < 4; ++row) {
+                        const float *v = s_spans[span].rows + 4 * row;
+                        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_midUniform + row, v[0], v[1], v[2], v[3]);
+                    }
+                    loaded = span;
+                }
+                unsigned stop = end;
+                if (span + 1 < s_spanCount && s_spans[span + 1].vertex < end)
+                    stop = s_spans[span + 1].vertex;
+                C3D_DrawArrays(GPU_TRIANGLES, at, stop - at);
+                at = stop;
+            }
+        }
         previous = batch;
     }
     /* The compositor passes that follow in this frame draw unfogged. */
@@ -1674,7 +1747,7 @@ static bool wide_pair_ready(void) {
  * The present loop (core 0) composes the top screen on the CPU and, at
  * the usual settings (wide_field + sharp_pixels), upscales the 320x192
  * wide picture to the 400x240 LCD with a CPU loop - the [PRES2]
- * leftdraw/rightdraw segments, ~5-6 ms per eye on hardware (Run 27).
+ * leftdraw/rightdraw segments.
  * SoulSilver's GPU present (gpuscale.c) was rejected for B2W2 because
  * the game thread owns citro3d: a core-0 present would have to take a
  * mutex over the whole C3D context and inherit the game thread's
@@ -1734,15 +1807,12 @@ static void gp_ensure(void) {
     if (!__atomic_load_n(&s_gp.wanted, __ATOMIC_ACQUIRE)) return;
     if (__atomic_load_n(&s_gp.ready, __ATOMIC_RELAXED) != 0) return;
     unsigned before = (unsigned)(linearSpaceFree() / 1024);
-    /* Budget gate (grok/fix-gpu-present, Run 28). The lane must never
+    /* Budget gate. The lane must never
      * take memory the 3D path is already counting on: the texture
      * cache may grow to TEXTURE_CACHE_BYTES of linear memory, and the
      * wide target/readback pair (left, and the right eye for stereo)
-     * is allocated lazily on first use. Run 28 allocated the lane
-     * with 16293 KiB of linear left against a 16384 KiB texture
-     * budget: once the cache filled, the wide readback and texture
-     * allocations failed and battles fell to the software rasterizer
-     * (GX swaps 0 GPU, ~5 fps) for the rest of the session. So the
+     * is allocated lazily on first use. Without a reserved texture
+     * budget, readback and texture allocations can fail. The
      * lane only allocates when, after it, the cache's unused budget,
      * the not-yet-allocated wide buffers and a 1 MiB margin still fit
      * in linear memory, and the not-yet-created wide targets plus a
@@ -1914,6 +1984,7 @@ static void gp_emit(void) {
 
 /* Game thread: the frame the queued set rode in has been fenced. */
 static void gp_fenced(void) {
+    s_arenaBusy = false;
     gc_fenced(); /* the GPU compositor's set rode in the same frame */
     if (s_gp.queued < 0) return;
     __atomic_store_n(&s_gp.set[s_gp.queued].state, GP_DONE, __ATOMIC_RELEASE);
@@ -2105,7 +2176,14 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     unsigned height = s_native ? LCD_HEIGHT : HEIGHT;
     unsigned targetHeight = wide ? LCD_HEIGHT : HEIGHT;
     GSPGPU_FlushDataCache(s_vertices, s_vertexCount * sizeof(*s_vertices));
-    if (mid) gc_emit_mid(gcFrame, target, clearColor, clearDepth, height, first);
+    if (s_midPlanned && gcFrame && s_native && !bothEyes) {
+        s_emittingMid = true;
+        gc_emit_mid(gcFrame, target, clearColor, clearDepth, height, last);
+        s_emittingMid = false;
+    } else if (mid) {
+        gc_emit_mid(gcFrame, target, clearColor, clearDepth, height, first);
+    }
+    s_midPlanned = false;
     emit_eye(target, clearColor, clearDepth, s_native ? LCD_WIDTH : s_renderWidth, height, first, last);
     bool rightFailed = false;
     if (gcFrame && gc_emit(gcFrame)) {
@@ -2160,7 +2238,7 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
      * transferred block, so the output rows are identical to the
      * first height rows of the full transfer -- 48 fewer rows of GPU
      * copy and FCRAM writes on every wide field frame. Pixel-identical
-     * in the emulator A/B (readback-perf.md); the hardware log's
+     * in the emulator A/B (readback-perf.md). The diagnostics'
      * readback split shows the fence saving. */
     u32 *srcBuf = (u32 *)target->frameBuf.colorBuf;
     u32 dims = GX_BUFFER_DIM(stride, targetHeight);
@@ -2185,6 +2263,7 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
         s_pending = (PicaPending){true, false, pixels, NULL, stride, height, outputWidth, s_renderWidth,
                                   s_native, s_centreAlpha, s_nativeAlpha, NULL, svcGetSystemTick() - start};
         s_pending.nativeFine = s_native ? s_nativeFine : NULL;
+        s_pending.unitScale = s_nativeUnit;
         return true;
     }
     /* Beginning the next frame waits for its predecessor, including the transfer. */
@@ -2200,7 +2279,7 @@ bool PbW2_PicaFinish(uint32_t clearColor, float clearDepth, uint16_t *result) {
     GSPGPU_InvalidateDataCache(pixels, stride * height * sizeof(*pixels));
     s_invalidateTicks += svcGetSystemTick() - invalidateStart;
     convert_frame(pixels, stride, height, outputWidth, s_renderWidth, s_native, result, s_centreAlpha, s_nativeAlpha,
-                  s_native ? s_nativeFine : NULL);
+                  s_native ? s_nativeFine : NULL, s_nativeUnit);
     s_fenceTicks += fenceTicks;
     s_convertTicks += svcGetSystemTick() - fenceStart - fenceTicks;
     ++s_splitCount;
@@ -2379,10 +2458,10 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     GSPGPU_InvalidateDataCache(pixelsL, stride * HEIGHT * sizeof(*pixelsL));
     convert_frame(pixelsL, stride, HEIGHT, s_pairStage.outputWidth, s_pairStage.renderWidth,
-                  NULL, s_pairStage.result, s_pairStage.centreAlpha, NULL, NULL);
+                  NULL, s_pairStage.result, s_pairStage.centreAlpha, NULL, NULL, false);
     GSPGPU_InvalidateDataCache(pixelsR, stride * HEIGHT * sizeof(*pixelsR));
     convert_frame(pixelsR, stride, HEIGHT, s_renderWidth, s_renderWidth,
-                  NULL, result, s_centreAlpha, NULL, NULL);
+                  NULL, result, s_centreAlpha, NULL, NULL, false);
     s_pairStage.staged = false;
     finish_stats(svcGetSystemTick() - start, 0, 0);
     return true;
@@ -2423,8 +2502,7 @@ bool PbW2_PicaFinishPairRight(uint32_t clearColor, float clearDepth, uint16_t *r
  *      thread widens it to RGB565 while copying it to the framebuffer
  *      (PbW2_GcAcquire / Present), which is the whole present cost.
  * The frame skips the 3D readback transfer and its CPU conversion
- * (Run 32: ~5 ms of "invalidate+convert" per native frame on the game
- * thread), and the present skips the CPU compose of the main engine
+ * and the present skips the CPU compose of the main engine
  * and its native-frame loop.
  *
  * Exactness: quad edges sit 1/16 pixel before the 5/4-scaled DS edges,
@@ -2490,7 +2568,9 @@ static struct {
         bool text;  /* the frame shows sharp-text glyph tiles */
         /* The bottom screen (GcFrame.bottom): 240x320 RGB5A1 in
          * bottom-framebuffer layout, written by the same frame. */
-        u16 *bottomOut;
+        u16 *bottomOut, *bottomUnder;
+        bool resolveBottom;
+        u8 bottomEva, bottomEvb;
         bool hasBottom;
         u16 bottomBright;
         /* Stereo (gpu_compose_stereo): the right eye's picture, same
@@ -2595,6 +2675,8 @@ static void gcb_free(bool deleteTarget) {
     for (unsigned i = 0; i < GCR_SETS; ++i) {
         if (s_gcr.set[i].bottomOut) linearFree(s_gcr.set[i].bottomOut);
         s_gcr.set[i].bottomOut = NULL;
+        if (s_gcr.set[i].bottomUnder) linearFree(s_gcr.set[i].bottomUnder);
+        s_gcr.set[i].bottomUnder = NULL;
         s_gcr.set[i].hasBottom = false;
     }
     if (s_gcb.target && deleteTarget) C3D_RenderTargetDelete(s_gcb.target);
@@ -2951,34 +3033,74 @@ static bool gcs_ensure(void) {
 /* Inside the open frame, before the top pass: the bottom frame's
  * quads at 5/4 over the whole 240x320 target (landscape column 5/4 x,
  * the top pass's exact edge and sampling offsets), over the backdrop,
- * then its own output transfer into the set. No 3D layer, blend or
- * windows (gpu_compose.c keeps such frames on the CPU). */
-static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH);
+ * then its own output transfer into the set. No 3D layer or windows. */
+static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH, bool unit);
+
+static void gcb_transfer(u16 *out) {
+    /* Flush before every hand-off, including the snapshot before the
+     * first-target layer. See gc_emit_blend. */
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    GX_DisplayTransfer((u32 *)s_gcb.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
+                       (u32 *)out, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
+                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
+}
+
+/* Keep each snapshot with its own output set through stereo, halfway
+ * pictures and repeated presents. An omitted bottom uses CPU composition. */
+static bool gcb_snapshot(int set) {
+    if (s_gcr.set[set].bottomUnder) return true;
+    size_t bytes = (size_t)GCR_FB_W * GCB_FB_H * sizeof(u16);
+    size_t reserve = s_cacheBytes < TEXTURE_CACHE_BYTES ? TEXTURE_CACHE_BYTES - s_cacheBytes : 0;
+    if (linearSpaceFree() < bytes + reserve + LINEAR_HEADROOM) return false;
+    s_gcr.set[set].bottomUnder = linearAlloc(bytes);
+    return s_gcr.set[set].bottomUnder != NULL;
+}
 
 static void gc_emit_bottom(const GcFrame *bottom, int set) {
     s_gcr.set[set].hasBottom = false;
     if (!bottom || s_gcb.ready != 1 || !s_gcr.set[set].bottomOut || bottom->count > GC_FRAME_QUADS) return;
+    s_gcr.set[set].resolveBottom = false;
+    if (bottom->blend && !gcb_snapshot(set)) return;
     s_gcr.set[set].bottomBright = bottom->bright;
     gc_fill_atlas(&bottom->atlas, &s_gcb.atlas);
     float *v = s_gcb.verts;
     for (unsigned q = 0; q < bottom->count; ++q) {
-        gc_quad_vertices_on(&bottom->quads[q], v, 0.0f, GCB_FB_H);
+        gc_quad_vertices_on(&bottom->quads[q], v, 0.0f, GCB_FB_H, false);
         v += 24;
     }
     if (bottom->count) GSPGPU_FlushDataCache(s_gcb.verts, bottom->count * 6 * 4 * sizeof(float));
-    C3D_RenderTargetClear(s_gcb.target, C3D_CLEAR_COLOR, gc_rgba(bottom->backdrop, true), 0);
+    C3D_RenderTargetClear(s_gcb.target, C3D_CLEAR_COLOR, gc_rgba(bottom->backdrop,
+                          !bottom->blend || bottom->backdropSecond), 0);
     C3D_FrameDrawOn(s_gcb.target);
     C3D_SetViewport(0, 0, GCR_FB_W, GCB_FB_H);
     gc_bind_pass_state_verts(s_gcb.verts);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     C3D_TexBind(0, &s_gcb.atlas);
-    if (bottom->count) C3D_DrawArrays(GPU_TRIANGLES, 0, bottom->count * 6);
-    /* Flushed like every hand-off here (see gc_emit_blend). */
-    C3D_FrameSplit(GX_CMDLIST_FLUSH);
-    GX_DisplayTransfer((u32 *)s_gcb.target->frameBuf.colorBuf, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
-                       (u32 *)s_gcr.set[set].bottomOut, GX_BUFFER_DIM(GCR_FB_W, GCB_FB_H),
-                       GX_TRANSFER_FLIP_VERT(1) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1));
+    if (!bottom->blend) {
+        if (bottom->count) C3D_DrawArrays(GPU_TRIANGLES, 0, bottom->count * 6);
+    } else {
+        /* Before the single first target, alpha records second-target
+         * membership. Take a snapshot, then tag first-target pixels
+         * with zero and anything above them with one. Alpha testing
+         * still rejects holes before the output alpha is written. */
+        bool above = false;
+        for (unsigned r = 0; r < bottom->runCount; ++r) {
+            bool first = bottom->runs[r].first;
+            if (first) {
+                gcb_transfer(s_gcr.set[set].bottomUnder);
+                above = true;
+            }
+            bool tag = above ? !first : bottom->runs[r].second;
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO,
+                           tag ? GPU_ONE : GPU_ZERO, GPU_ZERO);
+            C3D_DrawArrays(GPU_TRIANGLES, bottom->runs[r].start * 6, bottom->runs[r].count * 6);
+        }
+        s_gcr.set[set].resolveBottom = above;
+        s_gcr.set[set].bottomEva = bottom->eva;
+        s_gcr.set[set].bottomEvb = bottom->evb;
+    }
+    gcb_transfer(s_gcr.set[set].bottomOut);
     s_gcr.set[set].hasBottom = true;
 }
 
@@ -3031,8 +3153,8 @@ static inline void gc_clip(float x, float y, float *cx, float *cy) {
 /* One atlas quad's six vertices, scaled 5/4 to landscape column
  * left + 5/4 x on a target fbH columns wide: the native centre of the
  * top (40, 400) or the whole bottom LCD (0, 320). */
-static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH) {
-    const float scale = 1.25f, edge = 1.0f / 16.0f, bias = 0.1f / GC_ATLAS_DIM;
+static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float fbH, bool unit) {
+    const float scale = unit ? 1.0f : 1.25f, edge = 1.0f / 16.0f, bias = 0.1f / GC_ATLAS_DIM;
     float u0, u1, t0, t1;
     gc_quad_uv(quad, &u0, &u1, &t0, &t1);
     /* The sampling point runs 0.1 DS pixel ahead along each axis
@@ -3045,7 +3167,7 @@ static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float 
     float shift = (edge / scale) / GC_ATLAS_DIM;
     float su = quad->hflip ? shift : -shift, st = quad->vflip ? shift : -shift;
     float X0 = left + scale * quad->x - edge, X1 = X0 + 8.0f * scale;
-    float Y0 = scale * quad->y - edge, Y1 = Y0 + 8.0f * scale;
+    float Y0 = (unit ? 24.0f : 0.0f) + scale * quad->y - edge, Y1 = Y0 + 8.0f * scale;
     float a0 = u0 + su + du, a1 = u1 + su + du, b0 = t0 + st + dt, b1 = t1 + st + dt;
     float c[4][2];
     gc_clip_on(X0, Y0, fbH, &c[0][0], &c[0][1]);
@@ -3059,8 +3181,13 @@ static void gc_quad_vertices_on(const GcQuad *quad, float *v, float left, float 
     memcpy(v, corner, sizeof corner);
 }
 
-static void gc_quad_vertices(const GcQuad *quad, float *v) {
-    gc_quad_vertices_on(quad, v, 40.0f, GCR_FB_H);
+static void gc_quad_vertices(const GcQuad *quad, float *v, bool unit) {
+    gc_quad_vertices_on(quad, v, unit ? 72.0f : 40.0f, GCR_FB_H, unit);
+}
+
+static void gc_clip_ui(const GcFrame *frame) {
+    if (frame->unitScale) C3D_SetScissor(GPU_SCISSOR_NORMAL, 24, 72, GCR_FB_W - 24, 328);
+    else C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
 }
 
 /* The frame's vertices: its quads scaled into the native centre, then
@@ -3085,9 +3212,11 @@ static unsigned s_gc3dQuads = 1;
 
 static void gc_build_vertices(const GcFrame *frame, bool stereo) {
     float *v = s_gc.verts;
-    const float scale = 1.25f, edge = 1.0f / 16.0f;
+    const bool unit = frame->unitScale;
+    const float scale = unit ? 1.0f : 1.25f, edge = 1.0f / 16.0f;
+    const float left = unit ? 72.0f : 40.0f, top = unit ? 24.0f : 0.0f;
     for (unsigned q = 0; q < frame->count; ++q) {
-        gc_quad_vertices(&frame->quads[q], v);
+        gc_quad_vertices(&frame->quads[q], v, unit);
         v += 24;
     }
     /* The 3D layer: rendered into the held texture with a 400x240
@@ -3096,6 +3225,11 @@ static void gc_build_vertices(const GcFrame *frame, bool stereo) {
      * native row Y is window row Y (test-g3 checks it). */
     if (!stereo) {
         gc_held_quad(v, 0.0f, 0.0f, 400.0f, 240.0f, 0.0f, 0.0f, 400.0f / GC_HELD_W, (float)LCD_HEIGHT / GC_HELD_H);
+        v += 24;
+        s_gc3dQuads = 1;
+    } else if (unit) {
+        /* Each stereo source is 320x192, centred at 1:1. */
+        gc_held_quad(v, 40.0f, 24.0f, 360.0f, 216.0f, 0.0f, 0.0f, 320.0f / GC_HELD_W, 192.0f / GC_HELD_H);
         v += 24;
         s_gc3dQuads = 1;
     } else {
@@ -3120,12 +3254,12 @@ static void gc_build_vertices(const GcFrame *frame, bool stereo) {
     unsigned extra = 0;
     if (frame->windows) {
         for (unsigned q = 0; q < frame->owCount; ++q) {
-            gc_quad_vertices(&frame->owQuads[q], v);
+            gc_quad_vertices(&frame->owQuads[q], v, unit);
             v += 24;
         }
         for (unsigned r = 0; r < frame->rectCount; ++r) {
-            float X0 = 40.0f + scale * frame->rects[r].x0 - edge, X1 = 40.0f + scale * frame->rects[r].x1 - edge;
-            float Y0 = scale * frame->rects[r].y0 - edge, Y1 = scale * frame->rects[r].y1 - edge;
+            float X0 = left + scale * frame->rects[r].x0 - edge, X1 = left + scale * frame->rects[r].x1 - edge;
+            float Y0 = top + scale * frame->rects[r].y0 - edge, Y1 = top + scale * frame->rects[r].y1 - edge;
             float c[4][2];
             gc_clip(X0, Y0, &c[0][0], &c[0][1]);
             gc_clip(X1, Y0, &c[1][0], &c[1][1]);
@@ -3297,8 +3431,7 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
      * command list to the GPU, which reads it from memory, so it must
      * be flushed out of the CPU data cache first. #50 split with flags
      * 0: on hardware the GPU could read a stale list and hang, which
-     * froze the first battle (alpha 0x3d42 is the first frame to take
-     * this path; Run 36). Azahar has no data cache, so test-g3 could
+     * can freeze the first battle. Azahar has no data cache, so test-g3 could
      * not see it. */
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
     C3D_FrameBufDepth(&s_gcr.target->frameBuf, s_gcr.heldTarget->frameBuf.depthBuf, GPU_RB_DEPTH24_STENCIL8);
@@ -3311,7 +3444,7 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
     float eva = frame->eva * 255.0f / 16.0f, evb = frame->evb * 255.0f / 16.0f;
     u32 a = (u32)(eva + 0.5f), b = (u32)(evb + 0.5f);
     C3D_BlendingColor((a << 24) | (b << 16) | (b << 8) | b);
-    C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+    gc_clip_ui(frame);
     C3D_TexBind(0, &s_gc.atlas);
     if (frame->windows) gc_draw_window_regions(frame);
     gc_draw_runs(frame, 0, frame->backCount);
@@ -3334,7 +3467,7 @@ static bool gc_emit_blend(const GcFrame *frame, int set) {
     C3D_AlphaTest(true, GPU_GREATER, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     if (frame->count > frame->backCount) {
-        C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+        gc_clip_ui(frame);
         C3D_TexBind(0, &s_gc.atlas);
         gc_draw_runs(frame, frame->backCount, frame->count);
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
@@ -3373,7 +3506,7 @@ static bool gc_emit(const GcFrame *frame) {
     gc_bind_pass_state();
     /* The DS picture occupies the 320 centre columns: landscape X in
      * [40, 360) is target row 399 - X, rows [40, 360). */
-    C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+    gc_clip_ui(frame);
     C3D_TexBind(0, &s_gc.atlas);
     if (frame->backCount) C3D_DrawArrays(GPU_TRIANGLES, 0, frame->backCount * 6);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
@@ -3387,7 +3520,7 @@ static bool gc_emit(const GcFrame *frame) {
     C3D_AlphaTest(true, GPU_GREATER, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     if (frame->count > frame->backCount) {
-        C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, GCR_FB_W, 360);
+        gc_clip_ui(frame);
         C3D_TexBind(0, &s_gc.atlas);
         C3D_DrawArrays(GPU_TRIANGLES, frame->backCount * 6, (frame->count - frame->backCount) * 6);
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
@@ -3563,6 +3696,26 @@ const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
 const uint16_t *PbW2_GcBottom(int set, uint16_t *bright) {
     if (set < 0 || set >= GCR_SETS || !s_gcr.set[set].hasBottom || !s_gcr.set[set].bottomOut) return NULL;
     GSPGPU_InvalidateDataCache(s_gcr.set[set].bottomOut, GCR_FB_W * GCB_FB_H * sizeof(u16));
+    if (s_gcr.set[set].resolveBottom) {
+        /* The present owns this set until release. Resolve exactly once
+         * and flush before a repeat acquire can invalidate the result. */
+        u16 *dst = s_gcr.set[set].bottomOut, *under = s_gcr.set[set].bottomUnder;
+        unsigned eva = s_gcr.set[set].bottomEva, evb = s_gcr.set[set].bottomEvb;
+        GSPGPU_InvalidateDataCache(under, GCR_FB_W * GCB_FB_H * sizeof(u16));
+        u64 begin = svcGetSystemTick();
+        for (unsigned i = 0; i < GCR_FB_W * GCB_FB_H; ++i)
+            dst[i] = PbW2_BottomBlend(dst[i], under[i], eva, evb);
+        GSPGPU_FlushDataCache(dst, GCR_FB_W * GCB_FB_H * sizeof(u16));
+        s_gcr.set[set].resolveBottom = false;
+        static unsigned count;
+        static u64 ticks;
+        ticks += svcGetSystemTick() - begin;
+        if (++count == 120) {
+            Log_Line("PERF", "bottom blend: %u pictures resolved, avg %u us incl flush",
+                     count, (unsigned)(ticks / count / 268));
+            ticks = count = 0;
+        }
+    }
     *bright = s_gcr.set[set].bottomBright;
     return s_gcr.set[set].bottomOut;
 }

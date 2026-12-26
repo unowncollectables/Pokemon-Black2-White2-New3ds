@@ -554,14 +554,16 @@ static int PbW2_FollowerLoadFan(u16 species, u8 form, int shiny) {
         unsigned version = header[4] | ((unsigned)header[5] << 8);
         unsigned count = header[6] | ((unsigned)header[7] << 8);
         if (version != 1 || count == 0 || count > 256) goto done;
+        /* The directory follows the header. Read once per cold lookup
+         * instead of seeking on SD for every species we skip. */
+        static u8 directory[256][12];
+        if (fread(directory, 12, count, file) != count) goto done;
         for (unsigned i = 0; i < count; ++i) {
-            u8 dir[12];
+            const u8 *dir = directory[i];
             u32 offset;
             u8 frameSizeByte;
             u16 palette[16];
             unsigned bytes;
-            if (fseek(file, 8 + (long)i * 12, SEEK_SET) != 0 ||
-                fread(dir, 1, sizeof dir, file) != sizeof dir) goto done;
             if ((dir[0] | ((unsigned)dir[1] << 8)) != species || dir[2] != form) continue;
             memcpy(&offset, dir + (shiny ? 8 : 4), 4);
             if (fseek(file, (long)offset, SEEK_SET) != 0) goto done;
@@ -716,15 +718,53 @@ unsigned PbW2_FollowerEffectiveSlot(const PbW2FollowerFeed *feed) {
     return lead;
 }
 
+/* The wild slot number changes when a companion joins or a group
+ * respawns. Keep six decoded strips on the game side, never pointers
+ * into renderer storage. Slot zero uses the scratch strip to measure
+ * the follower's height, so it always follows the original path. */
+typedef struct {
+    u8 indices[sizeof s_stripIndices];
+    u16 palette[16];
+    u16 species;
+    u8 form, sex, shiny, side;
+} WildStrip;
+
+static WildStrip s_recent[6];
+static unsigned s_nextStrip, s_stripHits, s_stripMisses;
+
 unsigned PbW2_LoadFieldSprite(unsigned slot, u16 species, u8 form, u8 sex, BOOL shiny) {
     enum PbW2FollowerTier tier = PbW2_FollowerCoverage(species, form, sex);
     if (tier == TIER_NONE || slot >= PBW2_FIELD_SPRITE_SLOTS) return 0;
+    if (slot) {
+        for (unsigned i = 0; i < sizeof s_recent / sizeof s_recent[0]; ++i) {
+            const WildStrip *strip = &s_recent[i];
+            if (strip->side && strip->species == species && strip->form == form &&
+                strip->sex == sex && strip->shiny == !!shiny) {
+                PbW2_G3SetFieldSprite(slot, strip->indices, strip->palette, strip->side);
+                if ((++s_stripHits & 7u) == 1)
+                    Log_Line("WILD", "sprite cache hits=%u misses=%u", s_stripHits, s_stripMisses);
+                return strip->side;
+            }
+        }
+        ++s_stripMisses;
+    }
     if (!(tier == TIER_NATIVE_TPOKE && !shiny && PbW2_FollowerLoadNative(species, form, sex)) &&
         !PbW2_FollowerLoadFan(species, form, shiny)) {
         s_frameSize = 32;
         if (!PbW2_FollowerLoadFloor(species, form, sex)) return 0;
     }
-    PbW2_G3SetFieldSprite(slot, s_stripIndices, shiny ? s_stripPalShiny : s_stripPalNormal, s_frameSize);
+    const u16 *palette = shiny ? s_stripPalShiny : s_stripPalNormal;
+    if (slot) {
+        WildStrip *strip = &s_recent[s_nextStrip++ % (sizeof s_recent / sizeof s_recent[0])];
+        strip->species = species;
+        strip->form = form;
+        strip->sex = sex;
+        strip->shiny = !!shiny;
+        strip->side = s_frameSize;
+        memcpy(strip->indices, s_stripIndices, 4u * s_frameSize * s_frameSize);
+        memcpy(strip->palette, palette, sizeof strip->palette);
+    }
+    PbW2_G3SetFieldSprite(slot, s_stripIndices, palette, s_frameSize);
     return s_frameSize;
 }
 
