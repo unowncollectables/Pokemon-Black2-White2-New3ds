@@ -27,7 +27,33 @@ static unsigned s_member, s_pocket, s_bagPage, s_trailPage;
 static bool s_missing, s_detail, s_showPath;
 static FieldNotes s_fieldCopy, s_fieldView;
 static u64 s_fieldTick;
-static bool s_fieldReady;
+static bool s_fieldReady, s_boxDetail;
+static unsigned s_boxSlot;
+static FieldRequest s_request;
+
+int PbW2_FieldNotesRequest(FieldRequest *request) {
+    LightLock_Lock(&s_notesLock);
+    int active = PbW2_FieldNotesState() == FIELD_NOTES_REQUEST &&
+                 svcGetSystemTick() - s_fieldTick <= SYSCLOCK_ARM11 / 4;
+    if (active) *request = s_request;
+    LightLock_Unlock(&s_notesLock);
+    return active;
+}
+
+/* Send only a slot identity and a map generation to the game thread.
+ * A late reply must not replace the snapshot from a newer ZL press. */
+static void field_request(unsigned action, unsigned index, const FieldNoteMon *mon) {
+    LightLock_Lock(&s_notesLock);
+    unsigned expected = action == NOTE_OPEN ? FIELD_NOTES_CLOSED : FIELD_NOTES_SHOW;
+    if (__atomic_compare_exchange_n(&s_fieldState, &expected, FIELD_NOTES_REQUEST, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        s_request = (FieldRequest){s_request.ticket + 1, action, index, s_fieldView.generation,
+                                   mon ? mon->pid : 0, mon ? mon->species : 0};
+        s_fieldReady = false;
+        s_fieldTick = svcGetSystemTick();
+    }
+    LightLock_Unlock(&s_notesLock);
+}
 
 unsigned PbW2_FieldNotesState(void) {
     return __atomic_load_n(&s_fieldState, __ATOMIC_ACQUIRE);
@@ -40,7 +66,7 @@ void PbW2_FieldNotesClose(void) {
 void PbW2_FieldNotesPublish(const FieldNotes *notes) {
     LightLock_Lock(&s_notesLock);
     unsigned state = PbW2_FieldNotesState();
-    if (state == FIELD_NOTES_REQUEST && notes) {
+    if (state == FIELD_NOTES_REQUEST && notes && notes->ticket == s_request.ticket) {
         s_fieldCopy = *notes;
         s_fieldTick = svcGetSystemTick();
         unsigned pending = FIELD_NOTES_REQUEST;
@@ -60,12 +86,10 @@ static int field_input(uint32_t down, uint32_t held) {
         s_fieldTab = NOTES_PARTY;
         s_member = s_pocket = s_bagPage = s_trailPage = 0;
         s_missing = s_detail = s_showPath = false;
-        s_fieldReady = false;
+        s_boxSlot = 0;
+        s_boxDetail = false;
         s_page = PAGE_FIELD;
-        LightLock_Lock(&s_notesLock);
-        s_fieldTick = svcGetSystemTick();
-        __atomic_store_n(&s_fieldState, FIELD_NOTES_REQUEST, __ATOMIC_RELEASE);
-        LightLock_Unlock(&s_notesLock);
+        field_request(NOTE_OPEN, 0, NULL);
         return 1;
     }
 
@@ -76,7 +100,9 @@ static int field_input(uint32_t down, uint32_t held) {
     u64 age = svcGetSystemTick() - s_fieldTick;
     if (state == FIELD_NOTES_SHOW && !s_fieldReady) {
         s_fieldView = s_fieldCopy;
-        s_habitat = FieldNotes_Step(&s_fieldView, FIELD_HABITATS - 1, 1);
+        if (s_request.action == NOTE_OPEN)
+            s_habitat = FieldNotes_Step(&s_fieldView, FIELD_HABITATS - 1, 1);
+        if (s_member >= s_fieldView.partyCount) s_member = 0;
         s_fieldReady = true;
     }
     LightLock_Unlock(&s_notesLock);
@@ -92,6 +118,26 @@ static int field_input(uint32_t down, uint32_t held) {
     int vertical = (down & KEY_DDOWN) ? 1 : (down & KEY_DUP) ? -1 : 0;
     if (horizontal) {
         s_fieldTab = FieldNotes_Cycle(s_fieldTab, horizontal, NOTES_TABS);
+        if (s_fieldTab == NOTES_BOX && !s_fieldView.boxReady && s_fieldView.boxCount)
+            field_request(NOTE_BOX, s_fieldView.boxIndex, NULL);
+    } else if (s_fieldTab == NOTES_BOX && s_fieldView.boxReady) {
+        if (down & (KEY_A | KEY_Y)) {
+            int step = (down & KEY_A) ? 1 : -1;
+            field_request(NOTE_BOX, FieldNotes_Cycle(s_fieldView.boxIndex, step, s_fieldView.boxCount), NULL);
+        } else if (vertical) s_boxSlot = FieldNotes_Cycle(s_boxSlot, vertical, NOTE_BOX_SIZE);
+        else if (down & KEY_X) s_boxDetail = !s_boxDetail;
+    } else if (s_fieldTab == NOTES_PARTNER && s_fieldView.partyCount) {
+        if (vertical) {
+            s_member = FieldNotes_Cycle(s_member, vertical, s_fieldView.partyCount);
+            s_fieldView.callMissed = 0;
+        } else if (s_fieldView.canWalk) {
+            const FieldNoteMon *m = &s_fieldView.party[s_member];
+            if (m->hp && !m->egg) {
+                if (down & KEY_A) field_request(NOTE_WALK, m->slot, m);
+                else if ((down & KEY_X) && s_fieldView.walker == m->slot + 1u)
+                    field_request(NOTE_CALL, m->slot, m);
+            }
+        }
     } else if (s_fieldTab <= NOTES_MOVES) {
         if (vertical) s_member = FieldNotes_Cycle(s_member, vertical, s_fieldView.partyCount);
         if (down & KEY_A) s_fieldTab = (s_fieldTab + 1) % (NOTES_MOVES + 1);
@@ -444,7 +490,7 @@ static void draw_book(void) {
 
 static void draw_field_notes(void) {
     static const char *const titles[] = {
-        "PARTY", "TRAINING", "MOVES", "BAG", "ENCOUNTERS", "DAY CARE", "TRAINER", "TODAY", "TRAVEL LOG"
+        "PARTY", "TRAINING", "MOVES", "BAG", "ENCOUNTERS", "DAY CARE", "TRAINER", "TODAY", "TRAVEL LOG", "PC BOXES", "PARTNER"
     };
     static const char *const seasons[] = {"Spring", "Summer", "Autumn", "Winter"};
     static const char *const habitats[] = {
@@ -470,11 +516,11 @@ static void draw_field_notes(void) {
         hunt_box(fb, 12, 46, 376, 180, 0x10e5);
         hunt_box(fb, 12, 46, 376, 23, 0x1b4d);
         draw_text(fb, 240, 22, 54, titles[s_fieldTab], ink);
-        snprintf(line, sizeof line, "%-24.24s %u/%u", note_zones(f->zone), s_fieldTab + 1, NOTES_TABS);
+        snprintf(line, sizeof line, "%-22.22s %u/%u", note_zones(f->zone), s_fieldTab + 1, NOTES_TABS);
         draw_text(fb, 240, 151, 54, line, 0xbefb);
         for (unsigned i = 0; i < NOTES_TABS; ++i)
             hunt_box(fb, 12 + i * (376 / NOTES_TABS), 68, 376 / NOTES_TABS - 1, 2, i == s_fieldTab ? accent : 0x21a8);
-        if (s_fieldTab <= NOTES_MOVES && !f->partyCount) {
+        if ((s_fieldTab <= NOTES_MOVES || s_fieldTab == NOTES_PARTNER) && !f->partyCount) {
             draw_text(fb, 240, 23, 88, "No party members", muted);
         } else if (s_fieldTab == NOTES_PARTY) {
             hint = "< > Page   Up/Down Select   A Stats   B Exit";
@@ -638,6 +684,67 @@ static void draw_field_notes(void) {
             if (f->hasDex && total) snprintf(line, sizeof line, "%u of %u caught     %u missing", caught, total, total - caught);
             else snprintf(line, sizeof line, "%u species listed", total);
             draw_text(fb, 240, 23, 182, line, ink);
+        } else if (s_fieldTab == NOTES_PARTNER) {
+            const FieldNoteMon *m = &f->party[s_member];
+            bool walks = m->slot + 1u == f->walker && f->canWalk;
+            bool pinned = m->slot + 1u == f->pinned;
+            snprintf(line, sizeof line, "%u/%u   %-10.10s    %s", s_member + 1, f->partyCount,
+                     m->egg ? "Egg" : m->name, walks ? "WALKING WITH YOU" : "IN PARTY");
+            draw_text(fb, 240, 23, 80, line, walks ? gold : ink);
+            hint = "< > Page    Up/Down Select    B Exit";
+            if (!m->egg) {
+                snprintf(line, sizeof line, "%-12.12s  Lv %u    HP %u/%u", note_species(m->species),
+                         m->level, m->hp, m->maxHp);
+                draw_text(fb, 240, 23, 101, line, ink);
+                snprintf(line, sizeof line, "%-12.12s  Friendship %u/255", note_natures(m->nature), m->friendship);
+                draw_text(fb, 240, 23, 122, line, muted);
+                hunt_box(fb, 23, 139, 350, 5, 0x21a8);
+                hunt_box(fb, 23, 139, 350 * m->friendship / 255, 5, accent);
+            }
+            const char *msg = "Enable Following Pokemon. Walk solo.";
+            if (m->egg) msg = "Eggs need to hatch before walking.";
+            else if (!m->hp) msg = "Needs healing before walking.";
+            else if (f->canWalk) {
+                msg = f->callMissed && walks ? "Wait until your partner is still nearby." :
+                      pinned ? "A   Return to your Settings choice" : "A   Walk together for this session";
+                if (walks) draw_text(fb, 240, 23, 184, "X   Whistle for a reaction", accent);
+            }
+            draw_text(fb, 240, 23, 161, msg, ink);
+        } else if (s_fieldTab == NOTES_BOX) {
+            if (!f->boxReady) {
+                draw_text(fb, 240, 23, 100, "PC boxes unavailable.", muted);
+            } else {
+                hint = "Y/A Box   Up/Down Slot   X View   B Exit";
+                snprintf(line, sizeof line, "BOX %02u/%02u     %02u/30 used     READ ONLY",
+                         f->boxIndex + 1, f->boxCount, f->occupied);
+                draw_text(fb, 240, 23, 78, line, accent);
+                if (s_boxDetail) {
+                    const FieldStored *m = &f->box[s_boxSlot];
+                    snprintf(line, sizeof line, "%02u   %-12.12s  %s", s_boxSlot + 1,
+                             m->egg ? "Egg" : m->species ? note_species(m->species) : "Empty", m->shiny ? "Shiny" : "");
+                    draw_text(fb, 240, 23, 99, line, m->shiny ? gold : ink);
+                    if (m->species && !m->egg) {
+                        snprintf(line, sizeof line, "%-12.12s   %.24s", note_natures(m->nature), note_abilities(m->ability));
+                        draw_text(fb, 240, 23, 119, line, ink);
+                        snprintf(line, sizeof line, "Holding   %.27s", m->item ? note_items(m->item) : "Nothing");
+                        draw_text(fb, 240, 23, 139, line, muted);
+                        for (unsigned i = 0; i < 4; ++i) {
+                            snprintf(line, sizeof line, "%.20s", m->moves[i] ? note_moves(m->moves[i]) : "-");
+                            draw_text(fb, 240, 23 + 180 * (i % 2), 164 + 18 * (i / 2), line, ink);
+                        }
+                    }
+                } else {
+                    unsigned start = s_boxSlot / 10 * 10;
+                    for (unsigned i = 0; i < 10; ++i) {
+                        const FieldStored *m = &f->box[start + i];
+                        unsigned x = 23 + 180 * (i / 5), y = 99 + 20 * (i % 5);
+                        if (start + i == s_boxSlot) hunt_box(fb, x - 4, y - 4, 174, 16, 0x234b);
+                        snprintf(line, sizeof line, "%02u  %-12.12s %s", start + i + 1,
+                                 m->egg ? "Egg" : m->species ? note_species(m->species) : "-", m->shiny ? "*" : "");
+                        draw_text(fb, 240, x, y, line, m->shiny ? gold : m->species || m->egg ? ink : muted);
+                    }
+                }
+            }
         } else if (s_showPath) {
             hint = "< > Page     A Travel log     B Exit";
             draw_text(fb, 240, 23, 77, "Recent path   /   gold marks your tile", muted);

@@ -42,8 +42,8 @@ int main(void) {
     assert(notes.trail.count == 4 && notes.trail.visits[1].zone == 444);
     for (unsigned n = 0; n < 32; ++n) FieldNotes_Visit(&notes.trail, n, -5, -7);
     assert(notes.trail.count == NOTE_TRAIL && notes.trail.visits[NOTE_TRAIL - 1].zone == 20);
-    assert(FieldNotes_Cycle(0, -1, NOTES_TABS) == NOTES_TRAIL);
-    assert(!FieldNotes_Cycle(NOTES_TRAIL, 1, NOTES_TABS));
+    assert(FieldNotes_Cycle(0, -1, NOTES_TABS) == NOTES_PARTNER);
+    assert(!FieldNotes_Cycle(NOTES_PARTNER, 1, NOTES_TABS));
     assert(!FieldNotes_Cycle(0, -1, 0));
     assert(!FieldNotes_Cycle(0, 1, 1));
     FieldNotes_Track(&notes.path, 1, 100, 10);
@@ -55,5 +55,25 @@ int main(void) {
     assert(notes.path.count == 1 && notes.path.next == 1);
     FieldNotes_Track(&notes.path, 2, 245, 10);
     assert(notes.path.count == 1 && notes.path.tiles[0].x == 245);
+    FieldWalker walker = {2, 100, 0};
+    FieldNotes_CheckWalker(&walker, 0, 101, 0);
+    FieldNotes_CheckWalker(&walker, 1, 100, 1);
+    assert(walker.slot == 2);
+    FieldNotes_CheckWalker(&walker, 1, 101, 1);
+    assert(!walker.slot);
+    walker.slot = 2;
+    FieldNotes_CheckWalker(&walker, 1, 100, 0);
+    assert(!walker.slot);
+    FieldRequest r = {7, NOTE_WALK, 1, 44, 100, 519};
+    FieldNoteMon m = {.slot=1, .species=519, .pid=100, .hp=1};
+    assert(FieldNotes_Matches(&r, &m, 44));
+    assert(!FieldNotes_Matches(&r, &m, 45));
+    m.pid++;
+    assert(!FieldNotes_Matches(&r, &m, 44));
+    m.pid--; m.egg = 1;
+    assert(!FieldNotes_Matches(&r, &m, 44));
+    m.egg = 0; m.hp = 0;
+    assert(!FieldNotes_Matches(&r, &m, 44));
+    assert(FieldNotes_Cycle(0, -1, 24) == 23 && !FieldNotes_Cycle(7, 1, 8));
     return 0;
 }

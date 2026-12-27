@@ -59,6 +59,7 @@
 #include "constants/pokemon.h"
 #include "pbw2_field_wild.h"
 #include "field_notes.h"
+#include "follower.h"
 #include "config.h"
 #include "save/box.h"
 #include "save/playtime.h"
@@ -618,6 +619,7 @@ static void pbw2_refresh_party(PbW2FollowerFeed *feed, PokeParty *party) {
         const PartyPkm *source = i < count ? PokeParty_GetPkm(party, i) : NULL;
         if (!source) {
             slot->present = 0;
+            PbW2_FollowerCheckSlot(i, 0, FALSE);
             continue;
         }
         if (!slot->present || memcmp(source, &previous[i], sizeof *source) != 0) {
@@ -627,6 +629,7 @@ static void pbw2_refresh_party(PbW2FollowerFeed *feed, PokeParty *party) {
             slot->present = 1;
             slot->species = (u16)PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
             slot->form = (u8)PokeParty_GetParam(pkm, PKM_PARAM_FORM, NULL);
+            u32 pid = PokeParty_GetParam(pkm, PKM_PARAM_PID, NULL);
             /* Keep the personal-data lookup cached across HP and status changes. */
             {
                 static struct {
@@ -634,7 +637,6 @@ static void pbw2_refresh_party(PbW2FollowerFeed *feed, PokeParty *party) {
                     u16 species;
                     u8 form, sex, valid;
                 } sexMemo[PBW2_FOLLOWER_PARTY_SLOTS];
-                u32 pid = PokeParty_GetParam(pkm, PKM_PARAM_PID, NULL);
                 if (!sexMemo[i].valid || sexMemo[i].pid != pid || sexMemo[i].species != slot->species ||
                     sexMemo[i].form != slot->form) {
                     sexMemo[i].pid = pid;
@@ -652,6 +654,7 @@ static void pbw2_refresh_party(PbW2FollowerFeed *feed, PokeParty *party) {
             slot->maxHp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_MAX_HP, NULL);
             slot->happiness = (u8)PokeParty_GetParam(pkm, PKM_PARAM_HAPPINESS, NULL);
             slot->level = (u8)PokeParty_GetParam(pkm, PKM_PARAM_LEVEL, NULL);
+            PbW2_FollowerCheckSlot(i, pid, !slot->egg && slot->hp);
         }
         if (feed->leadSlot == 0xff && !slot->egg && slot->hp > 0) feed->leadSlot = (u8)i;
     }
@@ -716,6 +719,40 @@ static FieldPath s_notesPath;
 
 /* Serve a ZL request once, without loading personal data, item records
  * or an encounter archive. Never hand a game pointer to the LCD. */
+static void pbw2_box_notes(FieldNotes *notes, GameData *data, const FieldRequest *request) {
+    _Static_assert(NOTE_BOX_SIZE == BOX_MAX_POS && NOTE_BOX_COUNT == BOX_MAX_TRAY, "PC size");
+    notes->boxCount = notes->boxIndex = notes->occupied = notes->boxReady = 0;
+    memset(notes->box, 0, sizeof notes->box);
+    BoxSaveAccessor *boxes = GameData_GetBoxSaveAccessor(data);
+    if (!boxes) return;
+    unsigned count = BoxSaveAccessor_GetAvailableBoxCount(boxes);
+    if (count != 8 && count != 16 && count != BOX_MAX_TRAY) return;
+    notes->boxCount = count;
+    unsigned last = BoxSaveAccessor_GetLastOpenedBox(boxes);
+    notes->boxIndex = last < count ? last : 0;
+    if (request->action != NOTE_BOX || request->index >= count) return;
+    notes->boxIndex = request->index;
+    for (unsigned i = 0; i < BOX_MAX_POS; i++) {
+        const BoxPkm *source = BoxSaveAccessor_GetPkm(boxes, request->index, i);
+        if (!source) continue;
+        BoxPkm copy = *source;
+        PML_PkmDecrypt(&copy);
+        unsigned species = PML_PkmGetParam(&copy, PKM_PARAM_SPECIES, NULL);
+        if (!species || species > 649) continue;
+        FieldStored *mon = &notes->box[i];
+        ++notes->occupied;
+        mon->egg = PML_PkmGetParam(&copy, PKM_PARAM_EGG_OR_BAD_EGG, NULL);
+        if (mon->egg) continue;
+        mon->species = species;
+        mon->item = PML_PkmGetParam(&copy, PKM_PARAM_ITEM, NULL);
+        mon->nature = PML_PkmGetParam(&copy, PKM_PARAM_NATURE, NULL);
+        mon->ability = PML_PkmGetParam(&copy, PKM_PARAM_ABILITY, NULL);
+        mon->shiny = PML_PkmIsRare(&copy);
+        for (unsigned j = 0; j < 4; ++j) mon->moves[j] = PML_PkmGetParam(&copy, PKM_PARAM_MOVE1 + j, NULL);
+    }
+    notes->boxReady = TRUE;
+}
+
 static void pbw2_field_notes(Field *field) {
     unsigned state = PbW2_FieldNotesState();
     if (state == FIELD_NOTES_CLOSED && !PbW2_ConfigGetBool("field_notes", false)) return;
@@ -737,8 +774,25 @@ static void pbw2_field_notes(Field *field) {
     }
     /* Keep the full inventory off the game thread stack. Publication
      * copies the snapshot under the existing notes lock. */
+    FieldRequest request;
+    if (!PbW2_FieldNotesRequest(&request)) return;
+    if (!PbW2_ConfigGetBool("field_notes", false) ||
+        (request.action != NOTE_OPEN && request.generation != feed->mapGeneration)) {
+        PbW2_FieldNotesClose();
+        return;
+    }
     static FieldNotes notes;
+    /* Browsing a different tray never needs a party, bag or Dex scan. */
+    if (request.action == NOTE_BOX && notes.generation == feed->mapGeneration) {
+        notes.ticket = request.ticket;
+        pbw2_box_notes(&notes, field->gameData, &request);
+        PbW2_FieldNotesPublish(&notes);
+        return;
+    }
     memset(&notes, 0, sizeof notes);
+    notes.ticket = request.ticket;
+    notes.generation = feed->mapGeneration;
+    pbw2_box_notes(&notes, field->gameData, &request);
     notes.x = feed->gridX;
     notes.z = feed->gridZ;
     notes.trail = s_notesTrail;
@@ -794,6 +848,8 @@ static void pbw2_field_notes(Field *field) {
         PartyPkm copy = *pkm;
         PokeParty_DecryptPkm(&copy);
         FieldNoteMon *slot = &notes.party[notes.partyCount++];
+        slot->slot = i;
+        slot->pid = PokeParty_GetParam(&copy, PKM_PARAM_PID, NULL);
         slot->egg = PokeParty_GetParam(&copy, PKM_PARAM_EGG_OR_BAD_EGG, NULL);
         slot->friendship = PokeParty_GetParam(&copy, PKM_PARAM_HAPPINESS, NULL);
         if (slot->egg) continue;
@@ -884,6 +940,27 @@ static void pbw2_field_notes(Field *field) {
             }
         }
     }
+    notes.canWalk = PbW2_ConfigGetBool("follower", true) && !feed->storyPartner && !feed->exState;
+    if (request.action == NOTE_OPEN) pbw2_refresh_party(&g_PbW2FollowerFeed, party);
+    if (request.action == NOTE_WALK || request.action == NOTE_CALL) {
+        FieldRequest current;
+        if (!PbW2_FieldNotesRequest(&current) || current.ticket != request.ticket) return;
+        pbw2_refresh_party(&g_PbW2FollowerFeed, party);
+        notes.callMissed = request.action == NOTE_CALL;
+        for (unsigned i = 0; notes.canWalk && i < notes.partyCount; ++i) {
+            const FieldNoteMon *m = &notes.party[i];
+            if (!FieldNotes_Matches(&request, m, feed->mapGeneration)) continue;
+            if (request.action == NOTE_WALK) PbW2_FollowerChoose(m->slot, m->pid);
+            else if (PbW2_FollowerCall(field, m->slot)) {
+                PbW2_FieldNotesClose();
+                return;
+            }
+            break;
+        }
+    }
+    notes.pinned = PbW2_FollowerPinned();
+    unsigned walking = PbW2_FollowerEffectiveSlot(feed);
+    if (walking < PBW2_FOLLOWER_PARTY_SLOTS) notes.walker = walking + 1;
     PbW2_FieldNotesPublish(&notes);
 }
 #endif

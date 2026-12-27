@@ -4,7 +4,7 @@
 
 enum { FIELD_SUPPLIES = 18, FIELD_HABITATS = 7, FIELD_SLOTS = 12 };
 enum { NOTES_PARTY, NOTES_TRAINING, NOTES_MOVES, NOTES_BAG, NOTES_WILD,
-       NOTES_CARE, NOTES_TRAINER, NOTES_TODAY, NOTES_TRAIL, NOTES_TABS };
+       NOTES_CARE, NOTES_TRAINER, NOTES_TODAY, NOTES_TRAIL, NOTES_BOX, NOTES_PARTNER, NOTES_TABS };
 enum { NOTE_POINTS = 96 };
 typedef struct {
     unsigned generation, count, next;
@@ -56,7 +56,8 @@ typedef struct {
     uint8_t iv[6], ev[6], pp[4], nature, ability, shiny;
     char name[11];
     uint16_t hp, maxHp;
-    uint8_t level, egg, friendship;
+    uint8_t level, egg, friendship, slot;
+    unsigned pid;
 } FieldNoteMon;
 
 typedef struct {
@@ -69,7 +70,37 @@ typedef struct {
     FieldNoteSlot slots[FIELD_SLOTS];
 } FieldNoteHabitat;
 
+enum { NOTE_OPEN, NOTE_BOX, NOTE_WALK, NOTE_CALL };
+enum { NOTE_BOX_SIZE = 30, NOTE_BOX_COUNT = 24 };
 typedef struct {
+    unsigned ticket, action, index, generation, pid, species;
+} FieldRequest;
+
+typedef struct {
+    uint16_t species, item, moves[4];
+    uint8_t egg, shiny, nature, ability;
+} FieldStored;
+
+typedef struct {
+    unsigned slot, pid;
+    int configured;
+} FieldWalker;
+
+/* One-based slot, zero means follow Settings. Never silently transfer a
+ * choice to a replacement in the same slot, including the same species. */
+static inline void FieldNotes_CheckWalker(FieldWalker *walker, unsigned slot, unsigned pid, int eligible) {
+    if (walker->slot == slot + 1 && (!eligible || walker->pid != pid)) walker->slot = 0;
+}
+
+static inline int FieldNotes_Matches(const FieldRequest *r, const FieldNoteMon *m, unsigned generation) {
+    return r->generation == generation && r->index == m->slot && r->pid == m->pid &&
+           r->species == m->species && m->species && m->species <= 649 && !m->egg && m->hp;
+}
+
+typedef struct {
+    unsigned ticket, generation, walker, pinned, boxCount, boxIndex, occupied;
+    int canWalk, callMissed, boxReady;
+    FieldStored box[NOTE_BOX_SIZE];
     unsigned zone, season, partyCount, daycareCount;
     int eggReady, hasDaycare, hasBag;
     unsigned cash, badges, hours, minutes, repel, seen, caught;
@@ -131,6 +162,7 @@ static inline unsigned FieldNotes_List(const FieldNoteHabitat *habitat, int miss
 /* Only the game thread reads field data. The LCD receives a copy. */
 enum { FIELD_NOTES_CLOSED, FIELD_NOTES_REQUEST, FIELD_NOTES_SHOW };
 unsigned PbW2_FieldNotesState(void);
+int PbW2_FieldNotesRequest(FieldRequest *request);
 const uint8_t *PbW2_FieldSlotOdds(unsigned habitat);
 void PbW2_FieldNotesClose(void);
 void PbW2_FieldNotesPublish(const FieldNotes *notes);

@@ -13,7 +13,7 @@ you opened Settings. SELECT toggles the DEBUG tab.
 
 | Option | How to use it |
 | --- | --- |
-| Field notes | Leave ZL/ZR remapping off. Press ZL on the normal C-Gear screen. Left and Right switch pages. B or ZL closes the notebook. See the nine pages below. |
+| Field notes | Leave ZL/ZR remapping off. Press ZL on the normal C-Gear screen. Left and Right switch pages. B or ZL closes the notebook. See the eleven pages below. |
 | Hunt history | Leave ZL/ZR remapping off. Press ZR and use Left and Right to browse species. A returns to your target and B closes the page. |
 | Battle notebook | Turn on Battle Y info before entering an offline wild or trainer battle. Press Y to open, Left and Right to turn pages, Up and Down to select a Pokémon, and B to close. |
 | Damage estimates | Enable the notebook to compare move ranges for the active pair in singles. See the limitations below. |
@@ -161,10 +161,15 @@ the snapshot. The game continues running while the notes are open.
 | Trainer | See badges, cash, play time, remaining Repel steps, Pokédex progress and tile coordinates. |
 | Today | Check the game clock, season, local species totals and the daily swarm once unlocked. |
 | Travel log | Up/Down browses the last 12 area entries. A plots up to 96 recent tile positions around the gold player marker. Warps and large jumps clear the path. |
+| PC boxes | From Party, press Left twice. Y/A moves to the previous/next unlocked box. Up/Down selects one of 30 slots. X switches between the list and details, including moves, nature, ability, held item and shininess. |
+| Partner | From Party, press Left once. With Following Pokémon enabled, walk alone on foot. Up/Down selects a partner. A chooses a temporary walking partner. Press A on that partner again to restore the Settings choice. Stand still and press X on the walking partner to whistle for a reaction. |
 
 Travel history lives in memory during this session. The path shows
 visited tiles only. It does not reveal unexplored terrain or provide
-fast travel. All pages are read-only. Eggs hide stats and moves.
+fast travel. The PC viewer reads one tray at a time on demand. Moving Pokémon
+still requires the normal PC. The partner choice lives in RAM and clears if
+the chosen slot changes identity, faints or becomes ineligible. It leaves
+party order and the saved follower setting alone. Eggs hide stats and moves.
 Unsupported nickname glyphs display as ?. English labels come from the
 project's existing constant lists, with shortened names where needed.
 

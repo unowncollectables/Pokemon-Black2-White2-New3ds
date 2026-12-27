@@ -57,6 +57,7 @@
  * archives. Their field palettes lack a shiny variant.
  */
 #include "follower.h"
+#include "field_notes.h"
 
 #include "config.h"
 #include "follower_behaviour.h"
@@ -707,9 +708,29 @@ static int PbW2_FollowerLoadNative(u16 species, u8 form, u8 sex) {
     return ok;
 }
 
+static FieldWalker s_walker;
+
+void PbW2_FollowerCheckSlot(unsigned slot, unsigned pid, int eligible) {
+    FieldNotes_CheckWalker(&s_walker, slot, pid, eligible);
+}
+
+unsigned PbW2_FollowerPinned(void) {
+    if (s_walker.slot && (s_walker.configured != PbW2_ConfigGetInt("follower_slot", 0) ||
+        !PbW2_ConfigGetBool("field_notes", false) || !PbW2_ConfigGetBool("follower", true)))
+        s_walker.slot = 0;
+    return s_walker.slot;
+}
+
+void PbW2_FollowerChoose(unsigned slot, unsigned pid) {
+    if (slot >= PBW2_FOLLOWER_PARTY_SLOTS) return;
+    s_walker = (FieldWalker){PbW2_FollowerPinned() == slot + 1 ? 0 : slot + 1, pid,
+                             PbW2_ConfigGetInt("follower_slot", 0)};
+}
+
 unsigned PbW2_FollowerEffectiveSlot(const PbW2FollowerFeed *feed) {
     unsigned lead = feed->leadSlot;
-    int want = PbW2_ConfigGetInt("follower_slot", 0);
+    int want = (int)PbW2_FollowerPinned();
+    if (!want) want = PbW2_ConfigGetInt("follower_slot", 0);
     if (want >= 1 && want <= (int)PBW2_FOLLOWER_PARTY_SLOTS) {
         unsigned i = (unsigned)(want - 1);
         const PbW2FollowerPartySlot *s = &feed->party[i];
@@ -886,6 +907,27 @@ static void follower_reset_trail(const PbW2FollowerFeed *feed) {
     s_fol.lastPos = feed->worldPos;
 }
 
+/* Whistle uses the normal reaction and cooldown. No synthetic pad
+ * presses, actor movement, collision overrides or delayed map actions. */
+int PbW2_FollowerCall(Field *field, unsigned slot) {
+    const PbW2FollowerFeed *feed = &g_PbW2FollowerFeed;
+    if (!feed->valid || feed->storyPartner || feed->scriptOwnsField || feed->exState != EXSTATE_NONE ||
+        slot >= PBW2_FOLLOWER_PARTY_SLOTS || slot != PbW2_FollowerEffectiveSlot(feed) ||
+        !s_fol.valid || s_fol.moving || s_fol.idleFrames < 3 || s_fol.talkCooldown ||
+        s_fol.mapGeneration != feed->mapGeneration || s_fol.zone != feed->zoneId ||
+        !s_fol.seenValid || s_fol.seenSlot != slot) return 0;
+    const PbW2FollowerPartySlot *partner = &feed->party[slot];
+    if (!partner->present || partner->egg || !partner->hp || partner->species != s_fol.species ||
+        partner->form != s_fol.form) return 0;
+    s_fol.emoteKind = PbW2_FollowerBehaviourTalk(feed, partner, PbW2_FollowerTerrainClass(field, &s_fol.cur),
+                                                 s_fol.healedPending, s_fol.findPending);
+    s_fol.healedPending = s_fol.findPending = 0;
+    s_fol.emoteT = fol_emote_duration(s_fol.emoteKind);
+    PokeVoice_Play(s_fol.species, s_fol.form, 64, 0, 0, 0, 0, NULL);
+    s_fol.talkCooldown = 90;
+    return 1;
+}
+
 void PbW2_FollowerDraw(Field *field) {
     /* The config store caches reads in RAM, so this is a cheap
      * per-frame check and an in-menu toggle lands the moment the
@@ -897,6 +939,7 @@ void PbW2_FollowerDraw(Field *field) {
         Log_Line("FOL", "follower=%d", s_cfg);
     }
     if (!s_cfg) {
+        s_walker.slot = 0;
         follower_reset_trail(&g_PbW2FollowerFeed);
         s_fol.hiddenFrames = 0;
         s_fol.seenValid = 0;

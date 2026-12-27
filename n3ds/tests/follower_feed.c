@@ -8,6 +8,11 @@
 
 static PokeParty party;
 static unsigned reads, sexReads;
+static FieldWalker walker;
+
+void PbW2_FollowerCheckSlot(unsigned slot, unsigned pid, int eligible) {
+    FieldNotes_CheckWalker(&walker, slot, pid, eligible);
+}
 
 int PokeParty_GetPkmCount(PokeParty *p) { return p->count; }
 PartyPkm *PokeParty_GetPkm(PokeParty *p, u32 i) { return &p->pkms[i]; }
@@ -40,11 +45,14 @@ int main(void) {
     pbw2_refresh_party(&feed, &party);
     assert(feed.leadSlot == 0 && sexReads == 6 && reads == 54);
     assert(feed.party[2].shiny && !feed.party[1].shiny);
+    walker = (FieldWalker){1, 1, 0};
     reads = 0;
     for (unsigned i = 0; i < 1000; ++i) pbw2_refresh_party(&feed, &party);
     assert(!reads && sexReads == 6 && feed.leadSlot == 0);
+    assert(walker.slot == 1);
     party.pkms[0].nowHP = 0;
     pbw2_refresh_party(&feed, &party);
+    assert(!walker.slot);
     assert(reads == 9 && sexReads == 6 && feed.leadSlot == 1);
     party.pkms[1].capsuleIndex = 1;
     pbw2_refresh_party(&feed, &party);
@@ -53,10 +61,12 @@ int main(void) {
     party.pkms[0].statusCond = 8;
     pbw2_refresh_party(&feed, &party);
     assert(feed.leadSlot == 0 && feed.party[0].status == 8 && feed.party[0].hp == 15);
+    walker = (FieldWalker){1, 1, 0};
     PartyPkm tmp = party.pkms[2];
     party.pkms[2] = party.pkms[0];
     party.pkms[0] = tmp;
     pbw2_refresh_party(&feed, &party);
+    assert(!walker.slot);
     assert(feed.party[0].shiny && !feed.party[2].shiny && feed.party[2].hp == 15);
     pbw2_refresh_party(&feed, NULL);
     assert(feed.leadSlot == 0xff && !feed.partyCount && !feed.party[0].present);
