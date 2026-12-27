@@ -75,5 +75,12 @@ int main(void) {
     m.egg = 0; m.hp = 0;
     assert(!FieldNotes_Matches(&r, &m, 44));
     assert(FieldNotes_Cycle(0, -1, 24) == 23 && !FieldNotes_Cycle(7, 1, 8));
+    for (unsigned mode = 0; mode < PC_MODES; ++mode)
+        assert(FieldNotes_CanLaunchPC(mode, PC_READY, 1, 446, 1, 446));
+    assert(!FieldNotes_CanLaunchPC(PC_MODES, PC_READY, 1, 446, 1, 446));
+    assert(!FieldNotes_CanLaunchPC(PC_MOVE, PC_OFF, 1, 446, 1, 446));
+    assert(!FieldNotes_CanLaunchPC(PC_MOVE, PC_BLOCKED, 1, 446, 1, 446));
+    assert(!FieldNotes_CanLaunchPC(PC_MOVE, PC_READY, 1, 446, 2, 446));
+    assert(!FieldNotes_CanLaunchPC(PC_MOVE, PC_READY, 1, 446, 1, 444));
     return 0;
 }
