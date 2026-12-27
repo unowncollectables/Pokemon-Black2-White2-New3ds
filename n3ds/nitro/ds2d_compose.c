@@ -15,6 +15,8 @@
 #include "log.h"
 #include "scene.h"
 #include "wide_layout.h"
+#include "menu_edges.h"
+#include "native_wide.h"
 #include "nitro/hw.h"
 #include "nitro/gx.h"
 #include "types.h"
@@ -1287,6 +1289,12 @@ static void log_layout_change(int isTop, const char *name) {
     Log_Line("WIDE", "layout %s: %s", isTop ? "top" : "bottom", name ? name : "none");
 }
 
+static bool s_menuEdges;
+
+void PbW2_ComposeSetMenuEdges(bool enabled) {
+    s_menuEdges = enabled;
+}
+
 static void apply_wide_layouts(int main_upper, u16 *main_fb, u16 *sub_fb) {
     u16 *top_fb = main_upper ? main_fb : sub_fb;
     u16 *bottom_fb = main_upper ? sub_fb : main_fb;
@@ -1307,6 +1315,10 @@ static void apply_wide_layouts(int main_upper, u16 *main_fb, u16 *sub_fb) {
         PbW2_WideApplyLayout(top_fb, s_wideTop, parts, count);
         s_haveWideTop = true;
         log_layout_change(1, name);
+    } else if (top_fb && !parts && !layout_declined(top_regs) &&
+               s_menuEdges && PbW2_MenuEdges(top_fb, s_wideTop)) {
+        s_haveWideTop = true;
+        log_layout_change(1, "flat menu edges");
     } else {
         log_layout_change(1, NULL);
         /* The top screen's 3D frames have their own wide path; only a
@@ -1383,15 +1395,17 @@ static void native_brightness(const u16 *geometry, const u8 *window, u8 *planes,
     unsigned targets = bldcnt & 0x3f;
     bool brighten = (bldcnt & REG_G2_BLDCNT_EFFECT_MASK) == REG_G2_BLDCNT_EFFECT_INCREASE;
     if (factor > 16) factor = 16;
+    bool unit = PbW2_G3NativeUnit();
+    unsigned left = unit ? 72 : 40;
     for (unsigned y = 0; y < PBW2_NATIVE_TOP_HEIGHT; ++y) {
-        unsigned dsRow = ((8 * y + 4) / 10) * 256;
+        unsigned dsRow = NativeWide_Row(unit, y) * 256;
         u16 *row = s_nativeTop + y * PBW2_NATIVE_TOP_WIDTH;
         const u16 *native = geometry + y * PBW2_NATIVE_TOP_WIDTH;
         for (unsigned x = 0; x < PBW2_NATIVE_TOP_WIDTH; ++x) {
-            unsigned i = x < 40 ? dsRow : x >= 360 ? dsRow + 255 : dsRow + (8 * (x - 40) + 4) / 10;
+            unsigned i = dsRow + NativeWide_Column(unit, x);
             bool shows3d = (native[x] & 0x8000) && (!window || (window[i] & GX_WND_PLANEMASK_BG0));
             unsigned plane;
-            if (x < 40 || x >= 360) plane = shows3d ? GX_WND_PLANEMASK_BG0 : 1u << 5;
+            if (x < left || x >= 400 - left || (unit && (y < 24 || y >= 216))) plane = shows3d ? GX_WND_PLANEMASK_BG0 : 1u << 5;
             else plane = planes[i] ? planes[i] : shows3d ? GX_WND_PLANEMASK_BG0 : underPlanes[i];
             bool acts = (plane & targets) && (!window || (window[i] & G2_WND_EFFECT));
             s_nativeBrightMask[y * PBW2_NATIVE_TOP_WIDTH + x] = acts;
@@ -1702,23 +1716,25 @@ static void compose_engine(const u8 *regs, int is_sub, u16 *out, u32 *ink) {
     }
     flush_layers(&run);
     if (nativeFrame) {
+        bool unit = PbW2_G3NativeUnit();
         const u8 *nativeAlpha = PbW2_G3NativeAlpha();
         const u16 *nativeFine = PbW2_G3NativeFine();
         for (unsigned y = 0; y < PBW2_NATIVE_TOP_HEIGHT; ++y) {
-            unsigned dsRow = ((8 * y + 4) / 10) * 256;
+            unsigned dsRow = NativeWide_Row(unit, y) * 256;
+            unsigned left = unit ? (y < 24 || y >= 216 ? 200 : 72) : 40;
             u16 *row = s_nativeTop + y * PBW2_NATIVE_TOP_WIDTH;
             const u16 *geometry = nativeFrame + y * PBW2_NATIVE_TOP_WIDTH;
             /* The two margins share their DS edge pixel's window mask. */
             for (unsigned side = 0; side < 2; ++side) {
-                unsigned start = side ? 360 : 0;
+                unsigned start = side ? 400 - left : 0;
                 bool visible = !window || (window[dsRow + (side ? 255 : 0)] & GX_WND_PLANEMASK_BG0);
-                for (unsigned x = start; x < start + 40; ++x) {
+                for (unsigned x = start; x < start + left; ++x) {
                     u16 pixel = geometry[x];
                     row[x] = visible && (pixel & 0x8000) ? PbW2_G3OverFine(pixel, nativeFine[y * PBW2_NATIVE_TOP_WIDTH + x], backdrop, nativeAlpha[y * PBW2_NATIVE_TOP_WIDTH + x]) : backdrop;
                 }
             }
-            for (unsigned x = 40; x < 360; ++x) {
-                unsigned i = dsRow + (8 * (x - 40) + 4) / 10;
+            for (unsigned x = left; x < 400 - left; ++x) {
+                unsigned i = dsRow + NativeWide_Column(unit, x);
                 u16 pixel = geometry[x];
                 if (bg_blend->overGeo && bg_blend->overGeo[i]) {
                     /* A first-target BG straight over the 3D level:
@@ -2180,14 +2196,24 @@ static void ink_pass(u16 *out, u32 *ink) {
  * runs after both, on the present thread. */
 static volatile int s_frameMainUpper;
 
-void PbW2_ComposeBegin(u32 *topInk, u32 *bottomInk) {
-    s_frameMainUpper = (*(const u16 *)(pbw2_io + 0x304) & 0x8000u) != 0;
+static bool s_rightPass;
+
+static void compose_begin(u32 *topInk, u32 *bottomInk, bool rightPass) {
+    s_rightPass = rightPass;
+    if (!rightPass) {
+        s_frameMainUpper = (*(const u16 *)(pbw2_io + 0x304) & 0x8000u) != 0;
+        s_haveWideBottom = false;
+    }
     s_haveSides = s_haveNativeTop = false;
-    s_haveWideTop = s_haveWideBottom = false;
+    s_haveWideTop = false;
     PbW2_ComposeReleaseGcTop(); /* safety net: present releases after its blit */
     if (topInk) memset(topInk, 0, 256 * 192 * sizeof(*topInk));
     if (bottomInk) memset(bottomInk, 0, 256 * 192 * sizeof(*bottomInk));
     s_mode5_diag.compose_frames++;
+}
+
+void PbW2_ComposeBegin(u32 *topInk, u32 *bottomInk) {
+    compose_begin(topInk, bottomInk, false);
 }
 
 void PbW2_ComposeTakeGcTop(void) {
@@ -2217,7 +2243,7 @@ void PbW2_ComposeMainScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u3
         s_mainEyeShift = (s_eyeShiftSetting && main_upper && top_rgb565) ? s_eyeShiftSetting : 0;
         /* The top LCD only (the bottom LCD composes on the CPU): a flat
          * native top, or both eyes of a stereo pair (take_gc_top). */
-        if (main_upper && top_rgb565 && (s_gcTop || take_gc_top())) {
+        if (!s_rightPass && main_upper && top_rgb565 && (s_gcTop || take_gc_top())) {
             s_mainEyeShift = 0;
             /* Sharp text over a GPU-composed top: the ink pass fills
              * topInk and the DS picture (top_rgb565, glyph colours) for
@@ -2297,6 +2323,17 @@ void PbW2_ComposeScreensWithText(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topIn
     PbW2_ComposeMainScreen(top_rgb565, bottom_rgb565, topInk, bottomInk);
     PbW2_ComposeSubScreen(top_rgb565, bottom_rgb565, topInk, bottomInk);
     PbW2_ComposeFinishWide(top_rgb565, bottom_rgb565);
+}
+
+/* The game can change LCD routing during a stereo present. The second
+ * eye must use the same engine as the first and leave the bottom
+ * layout available for touch. Never take a newer GPU pair mid-frame. */
+void PbW2_ComposeRightEye(u16 *top, u32 *ink) {
+    compose_begin(ink, NULL, true);
+    PbW2_ComposeMainScreen(top, NULL, ink, NULL);
+    PbW2_ComposeSubScreen(top, NULL, ink, NULL);
+    PbW2_ComposeFinishWide(top, NULL);
+    s_rightPass = false;
 }
 
 int PbW2_ComposeScreens(u16 *top_rgb565, u16 *bottom_rgb565) {

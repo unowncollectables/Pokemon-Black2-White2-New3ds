@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ARM host regression for field contact, using the game's map_attr.c tile predicates. */
 #include "../source/field_wild.c"
+void PbW2_Fps60Transition(void) {}
 #include "field/field_internal.h"
 #include <3ds.h>
 #include <stdio.h>
@@ -68,6 +69,7 @@ unsigned PbW2_FollowerEffectiveSlot(const PbW2FollowerFeed *feed) { return 0; }
 /* Placement and movement queries. Each one counts, so the setting-off
  * checks can prove the feature asks the game nothing. */
 static unsigned s_gameCalls;
+BOOL EncSys_IsActive(EncountSystem *sys, u32 mode) { ++s_gameCalls; return TRUE; }
 PbW2FollowerFeed g_PbW2FollowerFeed;
 u32 BtlSetup_CheckFlag(BtlSetup *s, u32 flag) { ++s_gameCalls; return 0; }
 PokeParty *BtlSetup_GetParty(BtlSetup *s, u32 index) { ++s_gameCalls; return (PokeParty *)&captured; }

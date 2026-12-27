@@ -35,11 +35,20 @@ uint16_t PbW2_Fps60Run(const void *clipFx, uint32_t viewport, const int16_t xyz[
  * with the previous frame's and returns true when the in-between
  * picture is drawn. */
 bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width);
+/* The adaptive field path requires the GPU matrix shader. If its
+ * preflight fails, draw the real picture alone. */
+bool PbW2_Fps60PrepareGpu(bool gc, int scene, unsigned width, bool shader);
+bool PbW2_Fps60ShaderOnly(void);
+void PbW2_Fps60ShaderDeclined(void);
 
 /* The in-between position of one screen-space vertex of the frame just
  * prepared: v = {x, y, z, 1/w, s, t, r, g, b} as the rasterizer keeps
  * it (s..b already divided by w). Moves it in place. */
 void PbW2_Fps60MidVertex(uint16_t run, float v[9]);
+
+/* Four shader dot products in PICA coordinates for the prepared run.
+ * False asks the raster to use the ordinary CPU halfway walk. */
+bool PbW2_Fps60MidMatrix(uint16_t run, bool wBuffer, float rows[16]);
 
 /* Game thread: the in-between pass's CPU cost, around its triangle walk,
  * and whether it was dropped (arena full or no compositor set). */
@@ -53,6 +62,8 @@ void PbW2_Fps60EndFrame(bool gpu, bool reused);
 
 /* Game thread: drop both run tables (raster reset). */
 void PbW2_Fps60Reset(void);
+/* Safe during a field update, even with a geometry worker recording. */
+void PbW2_Fps60Transition(void);
 
 /* Game thread (g3_pica.c): no compositor set was free for the
  * in-between picture of this frame. */

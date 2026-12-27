@@ -16,6 +16,9 @@ unsigned Audio_StreamPosition(void);
 /* Setting audio_dsp_limiter: true = libctru's soft clipping (the 3DS
  * limiter), false = plain clamp like the DS. Safe before Audio_Start. */
 void Audio_SetDspLimiter(bool on);
+void Audio_SetAdaptiveLead(bool on);
+unsigned Audio_MixTarget(void);
+unsigned Audio_MixUnderruns(void);
 #endif
 
 #endif

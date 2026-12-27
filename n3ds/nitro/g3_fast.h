@@ -42,23 +42,25 @@ static inline float g3_fx64_to_float_scaled(int64_t v) {
         m = 0 - m;
     }
     uint32_t hi = (uint32_t)(m >> 32), lo = (uint32_t)m;
-    unsigned top; /* index of the leading one, 0..63 */
-    uint32_t mant;
+    /* Normalize to one ARM word. Keep eight rounding bits and fold
+     * every discarded bit into the low bit. The shift of lo is split
+     * so a leading one in bit 63 never requests a 32-bit C shift. */
+    unsigned top;
+    uint32_t word;
     if (hi) {
-        top = 63 - (unsigned)__builtin_clz(hi);
+        unsigned n = (unsigned)__builtin_clz(hi);
+        top = 63 - n;
+        word = (hi << n) | ((lo >> 1) >> (31 - n));
+        word |= (lo << n) != 0;
     } else {
-        top = 31 - (unsigned)__builtin_clz(lo);
+        unsigned n = (unsigned)__builtin_clz(lo);
+        top = 31 - n;
+        word = lo << n;
     }
-    if (top <= 23) {
-        mant = lo << (23 - top);
-    } else {
-        unsigned shift = top - 23; /* 1..40 */
-        uint64_t kept = m >> shift;
-        uint64_t rest = m & ((1ull << shift) - 1);
-        uint64_t half = 1ull << (shift - 1);
-        mant = (uint32_t)kept;
-        if (rest > half || (rest == half && (mant & 1))) ++mant;
-    }
+    uint32_t mant = word >> 8;
+    /* Adding 127 rounds up above half. At exactly half only an odd
+     * retained mantissa contributes the extra bit needed to carry. */
+    mant += ((word & 255u) + 127u + (mant & 1u)) >> 8;
     /* mant carries the implicit one at bit 23, so the exponent field
      * is written one lower; a rounding carry to bit 24 bumps it. */
     out.u = sign + ((uint32_t)(top + 127 - 24 - 1) << 23) + mant;

@@ -412,7 +412,7 @@ static ContentBlock *block_get(CachedFile *entry, const char *path, uint32_t blo
 /* pseudo-zone (miss ring filed at battle start, served first) and     */
 /* the worker's resident-block skip + persistent handle.               */
 /*                                                                    */
-/* - LEARN: fills during the first 4 s after a zone note are         */
+/* - LEARN: initial loads and up to eight later small-file misses    */
 /*   recorded as (file, block-range) sets per zone, with an MRU       */
 /*   neighbour graph learned from observed transitions.               */
 /* - STAGE: ONE worker, created once at boot via workers.c, reads     */
@@ -499,6 +499,7 @@ static volatile int s_pfBudget;          /* staging attempts left this zone entr
 static volatile uint64_t s_lastFsTick;   /* last FS_OpenFile/FS_ReadFile tick */
 static volatile bool s_pfDirty;          /* learned table changed since persist */
 static uint32_t s_pfFetched, s_pfAdopted, s_pfUsed;
+static unsigned s_pfLateBlocks; /* small files first used after map entry */
 static unsigned s_pfLearnedBlocks; /* blocks learned in the zone being left */
 /* Miss ring (guarded by s_pfLock): every fill while the feature is
  * on, learn window or not — the battle pseudo-zone's raw material.
@@ -604,9 +605,14 @@ static void pf_learn(const char *path, uint32_t block, uint32_t fileSize) {
         s_pfRing[ri].block = block;
         s_pfRing[ri].tick = svcGetSystemTick();
         int zone = s_pfZone;
+        /* Small event archives can first be touched well after arrival.
+         * Keep their misses in the existing neighbour budget for next
+         * time, without teaching the zone about large audio streams. */
+        bool late = s_pfRing[ri].tick >= s_pfLearnUntil;
         if (zone >= 0 && zone < PF_ZONES && zone != PF_BATTLE_ZONE &&
-            svcGetSystemTick() < s_pfLearnUntil &&
+            (!late || (fileSize <= 2 * BLOCK_BYTES && s_pfLateBlocks < 8 && !s_pfWasBattle)) &&
             pf_range_add(&s_pfZones[zone], file, block)) {
+            if (late) ++s_pfLateBlocks;
             ++s_pfLearnedBlocks;
             s_pfDirty = true;
         }
@@ -685,9 +691,10 @@ void PbW2_PrefetchNoteZone(int zone) {
                  zone, s_pfStartZone, zone == s_pfStartZone ? "match" : "miss", s_pfBootFetched, s_pfAdopted,
                  s_pfUsed);
     }
+    __lock_acquire(s_pfLock);
     unsigned learnedPrev = s_pfLearnedBlocks;
     s_pfZone = zone;
-    __lock_acquire(s_pfLock);
+    s_pfLateBlocks = 0;
     if (prev >= 0) pf_neigh_add(&s_pfZones[prev], (uint16_t)zone);
     s_pfBudget = PF_BUDGET;
     s_pfPickedCount = 0;
@@ -716,7 +723,13 @@ void PbW2_FsPrefetchAdopt(void) {
         char path[PF_PATH_LEN];
         __lock_acquire(s_pfLock);
         snprintf(path, sizeof path, "%s", s_pfFiles[meta->file].path);
+        uint32_t length = s_pfFiles[meta->file].size;
         __lock_release(s_pfLock);
+        /* pf_load checks persisted sizes on this card. Live sizes come
+         * from cache_file. Reuse that result so an adopted block can
+         * satisfy the first open without an SD seek on the game thread. */
+        if (length && length <= INT32_MAX && length_memo_find(path) < 0)
+            length_memo_add(path, (long)length);
         if (!block_peek(path, meta->block)) {
             ContentBlock *slot = block_victim();
             memcpy(block_data(slot), s_pfStageData + (size_t)i * BLOCK_BYTES, meta->bytes);
@@ -828,6 +841,10 @@ static bool pf_stage_one(void) {
         if (tries >= PF_RESIDENT_STEP) return true; /* sleep briefly, resume next step */
         found = false;
         __lock_acquire(s_pfLock);
+        if ((boot ? s_pfZone >= 0 : s_pfZone != zone)) {
+            __lock_release(s_pfLock);
+            return false;
+        }
         if (s_pfPickedCount < PF_PICKED_MAX) {
             if (boot) found = pf_pick_from_zone(&s_pfZones[zone], &file, &block); /* its own blocks first */
             if (!found) found = pf_pick_from_zone(&s_pfZones[PF_BATTLE_ZONE], &file, &block);
@@ -861,7 +878,13 @@ static bool pf_stage_one(void) {
         __lock_release(s_cacheLock);
         if (!resident) break;
     }
-    --s_pfBudget; /* attempts are budgeted, so a bad block cannot spin us */
+    __lock_acquire(s_pfLock);
+    if ((boot ? s_pfZone >= 0 : s_pfZone != zone) || s_pfBudget <= 0) {
+        __lock_release(s_pfLock);
+        return false;
+    }
+    --s_pfBudget;
+    __lock_release(s_pfLock);
     PfSlotMeta *meta = &s_pfSlots[slot];
     meta->file = file;
     meta->block = block;

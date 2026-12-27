@@ -497,12 +497,15 @@ static unsigned build_layers(GcFrame *frame, const u8 *regs, int is_sub, bool sh
  *
  * Subset: the top's (text and identity bitmap BGs, plain OBJs, no
  * mosaic or extended palettes; master brightness applied by the
- * present), without windows or an acting alpha blend (the sub census
- * logs neither on the C-Gear or the field menus; they stay on the
- * CPU), and without sharp-text glyph tiles while sharp text is on
+ * present), without windows, with optional single-layer alpha,
+ * and without sharp-text glyph tiles while sharp text is on
  * (the native glyph stamp needs the CPU compose). */
 static GcFrame s_bottomFrame;
-static bool s_bottomAllowed, s_bottomSharpText;
+static bool s_bottomAllowed, s_bottomSharpText, s_bottomAlpha;
+
+void PbW2_GpuComposeSetBottomAlpha(bool allowed) {
+    __atomic_store_n(&s_bottomAlpha, allowed, __ATOMIC_RELAXED);
+}
 static struct {
     unsigned asked, built, why[WHY_COUNT];
     uint64_t buildTicks;
@@ -557,21 +560,39 @@ static const GcFrame *build_bottom_frame(void) {
     /* The sub engine has no 3D layer; its BG0 must be a plain BG. */
     if ((dc & REG_GX_DISPCNT_BG02D3D_MASK) && (dc & 0x100u)) return bottom_fail(WHY_SUBSET);
     if (dc & 0xe000u) return bottom_fail(WHY_WINDOW);
-    if (alpha_plan(dc, reg16(regs, 0x50)) != 0) return bottom_fail(WHY_EFFECT);
+    u16 bldcnt = reg16(regs, 0x50);
+    int blendBg = alpha_plan(dc, bldcnt);
+    if (blendBg < 0 || (blendBg && !__atomic_load_n(&s_bottomAlpha, __ATOMIC_RELAXED)))
+        return bottom_fail(WHY_EFFECT);
+    unsigned second = (bldcnt >> 8) & 63;
     GcFrame *frame = &s_bottomFrame;
     PbW2_GcAtlasReset(&frame->atlas);
     frame->count = frame->backCount = 0;
     frame->runCount = 0;
-    frame->blend = frame->windows = false;
+    frame->blend = blendBg > 0;
+    frame->windows = false;
+    frame->backdropSecond = (second >> 5) & 1;
+    if (frame->blend) {
+        unsigned alpha = reg16(regs, 0x52);
+        unsigned a = alpha & 31, b = (alpha >> 8) & 31;
+        frame->eva = a > 16 ? 16 : a;
+        frame->evb = b > 16 ? 16 : b;
+    }
     frame->layerBright = 0;
     frame->owCount = frame->rectCount = 0;
     frame->bottom = NULL;
     static GcObjScene objects;
     bool haveObjs = oam && PbW2_ComposeObjSource(regs, 1, &objects);
     bool sharpText = __atomic_load_n(&s_bottomSharpText, __ATOMIC_RELAXED);
-    unsigned why = build_layers(frame, regs, 1, sharpText, 0, 0, haveObjs ? &objects : NULL);
+    unsigned why = build_layers(frame, regs, 1, sharpText, blendBg, second, haveObjs ? &objects : NULL);
     if (why != WHY_COUNT) return bottom_fail(why);
     if (frame->atlas.text) return bottom_fail(WHY_TEXT);
+    if (frame->blend) {
+        bool visible = false;
+        for (unsigned r = 0; r < frame->runCount; ++r)
+            visible |= frame->runs[r].first != 0;
+        frame->blend = visible;
+    }
     frame->text = false;
     const u16 *palette = (const u16 *)PbW2_VramMap((void *)HW_DB_BG_PLTT);
     u16 c = palette[0];

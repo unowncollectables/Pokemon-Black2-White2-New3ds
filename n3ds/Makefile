@@ -106,7 +106,11 @@ LIB_GAME_OBJS := \
 	$(foreach o,$(LIB_GAME_GFD),../build/n3ds/$(GAME_SYM)/obj/lib/nnsys/src/gfd/$(o)) \
 	$(foreach o,$(LIB_GAME_G3D),../build/n3ds/$(GAME_SYM)/obj/lib/nnsys/src/g3d/$(o)) \
 	$(foreach o,$(LIB_GAME_SPL),../build/n3ds/$(GAME_SYM)/obj/lib/spl/src/$(o))
-CFLAGS += -DPBW2_LINK_GAME=1 -iquote$(CURDIR)/../build/include/generated
+CFLAGS += -DPBW2_LINK_GAME=1 -iquote$(BUILD) -iquote$(CURDIR)/../build/include/generated
+NOTE_LISTS := $(addprefix ../generated/,$(addsuffix .txt,species zones abilities natures moves items))
+$(BUILD)/note_labels.h: ../scripts/n3ds_note_labels.py ../tools/data/gen_constants.py $(NOTE_LISTS)
+	python3 -X utf8 $< $@
+$(BUILD)/$(TARGET).elf: $(BUILD)/note_labels.h source/field_notes.h source/battle_notes.h
 CFLAGS += $(shell for d in $(CURDIR)/../lib/*/include; do echo -I$$d; done)
 SHELL_SRC += source/game_thread.c source/follower.c source/follower_behaviour.c source/celebrate.c source/play_qol.c source/battle60.c source/hunt.c source/companion.c source/field_wild.c nitro/mi_host.c nitro/ic_dc_host.c \
 	nitro/os_more_host.c nitro/os_thread_host.c nitro/rom_header_host.c nitro/pm_host.c nitro/pxi_host.c \
@@ -145,7 +149,7 @@ $(BUILD)/orignns/%.o: ../build/n3ds/$(GAME_SYM)/obj/lib/nnsys/src/snd/%.o nitro/
 ifneq ($(PBW2_GPU_GEOMETRY),0)
 CFLAGS += -DPBW2_GPU_GEOMETRY
 SHELL_SRC += nitro/g3_pica.c nitro/fps60.c
-GPU_SHADER := $(BUILD)/g3_pass.o
+GPU_SHADER := $(BUILD)/g3_pass.o $(BUILD)/g3_mid.o
 LIBS := -lcitro3d $(LIBS)
 .PHONY: test-g3
 test-g3: $(BUILD)/g3_fidelity.3dsx
@@ -329,11 +333,11 @@ $(BUILD)/$(TARGET).elf: $(SHELL_SRC) $(GPU_SHADER) $(SND_DRIVER_OBJS) include/pb
 	$(CC) $(CFLAGS) $(GAMEFLAGS) $(SHELL_SRC) $(GPU_SHADER) $(SND_DRIVER_OBJS) $(LDFLAGS) $(SND_DRIVER_WRAP) $(GAME_LDFLAGS) $(LIB_GAME_OBJS) $(LIBPATHS) $(LIBS) \
 		-Wl,-Map,$(BUILD)/$(TARGET).map -o $@
 
-$(BUILD)/g3_pass.o: shaders/g3_pass.v.pica
+$(BUILD)/g3_pass.o $(BUILD)/g3_mid.o: $(BUILD)/%.o: shaders/%.v.pica
 	@mkdir -p $(BUILD)
-	picasso -o $(BUILD)/g3_pass.shbin $<
+	picasso -o $(BUILD)/$*.shbin $<
 	cd $(BUILD) && arm-none-eabi-objcopy -I binary -O elf32-littlearm -B arm \
-		--rename-section .data=.rodata,alloc,load,readonly,data,contents g3_pass.shbin g3_pass.o
+		--rename-section .data=.rodata,alloc,load,readonly,data,contents $*.shbin $*.o
 
 clean:
 	rm -rf build

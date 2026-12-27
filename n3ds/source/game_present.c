@@ -54,8 +54,8 @@ void Pbw2_FramePaceInit(void) {
 }
 
 static void pace_publish(void) {
-    __atomic_store_n(&s_pacePending, 0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&s_paceDone, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_pacePending, 0, __ATOMIC_RELEASE);
     if (__atomic_load_n(&s_paceReady, __ATOMIC_ACQUIRE)) LightEvent_Signal(&s_paceEvent);
 }
 
@@ -82,12 +82,14 @@ void Pbw2_FramePaceFrameDone(void) {
 
 static struct {
     u32 last;
+    unsigned heldRun;
     unsigned held, presented, waited, forced, timeouts;
     u64 waitTicks, windowStart;
 } s_pace;
 
 bool Pbw2_FramePaceShouldPresent(bool enabled, u64 vblankTick) {
     if (!enabled || !__atomic_load_n(&s_paceReady, __ATOMIC_ACQUIRE)) {
+        s_pace.heldRun = 0;
         s_pace.last = __atomic_load_n(&s_paceDone, __ATOMIC_ACQUIRE);
         return true;
     }
@@ -109,16 +111,19 @@ bool Pbw2_FramePaceShouldPresent(bool enabled, u64 vblankTick) {
         s_pace.waitTicks += now - start;
         if (done == s_pace.last) ++s_pace.timeouts;
     }
+    /* A completion can land between the first counter read and the
+     * pending check, or immediately after a timed wait. Re-read after
+     * acquiring pending so clearing it cannot hide a finished frame. */
+    bool pending = __atomic_load_n(&s_pacePending, __ATOMIC_ACQUIRE);
+    if (done == s_pace.last) done = __atomic_load_n(&s_paceDone, __ATOMIC_ACQUIRE);
     bool present = done != s_pace.last;
-    static unsigned s_heldRun;
-    if (!present && ++s_heldRun >= 4) {
-        /* Loading / a game wait loop that never finishes a frame: keep
-         * the screen live at a quarter rate. */
+    if (!present && !pending && ++s_pace.heldRun >= 4) {
+        /* Keep idle scenes live, but never force a partially drawn frame. */
         present = true;
         ++s_pace.forced;
     }
     if (present) {
-        s_heldRun = 0;
+        s_pace.heldRun = 0;
         s_pace.last = done;
         ++s_pace.presented;
     } else {

@@ -6,6 +6,7 @@
 #include "pbw2_port.h"
 
 #include <stdio.h>
+#include <sys/lock.h>
 
 struct Worker {
     Thread thread;
@@ -26,12 +27,16 @@ struct Worker {
 
 static Worker s_workers[PBW2_WORKER_MAX];
 static int s_count;
+static bool s_stopping;
+/* Game, GPU and present threads can request lazy workers together.
+ * Serialize slot reservation through threadCreate and its fallback. */
+__LOCK_INIT(static, s_workerLock)
 
 bool Workers_Start(const char *name, ThreadFunc fn, int prio, int core, Worker **out) {
     return Workers_StartStack(name, fn, prio, core, 32 * 1024, out);
 }
 
-bool Workers_StartStack(const char *name, ThreadFunc fn, int prio, int core, size_t stack, Worker **out) {
+static bool start_locked(const char *name, ThreadFunc fn, int prio, int core, size_t stack, Worker **out) {
     if (s_count >= PBW2_WORKER_MAX || s_count + 1 >= PBW2_THREAD_BUDGET) {
         Log_Line("3DS", "refused worker %s (budget %d)", name, PBW2_THREAD_BUDGET);
         return false;
@@ -59,6 +64,13 @@ bool Workers_StartStack(const char *name, ThreadFunc fn, int prio, int core, siz
     Log_Line("3DS", "worker %s on core %d (%d threads, budget %d)", name, worker->core, s_count + 1,
              PBW2_THREAD_BUDGET);
     return true;
+}
+
+bool Workers_StartStack(const char *name, ThreadFunc fn, int prio, int core, size_t stack, Worker **out) {
+    __lock_acquire(s_workerLock);
+    bool ok = !s_stopping && start_locked(name, fn, prio, core, stack, out);
+    __lock_release(s_workerLock);
+    return ok;
 }
 
 static int s_layout = -1;
@@ -99,17 +111,25 @@ int Workers_AudioCore(void) {
 }
 
 bool Worker_Run(Worker *worker) {
-    return worker && worker->run;
+    return worker && __atomic_load_n(&worker->run, __ATOMIC_ACQUIRE);
 }
 
 int Workers_Count(void) {
-    return s_count + 1;
+    __lock_acquire(s_workerLock);
+    int count = s_count + 1;
+    __lock_release(s_workerLock);
+    return count;
 }
 
 void Workers_Shutdown(void) {
-    for (int i = s_count - 1; i >= 0; i--) {
+    __lock_acquire(s_workerLock);
+    s_stopping = true;
+    int count = s_count;
+    __lock_release(s_workerLock);
+    /* A joining worker can itself have a pending start request. */
+    for (int i = count - 1; i >= 0; i--) {
         Worker *worker = &s_workers[i];
-        worker->run = false;
+        __atomic_store_n(&worker->run, false, __ATOMIC_RELEASE);
         if (!worker->started) {
             continue;
         }
@@ -134,5 +154,7 @@ void Workers_Shutdown(void) {
          * longer running to carry it there. */
         Log_Flush();
     }
+    __lock_acquire(s_workerLock);
     s_count = 0;
+    __lock_release(s_workerLock);
 }

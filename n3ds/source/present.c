@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "present.h"
+#include "present_interval.h"
 
 #include <3ds.h>
 
@@ -17,6 +18,7 @@ void Pbw2_GspVblank(void) {
 #include "gpu_compose.h"
 #include "game_present.h"
 #include "g3_raster.h"
+#include "native_wide.h"
 #include "g3_replay.h"
 #include "game_text.h"
 #include "vram_host.h"
@@ -91,8 +93,7 @@ static bool has_text_ink(const u32 *ink) {
  * GxShim_Present on every present. s_topFresh marks that the latest
  * composed picture differs from the previous present's, i.e. this
  * present carries a frame the display has not already shown. */
-static uint64_t s_topHash;
-static bool s_topHashValid;
+static PresentPicture s_lastPicture;
 static bool s_topFresh;
 
 /* Perf round 3: present-phase timing, accumulated over the presents
@@ -179,7 +180,7 @@ static uint64_t top_frame_hash(const u16 *pic, const u32 *ink) {
 typedef enum {
     CJ_NONE,
     CJ_SUB, /* PbW2_ComposeSubScreen on the job buffers */
-    CJ_FULL /* PbW2_ComposeScreensWithText on the job buffers */
+    CJ_RIGHT /* second eye of the current present */
 } ComposeJobKind;
 
 static Worker *s_composeWorker;
@@ -199,7 +200,7 @@ static void ComposeJob_Run(ComposeJobKind kind) {
     if (kind == CJ_SUB) {
         PbW2_ComposeSubScreen(s_jobTop, s_jobBottom, s_jobTopInk, s_jobBottomInk);
     } else {
-        PbW2_ComposeScreensWithText(s_jobTop, s_jobBottom, s_jobTopInk, s_jobBottomInk);
+        PbW2_ComposeRightEye(s_jobTop, s_jobTopInk);
     }
 }
 
@@ -386,7 +387,7 @@ static bool RowSplit_On(void) {
  * runs at the publish after that), so the picture the GPU path shows
  * is a few presents older than the one this present composed.
  *
- * Run 28 (fix): the old WARM mode froze the screen on a copy of a
+ * The old WARM mode froze the screen on a copy of a
  * staged picture until the lane caught up. Whenever the game thread
  * ran slower than the present loop (loads, fades, slow scenes) the
  * lane never caught up, and the screen cycled through frozen copies
@@ -537,8 +538,7 @@ static void draw_top_lane(const u16 *src, unsigned srcW, uint32_t options, const
  * right eye after it joins. Stereo adds per-eye separation and
  * nothing else: the wide layout and the wide field stay exactly as
  * configured (Build 22's stereo draw bypassed every variant and
- * showed the bare centre — Run 15: engaging the slider "kills wide
- * and the graphics setting").
+ * showed the bare centre).
  *
  * The one variant stereo may not use is the native frame: it is a
  * single-viewpoint GPU render (the compositor's native handoff
@@ -582,7 +582,7 @@ static void draw_gc_top(const u16 *pic, u16 bright) {
     Present_BlitRGB565(GFX_TOP, flat, 400, 240);
 }
 
-static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bool stereo) {
+static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bool stereo, bool unit) {
     const u16 *sides = s_eyeOverrideActive ? s_eyeSidesOverride : PbW2_TopSides();
     const u16 *native = stereo ? NULL : PbW2_NativeTop();
     const u16 *wideTop = s_eyeOverrideActive ? s_eyeWideOverride : PbW2_WideTop();
@@ -653,7 +653,8 @@ static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bo
         ++s_dwell[eye];
     }
     if (variant == V_WIDE_LAYOUT) {
-        draw_top_lane(wideTop, 320, options, ink, stereo);
+        if (unit) Present_BlitRGB565(GFX_TOP, wideTop, 320, GAME_HEIGHT);
+        else draw_top_lane(wideTop, 320, options, ink, stereo);
     } else if (variant == V_NATIVE) {
         Present_BlitRGB565(GFX_TOP, native, PBW2_NATIVE_TOP_WIDTH, PBW2_NATIVE_TOP_HEIGHT);
         if (ink) draw_native_text(GFX_TOP, centre, GAME_WIDTH, ink, true);
@@ -664,7 +665,10 @@ static void draw_top_eye(const u16 *centre, uint32_t options, const u32 *ink, bo
             memcpy(wide + y * 320 + 32, centre + y * GAME_WIDTH, GAME_WIDTH * sizeof(u16));
             memcpy(wide + y * 320 + 288, sides + y * 64 + 32, 32 * sizeof(u16));
         }
-        draw_top_lane(wide, 320, options, ink, stereo);
+        if (unit) Present_BlitRGB565(GFX_TOP, wide, 320, GAME_HEIGHT);
+        else draw_top_lane(wide, 320, options, ink, stereo);
+    } else if (unit) {
+        Present_BlitRGB565(GFX_TOP, centre, GAME_WIDTH, GAME_HEIGHT);
     } else if (options & (DISPLAY_LCD_FIT | DISPLAY_TOP_FIT | DISPLAY_WIDE_FIELD)) {
         /* Present_DrawGameWithText's scaled branch for the top screen,
          * through the lane. */
@@ -763,17 +767,22 @@ void GxShim_Present(uint32_t flags) {
             u16 *top = (flags & PBW2_SCREEN_TOP) ? s_top : NULL;
             u16 *bottom = (flags & PBW2_SCREEN_BOTTOM) && !Settings_Open() ? s_bottom : NULL;
             uint32_t options = Settings_DisplayFlags();
-            /* Bottom fill (grok/bugfix-run37, setting bottom_fill, LOOK
+            /* Bottom size (setting bottom_fill, LOOK
              * tab, default on): the bottom LCD is 4:3 like the DS
              * screen, so the 256x192 picture scaled 5/4 covers all of
              * it, as SoulSilver's bottom does. The wide bottom tables
              * made a 320x192 picture with 24-row black bars top and
              * bottom (battle, overlays 33/80/149/162/264), and 1:1 left
-             * a frame on every side. Off = the old behaviour. */
+             * a frame on every side. 1:1 keeps native-size touch targets. */
             const bool bottomFill = Present_BottomFill();
-            uint32_t bottomOptions = bottomFill ? (options | DISPLAY_LCD_FIT) : options;
+            uint32_t bottomOptions = bottomFill ? (options | DISPLAY_LCD_FIT) : (options & ~DISPLAY_LCD_FIT);
+            /* Sample once for both eyes. A 1:1 glyph is already at its final
+             * size and must not get the 5:4 sharp-text overlay. */
+            bool unitTop = NativeWide_UsesUnit(PbW2_ConfigGetInt("native_wide", 0),
+                                               (options & DISPLAY_WIDE_FIELD) != 0,
+                                               PbW2_G3PublishedScene() == PBW2_G3_SCENE_FIELD);
             bool sharpText = (options & DISPLAY_SHARP_TEXT) != 0;
-            u32 *topInk = top && sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
+            u32 *topInk = top && !unitTop && sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
                              ? s_topInk : NULL;
             u32 *bottomInk = bottom && sharpText && (bottomOptions & DISPLAY_LCD_FIT) ? s_bottomInk : NULL;
             /* Stereo: the 3D slider gates everything. While it is up,
@@ -879,19 +888,14 @@ void GxShim_Present(uint32_t flags) {
                 /* A GPU-composed top: its compositor sequence number
                  * is the freshness fingerprint (the picture was not
                  * composed into top). */
-                static u32 s_lastGcSeq;
-                s_topFresh = !s_topHashValid || gcSeq != s_lastGcSeq;
-                s_lastGcSeq = gcSeq;
-                s_topHashValid = false; /* the next CPU top counts as fresh */
+                s_topFresh = PresentPicture_Changed(&s_lastPicture, true, gcSeq);
                 PbW2_GpuComposeNoteShown(s_topFresh);
             } else if (top) {
                 /* Fingerprint the composed top picture for the FPS
                  * stats: a present whose picture matches the previous
                  * present's is a re-present, not a new frame. */
                 uint64_t hash = top_frame_hash(top, topInk);
-                s_topFresh = !s_topHashValid || hash != s_topHash;
-                s_topHash = hash;
-                s_topHashValid = true;
+                s_topFresh = PresentPicture_Changed(&s_lastPicture, false, hash);
             }
             /* Stereo right eye (perf round 3): the compose is kicked
              * BEFORE the left draw, not after it. The kick used to be
@@ -901,7 +905,7 @@ void GxShim_Present(uint32_t flags) {
              * buffers below, and draw_top_eye reads the snapshots
              * while the override is active. The wide-bottom pointer
              * is likewise fetched before the kick: the worker's
-             * compose begins a new frame (resetting the have-flags),
+             * compose resets the top flags and reuses the top scratch,
              * and the bottom draw must use this frame's result - its
              * pixels are compared/copied for the reuse cache at the
              * same point, while the left pass's outputs are still
@@ -949,12 +953,12 @@ void GxShim_Present(uint32_t flags) {
             u32 *rightInk = NULL;
             bool rightKicked = false;
             if (cpuStereo) {
-                rightInk = sharpText && ((options & DISPLAY_TOP_FIT) | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD)
+                rightInk = !unitTop && sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
                                ? s_topInkRight : NULL;
                 PbW2_ComposeSetEyeShift(eyeShift);
-                rightKicked = ComposeJob_Kick(CJ_FULL, s_topRight, NULL, rightInk, NULL);
+                rightKicked = ComposeJob_Kick(CJ_RIGHT, s_topRight, NULL, rightInk, NULL);
                 if (!rightKicked)
-                    PbW2_ComposeScreensWithText(s_topRight, NULL, rightInk, NULL);
+                    PbW2_ComposeRightEye(s_topRight, rightInk);
             }
             if (gcTop) {
                 draw_gc_top(gcTop, PbW2_ComposeGcTopBright());
@@ -972,7 +976,7 @@ void GxShim_Present(uint32_t flags) {
                  * this eye pass's variants come from the snapshots
                  * above, so the draw is unaffected by the right
                  * compose now running on the worker. */
-                draw_top_eye(top, options, topInk, s_stereoOn);
+                draw_top_eye(top, options, topInk, s_stereoOn, unitTop);
             }
             s_eyeOverrideActive = false;
             uint64_t phLeftDraw = svcGetSystemTick();
@@ -1019,7 +1023,7 @@ void GxShim_Present(uint32_t flags) {
                 phRightJoin = svcGetSystemTick();
                 if (!has_text_ink(rightInk)) rightInk = NULL;
                 s_drawSide = GFX_RIGHT;
-                draw_top_eye(s_topRight, options, rightInk, true);
+                draw_top_eye(s_topRight, options, rightInk, true, unitTop);
                 s_drawSide = GFX_LEFT;
                 phEnd = svcGetSystemTick();
             }
@@ -1074,7 +1078,7 @@ bool Present_TouchToGame(uint16_t px, uint16_t py, uint16_t *x, uint16_t *y) {
     /* The 320x192 wide bottom image centres its 256x192 touch area
      * at native size. Ordinary gameplay follows the LCD fit setting. */
     if (Present_BottomFill()) options |= DISPLAY_LCD_FIT;
-    else if ((options & DISPLAY_WIDE_FIELD) && PbW2_WideBottom()) options &= ~DISPLAY_LCD_FIT;
+    else options &= ~DISPLAY_LCD_FIT;
     GameRect rect = game_rect(GFX_BOTTOM, 320, 240, options);
     if (px < rect.x || px >= rect.x + rect.width || py < rect.y || py >= rect.y + rect.height) return false;
     *x = (2 * (px - rect.x) + 1) * GAME_WIDTH / (2 * rect.width);
@@ -1366,10 +1370,10 @@ static PresentStats s_stats;
 static bool s_statsValid;
 
 void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
-    static uint64_t windowStart;
+    static PresentInterval interval;
     static uint64_t drawTicks, flushTicks, workTicks, worstTicks;
-    static unsigned presents, freshFrames, windows;
-    if (!presents) windowStart = start;
+    static unsigned presents, windows;
+    bool fresh = false;
     uint64_t work = finish - start;
     drawTicks += flushStart - start;
     flushTicks += finish - flushStart;
@@ -1380,14 +1384,16 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
      * never calls this function. */
     if (s_topFresh) {
         s_topFresh = false;
-        freshFrames++;
+        fresh = true;
     }
 #endif
     presents++;
-    uint64_t elapsed = finish - windowStart;
-    if (elapsed < (uint64_t)SYSCLOCK_ARM11 / 2) return;
+    PresentIntervalStats sample;
+    if (!PresentInterval_Note(&interval, finish, fresh, SYSCLOCK_ARM11, &sample)) return;
     PresentStats next;
-    next.fps = (unsigned)(freshFrames * (uint64_t)SYSCLOCK_ARM11 / elapsed);
+    next.fps = sample.fps;
+    next.worstGapMs10 = sample.worstGapMs10;
+    next.slow = sample.slow;
     next.avgFrameMs10 = (unsigned)(workTicks * 10000ull / ((uint64_t)presents * SYSCLOCK_ARM11));
     next.worstFrameMs10 = (unsigned)(worstTicks * 10000ull / (uint64_t)SYSCLOCK_ARM11);
     s_stats = next;
@@ -1395,7 +1401,9 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
     if ((++windows & 7) == 0) {
         unsigned drawUs = drawTicks * 1000000ull / ((uint64_t)presents * SYSCLOCK_ARM11);
         unsigned flushUs = flushTicks * 1000000ull / ((uint64_t)presents * SYSCLOCK_ARM11);
-        Log_Line("PERF", "LCD %u fps, update and compose avg %u us, flush and swap avg %u us", next.fps, drawUs, flushUs);
+        Log_Line("PERF", "LCD %u fps, update and compose avg %u us, flush and swap avg %u us, "
+                 "max gap %u.%u ms, gaps over 50 ms %u", next.fps, drawUs, flushUs,
+                 next.worstGapMs10 / 10, next.worstGapMs10 % 10, next.slow);
 #if defined(PBW2_LINK_GAME)
         /* Perf round 3: the present's own phase split, drained on
          * the PERF cadence. Averages are per present over every
@@ -1446,7 +1454,7 @@ void Present_NoteFrame(uint64_t start, uint64_t flushStart, uint64_t finish) {
 #endif
 #endif
     }
-    presents = freshFrames = 0;
+    presents = 0;
     drawTicks = flushTicks = workTicks = worstTicks = 0;
 }
 

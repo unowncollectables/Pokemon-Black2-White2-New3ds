@@ -17,6 +17,8 @@ int PbW2_ComposeScreens(u16 *top_rgb565, u16 *bottom_rgb565);
  * after both). PbW2_ComposeMainUpper returns the LCD routing Begin
  * sampled for the frame being composed. */
 void PbW2_ComposeBegin(u32 *topInk, u32 *bottomInk);
+/* CPU right eye after FinishWide. Keep the left pass's LCD routing. */
+void PbW2_ComposeRightEye(u16 *top, u32 *ink);
 int PbW2_ComposeMainUpper(void);
 void PbW2_ComposeMainScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u32 *bottomInk);
 void PbW2_ComposeSubScreen(u16 *top_rgb565, u16 *bottom_rgb565, u32 *topInk, u32 *bottomInk);
@@ -50,6 +52,7 @@ void PbW2_ComposeSetStereo2dMode(int mode);
  * every 2D input it reads is unchanged, instead of drawing the main
  * engine's 2D again for each present. Same picture. */
 void PbW2_ComposeSetInkReuse(bool on);
+void PbW2_ComposeSetMenuEdges(bool enabled);
 const u16 *PbW2_TopSides(void);
 const u16 *PbW2_NativeTop(void);
 /* Harness: which native top pixels (400x240) the last main compose

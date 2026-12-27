@@ -22,6 +22,7 @@ void PbW2_GpuComposeSetWindows(bool allowed);
  * compose keeps the native top for them (ds2d_compose.c). Off: both
  * paths exactly as before. */
 void PbW2_GpuComposeSetBright(bool allowed);
+void PbW2_GpuComposeSetBottomAlpha(bool allowed);
 bool PbW2_GpuComposeBrightAllowed(void);
 int PbW2_GpuComposeLevel(void);
 /* The census runs at level 1 and 2. */

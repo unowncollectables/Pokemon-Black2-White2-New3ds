@@ -18,8 +18,8 @@ static void ref(u16 *fb, unsigned stride, unsigned rx, unsigned ry, unsigned W, 
 #include "../source/present_sharp.h"
 int main(void){
   unsigned sws[2]={256,320}; unsigned Ws[3]={320,400,256}; unsigned Hs[2]={240,192};
-  u16 *src=malloc(320*192*2); for(int i=0;i<320*192;i++) src[i]=rand();
-  u16 *a=malloc(400*240*2), *b=malloc(400*240*2);
+  static u16 src[320*192], a[400*240], b[400*240];
+  for (unsigned i=0;i<320*192;i++) src[i]=(i*2654435761u)>>16;
   for(int si=0;si<2;si++) for(int wi=0;wi<3;wi++) for(int hi=0;hi<2;hi++){
     unsigned sw=sws[si], W=Ws[wi], H=Hs[hi]; if (W<sw && W!=256) continue;
     struct ScaleMap m={W,H,sw};
@@ -28,13 +28,17 @@ int main(void){
     unsigned rx=(400-W)/2, ry=(240-H)/2;
     memset(a,0x5a,400*240*2); memcpy(b,a,400*240*2);
     ref(a,240,rx,ry,W,H,src,&m); present_draw_sharp(b,240,rx,ry,W,H,src,m.nearestX,m.nearestRow);
-    printf("sw=%u W=%u H=%u identical=%d\n",sw,W,H,!memcmp(a,b,400*240*2));
+    int identical=!memcmp(a,b,sizeof a);
+    printf("sw=%u W=%u H=%u identical=%d\n",sw,W,H,identical);
+    if (!identical) return 1;
   }
+#ifndef PBW2_TEST_NO_TIMING
   struct ScaleMap m={400,240,320};
   for(unsigned y=0;y<240;y++) m.nearestRow[y]=((2*y+1)*GAME_HEIGHT/(2*240))*320;
   for(unsigned x=0;x<400;x++) m.nearestX[x]=(2*x+1)*320/(800);
   clock_t t=clock(); for(int i=0;i<2000;i++) ref(a,240,0,0,400,240,src,&m); double r=(double)(clock()-t)/CLOCKS_PER_SEC;
   t=clock(); for(int i=0;i<2000;i++) present_draw_sharp(b,240,0,0,400,240,src,m.nearestX,m.nearestRow); double n=(double)(clock()-t)/CLOCKS_PER_SEC;
   printf("x86 host: ref %.1f us/frame, new %.1f us/frame (ratio %.2f)\n", r/2000*1e6, n/2000*1e6, r/n);
+#endif
   return 0;
 }

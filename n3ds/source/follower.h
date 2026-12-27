@@ -12,6 +12,12 @@
  * Never writes the feed or the save. */
 unsigned PbW2_FollowerEffectiveSlot(const PbW2FollowerFeed *feed);
 
+/* Game thread only. The temporary walking choice leaves party order alone. */
+void PbW2_FollowerCheckSlot(unsigned slot, unsigned pid, int eligible);
+unsigned PbW2_FollowerPinned(void);
+void PbW2_FollowerChoose(unsigned slot, unsigned pid);
+int PbW2_FollowerCall(Field *field, unsigned slot);
+
 unsigned PbW2_LoadFieldSprite(unsigned slot, u16 species, u8 form, u8 sex, BOOL shiny);
 void PbW2_DrawFieldSprite(unsigned slot, unsigned side, int frame, VecFx32 centre, fx32 half, fx32 yOffset);
 

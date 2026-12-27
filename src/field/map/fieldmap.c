@@ -58,6 +58,17 @@
 #include "constants/directions.h"
 #include "constants/pokemon.h"
 #include "pbw2_field_wild.h"
+#include "field_notes.h"
+#include "follower.h"
+#include "config.h"
+#include "save/box.h"
+#include "save/playtime.h"
+#include "save/encounter.h"
+#include "field/encounter/enc_pokeset.h"
+#include "system/savedata/pokedex_savedata.h"
+#include <string.h>
+#include "constants/items.h"
+#include "save/bag.h"
 #include "pml/poke_party.h"
 #endif
 #include "gfl/billboard_actor.h"
@@ -595,6 +606,60 @@ BOOL PbW2_FollowerFindReturnTile(Field *field, VecFx32 *position) {
     return FALSE;
 }
 
+/* The game thread is the only producer. Compare the entire party record
+ * so even same-species replacements and changes to HP or status invalidate
+ * a slot. Run the normal checked getters on a copy, never the live party. */
+static void pbw2_refresh_party(PbW2FollowerFeed *feed, PokeParty *party) {
+    static PartyPkm previous[PBW2_FOLLOWER_PARTY_SLOTS];
+    int count = party ? PokeParty_GetPkmCount(party) : 0;
+    feed->partyCount = (u8)count;
+    feed->leadSlot = 0xff;
+    for (int i = 0; i < PBW2_FOLLOWER_PARTY_SLOTS; ++i) {
+        PbW2FollowerPartySlot *slot = &feed->party[i];
+        const PartyPkm *source = i < count ? PokeParty_GetPkm(party, i) : NULL;
+        if (!source) {
+            slot->present = 0;
+            PbW2_FollowerCheckSlot(i, 0, FALSE);
+            continue;
+        }
+        if (!slot->present || memcmp(source, &previous[i], sizeof *source) != 0) {
+            memcpy(&previous[i], source, sizeof *source);
+            PartyPkm copy = *source;
+            PartyPkm *pkm = &copy;
+            slot->present = 1;
+            slot->species = (u16)PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
+            slot->form = (u8)PokeParty_GetParam(pkm, PKM_PARAM_FORM, NULL);
+            u32 pid = PokeParty_GetParam(pkm, PKM_PARAM_PID, NULL);
+            /* Keep the personal-data lookup cached across HP and status changes. */
+            {
+                static struct {
+                    u32 pid;
+                    u16 species;
+                    u8 form, sex, valid;
+                } sexMemo[PBW2_FOLLOWER_PARTY_SLOTS];
+                if (!sexMemo[i].valid || sexMemo[i].pid != pid || sexMemo[i].species != slot->species ||
+                    sexMemo[i].form != slot->form) {
+                    sexMemo[i].pid = pid;
+                    sexMemo[i].species = slot->species;
+                    sexMemo[i].form = slot->form;
+                    sexMemo[i].sex = PokeParty_GetSex(pkm);
+                    sexMemo[i].valid = 1;
+                }
+                slot->sex = sexMemo[i].sex;
+            }
+            slot->shiny = PokeParty_IsRare(pkm);
+            slot->egg = PokeParty_GetParam(pkm, PKM_PARAM_IS_EGG, NULL) != 0;
+            slot->status = PokeParty_GetParam(pkm, PKM_PARAM_STATUS, NULL);
+            slot->hp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_HP, NULL);
+            slot->maxHp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_MAX_HP, NULL);
+            slot->happiness = (u8)PokeParty_GetParam(pkm, PKM_PARAM_HAPPINESS, NULL);
+            slot->level = (u8)PokeParty_GetParam(pkm, PKM_PARAM_LEVEL, NULL);
+            PbW2_FollowerCheckSlot(i, pid, !slot->egg && slot->hp);
+        }
+        if (feed->leadSlot == 0xff && !slot->egg && slot->hp > 0) feed->leadSlot = (u8)i;
+    }
+}
+
 /* Followers Stage 1 publication feed (followers-design.md SS6.1 +
  * SS5B.2 feed v2). Runs once per field frame after the actor update:
  * publishes ONLY -- creates no actor, sets no flag, writes no work
@@ -641,54 +706,262 @@ static void PbW2_FollowerPublish(GameSystem *gsys, Field *field) {
     feed->scriptOwnsField = GSYS_GetEventRunningFlag(gsys) || GSYS_GetNowEvent(gsys) != NULL;
     if (partyCadence-- == 0) {
         partyCadence = 30;
-        PokeParty *party = GameData_GetParty(field->gameData);
-        int count = party != NULL ? PokeParty_GetPkmCount(party) : 0;
-        feed->partyCount = (u8)count;
-        feed->leadSlot = 0xff;
-        for (int i = 0; i < PBW2_FOLLOWER_PARTY_SLOTS; ++i) {
-            PbW2FollowerPartySlot *slot = &feed->party[i];
-            slot->present = 0;
-            if (party == NULL || i >= count) continue;
-            PartyPkm *pkm = PokeParty_GetPkm(party, i);
-            if (pkm == NULL) continue;
-            slot->present = 1;
-            slot->species = (u16)PokeParty_GetParam(pkm, PKM_PARAM_SPECIES, NULL);
-            slot->form = (u8)PokeParty_GetParam(pkm, PKM_PARAM_FORM, NULL);
-            /* The sex comes from the species' personal data, and the
-             * game keeps one species loaded: with a mixed party every
-             * slot reloaded it from the card, ~20 reads and 40 to 130
-             * ms on hardware every 30 field frames (the overworld
-             * stutter, [SPIKE] update split port=). It depends only on
-             * species, form and PID, so derive it once per Pokemon. */
-            {
-                static struct {
-                    u32 pid;
-                    u16 species;
-                    u8 form, sex, valid;
-                } sexMemo[PBW2_FOLLOWER_PARTY_SLOTS];
-                u32 pid = PokeParty_GetParam(pkm, PKM_PARAM_PID, NULL);
-                if (!sexMemo[i].valid || sexMemo[i].pid != pid || sexMemo[i].species != slot->species ||
-                    sexMemo[i].form != slot->form) {
-                    sexMemo[i].pid = pid;
-                    sexMemo[i].species = slot->species;
-                    sexMemo[i].form = slot->form;
-                    sexMemo[i].sex = PokeParty_GetSex(pkm);
-                    sexMemo[i].valid = 1;
-                }
-                slot->sex = sexMemo[i].sex;
-            }
-            slot->shiny = PokeParty_IsRare(pkm);
-            slot->egg = PokeParty_GetParam(pkm, PKM_PARAM_IS_EGG, NULL) != 0;
-            slot->status = PokeParty_GetParam(pkm, PKM_PARAM_STATUS, NULL);
-            slot->hp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_HP, NULL);
-            slot->maxHp = (u16)PokeParty_GetParam(pkm, PKM_PARAM_MAX_HP, NULL);
-            slot->happiness = (u8)PokeParty_GetParam(pkm, PKM_PARAM_HAPPINESS, NULL);
-            slot->level = (u8)PokeParty_GetParam(pkm, PKM_PARAM_LEVEL, NULL);
-            if (feed->leadSlot == 0xff && !slot->egg && slot->hp > 0) feed->leadSlot = (u8)i;
-        }
+        pbw2_refresh_party(feed, GameData_GetParty(field->gameData));
     }
     feed->frame++;
     feed->valid = TRUE;
+}
+
+/* Private to the game thread. A visit records the point of entry,
+ * even if the field object survives a seamless zone change. */
+static FieldTrail s_notesTrail;
+static FieldPath s_notesPath;
+
+/* Serve a ZL request once, without loading personal data, item records
+ * or an encounter archive. Never hand a game pointer to the LCD. */
+static void pbw2_box_notes(FieldNotes *notes, GameData *data, const FieldRequest *request) {
+    _Static_assert(NOTE_BOX_SIZE == BOX_MAX_POS && NOTE_BOX_COUNT == BOX_MAX_TRAY, "PC size");
+    notes->boxCount = notes->boxIndex = notes->occupied = notes->boxReady = 0;
+    memset(notes->box, 0, sizeof notes->box);
+    BoxSaveAccessor *boxes = GameData_GetBoxSaveAccessor(data);
+    if (!boxes) return;
+    unsigned count = BoxSaveAccessor_GetAvailableBoxCount(boxes);
+    if (count != 8 && count != 16 && count != BOX_MAX_TRAY) return;
+    notes->boxCount = count;
+    unsigned last = BoxSaveAccessor_GetLastOpenedBox(boxes);
+    notes->boxIndex = last < count ? last : 0;
+    if (request->action != NOTE_BOX || request->index >= count) return;
+    notes->boxIndex = request->index;
+    for (unsigned i = 0; i < BOX_MAX_POS; i++) {
+        const BoxPkm *source = BoxSaveAccessor_GetPkm(boxes, request->index, i);
+        if (!source) continue;
+        BoxPkm copy = *source;
+        PML_PkmDecrypt(&copy);
+        unsigned species = PML_PkmGetParam(&copy, PKM_PARAM_SPECIES, NULL);
+        if (!species || species > 649) continue;
+        FieldStored *mon = &notes->box[i];
+        ++notes->occupied;
+        mon->egg = PML_PkmGetParam(&copy, PKM_PARAM_EGG_OR_BAD_EGG, NULL);
+        if (mon->egg) continue;
+        mon->species = species;
+        mon->item = PML_PkmGetParam(&copy, PKM_PARAM_ITEM, NULL);
+        mon->nature = PML_PkmGetParam(&copy, PKM_PARAM_NATURE, NULL);
+        mon->ability = PML_PkmGetParam(&copy, PKM_PARAM_ABILITY, NULL);
+        mon->shiny = PML_PkmIsRare(&copy);
+        for (unsigned j = 0; j < 4; ++j) mon->moves[j] = PML_PkmGetParam(&copy, PKM_PARAM_MOVE1 + j, NULL);
+    }
+    notes->boxReady = TRUE;
+}
+
+static void pbw2_field_notes(Field *field) {
+    unsigned state = PbW2_FieldNotesState();
+    if (state == FIELD_NOTES_CLOSED && !PbW2_ConfigGetBool("field_notes", false)) return;
+    const PbW2FollowerFeed *feed = &g_PbW2FollowerFeed;
+    if (!feed->valid || feed->scriptOwnsField || field->fadeFlag || !field->subscreen ||
+        !FieldSubscreen_IsReady(field->subscreen) ||
+        FieldSubscreen_GetScreenID(field->subscreen) != FLD_SUBSCREEN_ID_DEFAULT ||
+        GetZoneIsUnionRoom(field->zoneId) || IsZone150Or151(field->zoneId) ||
+        Field_GetResolvedControllerTypeID(field) != FIELDMAP_CTRL_TYPE_GRID) {
+        if (state != FIELD_NOTES_CLOSED) PbW2_FieldNotesClose();
+        return;
+    }
+    FieldNotes_Track(&s_notesPath, feed->mapGeneration, feed->gridX, feed->gridZ);
+    FieldNotes_Visit(&s_notesTrail, Field_GetPlayerStateZoneID(field), feed->gridX, feed->gridZ);
+    if (state == FIELD_NOTES_CLOSED) return;
+    if (state == FIELD_NOTES_SHOW) {
+        PbW2_FieldNotesPublish(NULL);
+        return;
+    }
+    /* Keep the full inventory off the game thread stack. Publication
+     * copies the snapshot under the existing notes lock. */
+    FieldRequest request;
+    if (!PbW2_FieldNotesRequest(&request)) return;
+    if (!PbW2_ConfigGetBool("field_notes", false) ||
+        (request.action != NOTE_OPEN && request.generation != feed->mapGeneration)) {
+        PbW2_FieldNotesClose();
+        return;
+    }
+    static FieldNotes notes;
+    /* Browsing a different tray never needs a party, bag or Dex scan. */
+    if (request.action == NOTE_BOX && notes.generation == feed->mapGeneration) {
+        notes.ticket = request.ticket;
+        pbw2_box_notes(&notes, field->gameData, &request);
+        PbW2_FieldNotesPublish(&notes);
+        return;
+    }
+    memset(&notes, 0, sizeof notes);
+    notes.ticket = request.ticket;
+    notes.generation = feed->mapGeneration;
+    pbw2_box_notes(&notes, field->gameData, &request);
+    notes.x = feed->gridX;
+    notes.z = feed->gridZ;
+    notes.trail = s_notesTrail;
+    notes.path = s_notesPath;
+    RTCDate date = {0};
+    RTCTime clock = {0};
+    RTC_GetCachedDateTime(&date, &clock);
+    notes.month = date.month;
+    notes.day = date.day;
+    notes.weekday = date.week;
+    notes.hour = clock.hour;
+    notes.minute = clock.minute;
+    SaveControl *save = GameData_GetSaveControl(field->gameData);
+    PokeDexSave *dex = GameData_GetPokedex(field->gameData);
+    if (dex && PokeDex_IsGiven(dex)) {
+        notes.hasDex = TRUE;
+        notes.seen = PokeDex_GetSeenNoNational(dex);
+        notes.caught = PokeDex_GetCaughtNoNational(dex);
+    }
+    PlayTime *time = GameData_GetPlayTime(field->gameData);
+    if (time) {
+        notes.hasTime = TRUE;
+        notes.hours = PlayTime_GetHours(time);
+        notes.minutes = PlayTime_GetMinutes(time);
+    }
+    if (save) {
+        TrainerGameInfoSave *trainer = getTrainerGameInfoAddress(save);
+        if (trainer) {
+            notes.hasTrainer = TRUE;
+            notes.cash = getCash(trainer);
+            notes.badges = getBadgeCount(trainer);
+        }
+        EncountSave *encSave = SaveControl_GetEncountSave(save);
+        if (encSave) {
+            notes.hasRepel = TRUE;
+            notes.repel = encSave->repelSteps;
+            const SwarmData *swarm = getSwarmDataPtr(field->gameData);
+            if (swarm) {
+                notes.swarmZone = swarm->zoneId;
+                notes.swarmSpecies = swarm->species;
+                notes.swarmMin = swarm->minLevel;
+                notes.swarmMax = swarm->maxLevel;
+            }
+        }
+    }
+    notes.zone = Field_GetPlayerStateZoneID(field);
+    notes.season = GameData_GetSeason(field->gameData);
+    PokeParty *party = GameData_GetParty(field->gameData);
+    unsigned count = party ? PokeParty_GetPkmCount(party) : 0;
+    for (unsigned i = 0; i < count && i < 6; ++i) {
+        PartyPkm *pkm = PokeParty_GetPkm(party, i);
+        if (!pkm) continue;
+        PartyPkm copy = *pkm;
+        PokeParty_DecryptPkm(&copy);
+        FieldNoteMon *slot = &notes.party[notes.partyCount++];
+        slot->slot = i;
+        slot->pid = PokeParty_GetParam(&copy, PKM_PARAM_PID, NULL);
+        slot->egg = PokeParty_GetParam(&copy, PKM_PARAM_EGG_OR_BAD_EGG, NULL);
+        slot->friendship = PokeParty_GetParam(&copy, PKM_PARAM_HAPPINESS, NULL);
+        if (slot->egg) continue;
+        slot->hp = PokeParty_GetParam(&copy, PKM_PARAM_HP, NULL);
+        slot->maxHp = PokeParty_GetParam(&copy, PKM_PARAM_MAX_HP, NULL);
+        slot->level = PokeParty_GetParam(&copy, PKM_PARAM_LEVEL, NULL);
+        slot->species = PokeParty_GetParam(&copy, PKM_PARAM_SPECIES, NULL);
+        slot->item = PokeParty_GetParam(&copy, PKM_PARAM_ITEM, NULL);
+        slot->nature = PokeParty_GetParam(&copy, PKM_PARAM_NATURE, NULL);
+        slot->ability = PokeParty_GetParam(&copy, PKM_PARAM_ABILITY, NULL);
+        slot->shiny = PokeParty_IsRare(&copy);
+        for (unsigned j = 0; j < 6; ++j) {
+            slot->stats[j] = PokeParty_GetParam(&copy, PKM_PARAM_MAX_HP + j, NULL);
+            slot->iv[j] = PokeParty_GetParam(&copy, PKM_PARAM_IV_HP + j, NULL);
+            slot->ev[j] = PokeParty_GetParam(&copy, PKM_PARAM_EV_HP + j, NULL);
+        }
+        for (unsigned j = 0; j < 4; ++j) {
+            slot->moves[j] = PokeParty_GetParam(&copy, PKM_PARAM_MOVE1 + j, NULL);
+            slot->pp[j] = PokeParty_GetParam(&copy, PKM_PARAM_MOVE1_PP + j, NULL);
+        }
+        u16 name[11] = {0};
+        PokeParty_GetParam(&copy, PKM_PARAM_NICKNAME_RAW, name);
+        for (int j = 0; j < 10 && name[j] && name[j] != 0xffff; ++j)
+            slot->name[j] = name[j] >= 32 && name[j] < 127 ? (char)name[j] : '?';
+    }
+    DayCare *care = Field_GetDayCare(field);
+    if (care) {
+        notes.hasDaycare = TRUE;
+        notes.daycareCount = DayCare_GetPkmCount(care);
+        notes.eggReady = DayCare_CheckSpawnFlag(care);
+        DayCareSave *saved = save ? getDaycareBlockAddress(save) : NULL;
+        for (unsigned j = 0; saved && j < 2; ++j) {
+            if (!saved->slots[j].used) continue;
+            PartyPkm copy = saved->slots[j].pkm;
+            notes.parents[j].species = PokeParty_GetParam(&copy, PKM_PARAM_SPECIES, NULL);
+            notes.parents[j].steps = saved->slots[j].steps;
+        }
+    }
+    const BagSave *bag = GameData_GetBag(field->gameData);
+    if (bag) {
+        static const u16 ids[FIELD_SUPPLIES] = {
+            ITEM_POKE_BALL, ITEM_GREAT_BALL, ITEM_ULTRA_BALL, ITEM_QUICK_BALL, ITEM_DUSK_BALL, ITEM_TIMER_BALL,
+            ITEM_POTION, ITEM_SUPER_POTION, ITEM_HYPER_POTION, ITEM_MAX_POTION, ITEM_FULL_RESTORE, ITEM_FULL_HEAL,
+            ITEM_REVIVE, ITEM_MAX_REVIVE, ITEM_REPEL, ITEM_SUPER_REPEL, ITEM_MAX_REPEL, ITEM_ESCAPE_ROPE
+        };
+        notes.hasBag = TRUE;
+        _Static_assert(NOTE_CAPACITY >= BAG_FREE_SPACE_MAX, "Field notes must fit every bag pocket");
+        const BagItem *contents[] = {bag->items, bag->medicine, bag->tmsHms, bag->berries, bag->keyItems};
+        const unsigned sizes[] = {BAG_ITEMS_MAX, BAG_MEDICINE_MAX, BAG_TMS_HMS_MAX,
+                                  BAG_BERRIES_MAX, BAG_KEY_ITEMS_MAX};
+        unsigned used = 0;
+        for (unsigned p = 0; p < NOTE_POCKETS; ++p) {
+            const BagItem *items = contents[p];
+            unsigned size = sizes[p];
+            notes.pocket[p] = used;
+            for (unsigned i = 0; i < size; ++i) {
+                if (!items[i].item || !items[i].count) continue;
+                notes.bag[used++] = (FieldItem){items[i].item, items[i].count};
+                if (p >= 2) continue;
+                for (unsigned j = 0; j < FIELD_SUPPLIES; ++j)
+                    if (items[i].item == ids[j]) notes.items[j] = items[i].count;
+            }
+        }
+        notes.pocket[NOTE_POCKETS] = used;
+    }
+    EncountSystem *sys = Field_GetEncountSystem(field);
+    const EncData *enc = sys ? sys->encData : NULL;
+    if (enc) {
+        const WildEncSlot *tables[FIELD_HABITATS] = {
+            enc->grass, enc->grassRare, enc->grassShaking, enc->surf, enc->surfRare, enc->fishing, enc->fishingRare
+        };
+        for (unsigned i = 0; i < FIELD_HABITATS; ++i) {
+            if (!enc->userData[i] || (i >= 5 && !enc->fishingEnable)) continue;
+            const uint8_t *odds = PbW2_FieldSlotOdds(i);
+            for (unsigned j = 0; j < (i < 3 ? 12u : 5u); ++j) {
+                const WildEncSlot *s = &tables[i][j];
+                FieldNotes_Add(&notes.habitats[i], s->species, s->form, s->minLevel, s->maxLevel, odds[j]);
+            }
+        }
+    }
+    if (notes.hasDex) {
+        for (unsigned h = 0; h < FIELD_HABITATS; ++h) {
+            FieldNoteHabitat *habitat = &notes.habitats[h];
+            for (unsigned j = 0; j < habitat->count; ++j) {
+                FieldNoteSlot *row = &habitat->slots[j];
+                row->caught = PokeDex_IsCaught(dex, row->species);
+                row->seen = PokeDex_IsSeen(dex, row->species);
+            }
+        }
+    }
+    notes.canWalk = PbW2_ConfigGetBool("follower", true) && !feed->storyPartner && !feed->exState;
+    if (request.action == NOTE_OPEN) pbw2_refresh_party(&g_PbW2FollowerFeed, party);
+    if (request.action == NOTE_WALK || request.action == NOTE_CALL) {
+        FieldRequest current;
+        if (!PbW2_FieldNotesRequest(&current) || current.ticket != request.ticket) return;
+        pbw2_refresh_party(&g_PbW2FollowerFeed, party);
+        notes.callMissed = request.action == NOTE_CALL;
+        for (unsigned i = 0; notes.canWalk && i < notes.partyCount; ++i) {
+            const FieldNoteMon *m = &notes.party[i];
+            if (!FieldNotes_Matches(&request, m, feed->mapGeneration)) continue;
+            if (request.action == NOTE_WALK) PbW2_FollowerChoose(m->slot, m->pid);
+            else if (PbW2_FollowerCall(field, m->slot)) {
+                PbW2_FieldNotesClose();
+                return;
+            }
+            break;
+        }
+    }
+    notes.pinned = PbW2_FollowerPinned();
+    unsigned walking = PbW2_FollowerEffectiveSlot(feed);
+    if (walking < PBW2_FOLLOWER_PARTY_SLOTS) notes.walker = walking + 1;
+    PbW2_FieldNotesPublish(&notes);
 }
 #endif
 
@@ -697,9 +970,15 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
         FieldStatus_SetBusyFlag(GameData_GetFieldStatus(field->gameData), FLD_STATUS_BUSY_NONE);
     }
     if (GameData_CheckEventsPaused(field->gameData)) {
+#ifdef PBW2_N3DS
+        PbW2_FieldNotesClose();
+#endif
         return FIELD_ROUTINE_CONTINUE;
     }
     if (field->effectRunningFlag) {
+#ifdef PBW2_N3DS
+        PbW2_FieldNotesClose();
+#endif
         Field_RenderStart(field);
         ClActSys_Draw();
         return FIELD_ROUTINE_CONTINUE;
@@ -746,20 +1025,15 @@ u32 FieldRoutine_Run(GameSystem *gsys, Field *field) {
     PBW2_UPD_END(UPD_R_ACTOR);
     PBW2_UPD_BEGIN(UPD_R_PORT);
     PbW2_FollowerPublish(gsys, field);
+    pbw2_field_notes(field);
     PbW2_WildUpdate(field);
     /* Stereo parallax scene signal: one note per field update, at
      * the follower feed's publication point, so the rasterizer can
      * classify the frames this update produces as field frames. */
     PbW2_G3RasterNoteFieldFrame();
-    /* Zone prefetch (prefetch-audit.md SS2.1): note the zone at the
-     * same publication point — the first field frame after any
-     * Field_Create carries the new zone, so walking transitions and
-     * warps are both covered (Field_Create notes it first, before the
-     * loads) — and adopt staged blocks on this
-     * per-field-frame cadence. Publish-only, like the follower feed:
-     * no game state is written. Both calls are inert while the
-     * feature's toggle is off. */
-    PbW2_PrefetchNoteZone(field->zoneId);
+    /* Field_Create covers warps before loading. Seamless crossings keep
+     * that Field alive, so track the player's current zone after movement. */
+    PbW2_PrefetchNoteZone(Field_GetPlayerStateZoneID(field));
     PbW2_FsPrefetchAdopt();
     PBW2_UPD_END(UPD_R_PORT);
     PBW2_UPD_BEGIN(UPD_R_EFF);
@@ -853,6 +1127,7 @@ u32 FieldRoutine_MapUnload(GameSystem *gsys, Field *field) {
 #ifdef PBW2_N3DS
     g_PbW2FollowerFeed.valid = FALSE;
     g_PbW2FollowerFeed.mapGeneration++;
+    PbW2_FieldNotesClose();
     PbW2_WildClear();
 #endif
     FesGimmick_DeleteSparkles(field->fesGimmick);
