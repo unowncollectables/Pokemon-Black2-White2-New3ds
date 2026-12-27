@@ -63,7 +63,11 @@ void PbW2_FieldNotesClose(void) {
     __atomic_store_n(&s_fieldState, FIELD_NOTES_CLOSED, __ATOMIC_RELEASE);
 }
 
-void PbW2_FieldNotesPublish(const FieldNotes *notes) {
+void PbW2_FieldNotesPublishSized(const FieldNotes *notes, unsigned bytes) {
+    if (bytes != sizeof *notes) {
+        PbW2_FieldNotesClose();
+        return;
+    }
     LightLock_Lock(&s_notesLock);
     unsigned state = PbW2_FieldNotesState();
     if (state == FIELD_NOTES_REQUEST && notes && notes->ticket == s_request.ticket) {
@@ -167,7 +171,8 @@ int PbW2_BattleNotesEnabled(void) {
     return PbW2_ConfigGetBool("battle_notes", false) && PbW2_ConfigGetBool("catch_overlay", true);
 }
 
-void PbW2_BattleNotesPublish(const BattleNotes *notes) {
+void PbW2_BattleNotesPublishSized(const BattleNotes *notes, unsigned bytes) {
+    if (bytes != sizeof *notes) notes = NULL;
     LightLock_Lock(&s_notesLock);
     if (notes) s_published = *notes;
     else s_published.foeCount = s_published.playerCount = 0;

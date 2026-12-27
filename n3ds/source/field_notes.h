@@ -165,4 +165,9 @@ unsigned PbW2_FieldNotesState(void);
 int PbW2_FieldNotesRequest(FieldRequest *request);
 const uint8_t *PbW2_FieldSlotOdds(unsigned habitat);
 void PbW2_FieldNotesClose(void);
-void PbW2_FieldNotesPublish(const FieldNotes *notes);
+/* The game and LCD can be rebuilt independently. Require the producer's
+ * record size at the link boundary, before the LCD copies any bytes. */
+void PbW2_FieldNotesPublishSized(const FieldNotes *notes, unsigned bytes);
+static inline void PbW2_FieldNotesPublish(const FieldNotes *notes) {
+    PbW2_FieldNotesPublishSized(notes, sizeof *notes);
+}

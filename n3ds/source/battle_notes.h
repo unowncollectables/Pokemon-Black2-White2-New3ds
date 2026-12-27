@@ -40,4 +40,9 @@ int PbW2_DamageNotesEnabled(void);
 void PbW2_DamageNotesPublish(const DamageNotes *damage);
 int PbW2_CatchNotesEnabled(void);
 void PbW2_CatchNotesPublish(const CatchNotes *odds);
-void PbW2_BattleNotesPublish(const BattleNotes *notes);
+/* The game and LCD can be rebuilt independently. Require the producer's
+ * record size at the link boundary, before the LCD copies any bytes. */
+void PbW2_BattleNotesPublishSized(const BattleNotes *notes, unsigned bytes);
+static inline void PbW2_BattleNotesPublish(const BattleNotes *notes) {
+    PbW2_BattleNotesPublishSized(notes, sizeof *notes);
+}

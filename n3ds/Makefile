@@ -110,7 +110,7 @@ CFLAGS += -DPBW2_LINK_GAME=1 -iquote$(BUILD) -iquote$(CURDIR)/../build/include/g
 NOTE_LISTS := $(addprefix ../generated/,$(addsuffix .txt,species zones abilities natures moves items))
 $(BUILD)/note_labels.h: ../scripts/n3ds_note_labels.py ../tools/data/gen_constants.py $(NOTE_LISTS)
 	python3 -X utf8 $< $@
-$(BUILD)/$(TARGET).elf: $(BUILD)/note_labels.h source/field_notes.h
+$(BUILD)/$(TARGET).elf: $(BUILD)/note_labels.h source/field_notes.h source/battle_notes.h
 CFLAGS += $(shell for d in $(CURDIR)/../lib/*/include; do echo -I$$d; done)
 SHELL_SRC += source/game_thread.c source/follower.c source/follower_behaviour.c source/celebrate.c source/play_qol.c source/battle60.c source/hunt.c source/companion.c source/field_wild.c nitro/mi_host.c nitro/ic_dc_host.c \
 	nitro/os_more_host.c nitro/os_thread_host.c nitro/rom_header_host.c nitro/pm_host.c nitro/pxi_host.c \
