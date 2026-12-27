@@ -3,7 +3,57 @@
 #include <stdint.h>
 
 enum { FIELD_SUPPLIES = 18, FIELD_HABITATS = 7, FIELD_SLOTS = 12 };
+enum { NOTES_PARTY, NOTES_TRAINING, NOTES_MOVES, NOTES_BAG, NOTES_WILD,
+       NOTES_CARE, NOTES_TRAINER, NOTES_TODAY, NOTES_TRAIL, NOTES_TABS };
+enum { NOTE_POINTS = 96 };
 typedef struct {
+    unsigned generation, count, next;
+    struct { int16_t x, z; } tiles[NOTE_POINTS];
+} FieldPath;
+
+static inline void FieldNotes_Track(FieldPath *path, unsigned generation, int x, int z) {
+    unsigned last = (path->next + NOTE_POINTS - 1) % NOTE_POINTS;
+    int dx = x - path->tiles[last].x, dz = z - path->tiles[last].z;
+    if (generation != path->generation || dx < -2 || dx > 2 || dz < -2 || dz > 2) {
+        path->generation = generation;
+        path->count = path->next = 0;
+    }
+    if (path->count && !dx && !dz) return;
+    path->tiles[path->next].x = x;
+    path->tiles[path->next].z = z;
+    path->next = (path->next + 1) % NOTE_POINTS;
+    if (path->count < NOTE_POINTS) ++path->count;
+}
+
+enum { NOTE_POCKETS = 5, NOTE_CAPACITY = 614, NOTE_TRAIL = 12, NOTE_ROWS = 6 };
+typedef struct {
+    uint16_t zone;
+    int16_t x, z;
+} FieldVisit;
+typedef struct {
+    unsigned count;
+    FieldVisit visits[NOTE_TRAIL];
+} FieldTrail;
+
+static inline void FieldNotes_Visit(FieldTrail *trail, unsigned zone, int x, int z) {
+    if (zone >= 65535 || (trail->count && trail->visits[0].zone == zone)) return;
+    if (trail->count < NOTE_TRAIL) ++trail->count;
+    for (unsigned i = trail->count - 1; i; --i) trail->visits[i] = trail->visits[i - 1];
+    trail->visits[0] = (FieldVisit){zone, x, z};
+}
+
+static inline unsigned FieldNotes_Cycle(unsigned index, int dir, unsigned count) {
+    if (!count) return 0;
+    return (index + (dir < 0 ? count - 1 : 1)) % count;
+}
+
+typedef struct {
+    uint16_t item, quantity;
+} FieldItem;
+
+typedef struct {
+    uint16_t species, item, moves[4], stats[6];
+    uint8_t iv[6], ev[6], pp[4], nature, ability, shiny;
     char name[11];
     uint16_t hp, maxHp;
     uint8_t level, egg, friendship;
@@ -11,7 +61,7 @@ typedef struct {
 
 typedef struct {
     uint16_t species;
-    uint8_t form, low, high, percent;
+    uint8_t form, low, high, percent, caught, seen;
 } FieldNoteSlot;
 
 typedef struct {
@@ -22,6 +72,15 @@ typedef struct {
 typedef struct {
     unsigned zone, season, partyCount, daycareCount;
     int eggReady, hasDaycare, hasBag;
+    unsigned cash, badges, hours, minutes, repel, seen, caught;
+    int hasDex, hasTrainer, hasTime, hasRepel, x, z;
+    unsigned month, day, weekday, hour, minute;
+    unsigned swarmZone, swarmSpecies, swarmMin, swarmMax;
+    FieldPath path;
+    FieldTrail trail;
+    struct { unsigned species, steps; } parents[2];
+    uint16_t pocket[NOTE_POCKETS + 1];
+    FieldItem bag[NOTE_CAPACITY];
     FieldNoteMon party[6];
     uint16_t items[FIELD_SUPPLIES];
     FieldNoteHabitat habitats[FIELD_HABITATS];
@@ -43,7 +102,7 @@ static inline void FieldNotes_Add(FieldNoteHabitat *habitat, unsigned species, u
         }
     }
     if (habitat->count < FIELD_SLOTS)
-        habitat->slots[habitat->count++] = (FieldNoteSlot){species, form, low, high, percent};
+        habitat->slots[habitat->count++] = (FieldNoteSlot){species, form, low, high, percent, 0, 0};
 }
 
 static inline unsigned FieldNotes_Step(const FieldNotes *notes, unsigned start, int direction) {
@@ -52,6 +111,21 @@ static inline unsigned FieldNotes_Step(const FieldNotes *notes, unsigned start, 
         if (notes->habitats[start].count) return start;
     }
     return 0;
+}
+
+/* Sort a view of the base encounter slots, preserving form and odds. */
+static inline unsigned FieldNotes_List(const FieldNoteHabitat *habitat, int missing, unsigned order[FIELD_SLOTS]) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < habitat->count; ++i) {
+        if (missing && habitat->slots[i].caught) continue;
+        unsigned at = n++;
+        while (at && habitat->slots[order[at-1]].percent < habitat->slots[i].percent) {
+            order[at] = order[at-1];
+            --at;
+        }
+        order[at] = i;
+    }
+    return n;
 }
 
 /* Only the game thread reads field data. The LCD receives a copy. */

@@ -13,7 +13,7 @@ you opened Settings. SELECT toggles the DEBUG tab.
 
 | Option | How to use it |
 | --- | --- |
-| Field notes | Leave ZL/ZR remapping off. Press ZL on the normal C-Gear screen to view party HP, supplies, seasonal encounters and day care. Left and Right switch pages. Up and Down change habitat. B or ZL closes the page. |
+| Field notes | Leave ZL/ZR remapping off. Press ZL on the normal C-Gear screen. Left and Right switch pages. B or ZL closes the notebook. See the nine pages below. |
 | Hunt history | Leave ZL/ZR remapping off. Press ZR and use Left and Right to browse species. A returns to your target and B closes the page. |
 | Battle notebook | Turn on Battle Y info before entering an offline wild or trainer battle. Press Y to open, Left and Right to turn pages, Up and Down to select a Pokémon, and B to close. |
 | Damage estimates | Enable the notebook to compare move ranges for the active pair in singles. See the limitations below. |
@@ -145,23 +145,37 @@ and whether the target settles back down after streaming finishes.
 
 ## Field notes alongside the C-Gear
 
-Enable PLAY > Field notes (ZL), keep ZL / ZR buttons off and press ZL
-while the default field subscreen is idle. The top screen shows four
-read-only pages. The native C-Gear retains the touch screen. The game
-thread snapshots data only on request. Close and reopen to refresh.
+Enable **PLAY > Field notes (ZL)** and leave ZL / ZR buttons off. Press ZL
+in the field. Switch pages with Left/Right or L/R. B or ZL closes the
+notes. Touch goes straight to the C-Gear. Close and reopen to refresh
+the snapshot. The game continues running while the notes are open.
 
-- Party shows HP, levels and egg cycles. Unsupported nickname glyphs show as ?.
-- Bag counts 18 common supplies directly from the item and medicine pockets.
-- Encounters uses the zone's loaded seasonal tables and the Lucky Encounter
-  row. Up and Down skip empty habitats. Each percentage is the share of
-  base slots for the species and form in that habitat. Swarms, roaming
-  encounters, abilities and Repels can change the result. F indicates a
-  form number and Any indicates a random form.
-- Day care shows occupancy, egg readiness, friendship and egg cycles.
+| Page | Controls and contents |
+| --- | --- |
+| Party | Up/Down selects a party member. See level, HP and egg cycles. A opens Training. |
+| Training | Compare current stats, IVs, EVs, remaining EV budget, nature and friendship. A opens Moves. |
+| Moves | Check the ability, held item, moves and remaining PP. A returns to Party. Up/Down works on all three party pages. |
+| Bag | Start with 18 supplies. A cycles through all five pockets. Up/Down pages by six stacks. Y skips five pages or returns to the start. |
+| Encounters | Up/Down changes habitat. C marks caught species and S marks seen species. With a Pokédex, A filters to uncaught species. Y switches between names and detailed level, form and base odds. |
+| Day care | Check deposited species, steps, egg readiness, friendship and egg cycles. |
+| Trainer | See badges, cash, play time, remaining Repel steps, Pokédex progress and tile coordinates. |
+| Today | Check the game clock, season, local species totals and the daily swarm once unlocked. |
+| Travel log | Up/Down browses the last 12 area entries. A plots up to 96 recent tile positions around the gold player marker. Warps and large jumps clear the path. |
 
-Check scripted scenes, normal and wireless subscreens, battle entry,
-doorways, a held button after closing, touch and the ZL remaps.
-The field notes do not pause the game or open the native PC, bag or map.
+Travel history lives in memory during this session. The path shows
+visited tiles only. It does not reveal unexplored terrain or provide
+fast travel. All pages are read-only. Eggs hide stats and moves.
+Unsupported nickname glyphs display as ?. English labels come from the
+project's existing constant lists, with shortened names where needed.
+
+Encounter odds use the loaded seasonal tables and the Lucky Encounter
+row. Swarms, roaming encounters, abilities and Repels can change them.
+F indicates a form number and Any indicates a random form. Local
+progress counts each species once across the base habitats.
+
+Retest doors, scripted scenes, wireless screens, remaps and touch on
+hardware. The linked game build generates note_labels.h in its build
+directory with scripts/n3ds_note_labels.py. The DS build is unchanged.
 
 ## Follower party refresh
 

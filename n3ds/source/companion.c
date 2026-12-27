@@ -2,6 +2,7 @@
 #include "companion.h"
 #include "battle_notes.h"
 #include "field_notes.h"
+#include "note_labels.h"
 
 #include "config.h"
 #include "g3_raster.h"
@@ -22,6 +23,8 @@ static BattleNotes s_published, s_book;
 static unsigned s_tab, s_foe, s_player;
 
 static unsigned s_fieldState, s_fieldTab, s_habitat;
+static unsigned s_member, s_pocket, s_bagPage, s_trailPage;
+static bool s_missing, s_detail, s_showPath;
 static FieldNotes s_fieldCopy, s_fieldView;
 static u64 s_fieldTick;
 static bool s_fieldReady;
@@ -54,7 +57,9 @@ static int field_input(uint32_t down, uint32_t held) {
         if (s_page != PAGE_NONE || !(down & KEY_ZL) || (held & KEY_TOUCH) ||
             PbW2_G3RasterInBattle() || PbW2_ConfigGetInt("zlzr_mode", 0) ||
             !PbW2_ConfigGetBool("field_notes", false)) return 0;
-        s_fieldTab = 0;
+        s_fieldTab = NOTES_PARTY;
+        s_member = s_pocket = s_bagPage = s_trailPage = 0;
+        s_missing = s_detail = s_showPath = false;
         s_fieldReady = false;
         s_page = PAGE_FIELD;
         LightLock_Lock(&s_notesLock);
@@ -83,10 +88,32 @@ static int field_input(uint32_t down, uint32_t held) {
         return dismiss && !(held & KEY_TOUCH);
     }
     if (!s_fieldReady) return 1;
-    if (down & (KEY_DRIGHT | KEY_R)) s_fieldTab = (s_fieldTab + 1) % 4;
-    if (down & (KEY_DLEFT | KEY_L)) s_fieldTab = (s_fieldTab + 3) % 4;
-    if (s_fieldTab == 2 && (down & (KEY_DUP | KEY_DDOWN)))
-        s_habitat = FieldNotes_Step(&s_fieldView, s_habitat, down & KEY_DUP ? -1 : 1);
+    int horizontal = (down & (KEY_DRIGHT | KEY_R)) ? 1 : (down & (KEY_DLEFT | KEY_L)) ? -1 : 0;
+    int vertical = (down & KEY_DDOWN) ? 1 : (down & KEY_DUP) ? -1 : 0;
+    if (horizontal) {
+        s_fieldTab = FieldNotes_Cycle(s_fieldTab, horizontal, NOTES_TABS);
+    } else if (s_fieldTab <= NOTES_MOVES) {
+        if (vertical) s_member = FieldNotes_Cycle(s_member, vertical, s_fieldView.partyCount);
+        if (down & KEY_A) s_fieldTab = (s_fieldTab + 1) % (NOTES_MOVES + 1);
+    } else if (s_fieldTab == NOTES_BAG) {
+        if (down & KEY_A) {
+            s_pocket = (s_pocket + 1) % (NOTE_POCKETS + 1);
+            s_bagPage = 0;
+        } else if ((vertical || (down & KEY_Y)) && s_pocket) {
+            unsigned n = s_fieldView.pocket[s_pocket] - s_fieldView.pocket[s_pocket - 1];
+            unsigned pages = (n + NOTE_ROWS - 1) / NOTE_ROWS;
+            if (vertical) s_bagPage = FieldNotes_Cycle(s_bagPage, vertical, pages);
+            else s_bagPage = s_bagPage + 5 < pages ? s_bagPage + 5 : 0;
+        }
+    } else if (s_fieldTab == NOTES_WILD) {
+        if (vertical) s_habitat = FieldNotes_Step(&s_fieldView, s_habitat, vertical);
+        if ((down & KEY_A) && s_fieldView.hasDex) s_missing = !s_missing;
+        if (down & KEY_Y) s_detail = !s_detail;
+    } else if (s_fieldTab == NOTES_TRAIL) {
+        if (down & KEY_A) s_showPath = !s_showPath;
+        if (vertical && !s_showPath)
+            s_trailPage = FieldNotes_Cycle(s_trailPage, vertical, (s_fieldView.trail.count + NOTE_ROWS - 1) / NOTE_ROWS);
+    }
     return 1;
 }
 
@@ -286,8 +313,8 @@ static void draw_history(void) {
         hunt_box(fb, 40, 48, 320, 26, 0x1b4d);
         draw_text(fb, 240, 52, 57, species == active ? "HUNT  /  CURRENT" : "HUNT  /  HISTORY", 0xffff);
         if (found) {
-            snprintf(line, sizeof line, "DEX #%03d", species);
-            draw_text(fb, 240, 280, 57, line, 0xffff);
+            snprintf(line, sizeof line, "%-11.11s #%03d", note_species(species), species);
+            draw_text(fb, 240, 213, 57, line, 0xffff);
             for (int i = 0; i < 4; ++i) {
                 int x = 50 + (i & 1) * 153, y = 81 + (i / 2) * 41;
                 hunt_box(fb, x, y, 147, 37, 0x19a8);
@@ -416,7 +443,9 @@ static void draw_book(void) {
 }
 
 static void draw_field_notes(void) {
-    static const char *const titles[] = {"PARTY", "BAG", "ENCOUNTERS", "DAY CARE"};
+    static const char *const titles[] = {
+        "PARTY", "TRAINING", "MOVES", "BAG", "ENCOUNTERS", "DAY CARE", "TRAINER", "TODAY", "TRAVEL LOG"
+    };
     static const char *const seasons[] = {"Spring", "Summer", "Autumn", "Winter"};
     static const char *const habitats[] = {
         "Grass", "Dark grass", "Shaking grass", "Surf", "Rippling surf", "Fishing", "Rippling fishing"
@@ -426,73 +455,216 @@ static void draw_field_notes(void) {
         "Potion", "Super Pot.", "Hyper Pot.", "Max Potion", "Full Rest.", "Full Heal",
         "Revive", "Max Revive", "Repel", "Super Rep.", "Max Repel", "Escape Rope"
     };
+    static const char *const pockets[] = {"Supplies", "Items", "Medicine", "TMs / HMs", "Berries", "Key items"};
+    static const char *const stats[] = {"HP", "Attack", "Defense", "Speed", "Sp. Atk", "Sp. Def"};
     const FieldNotes *f = &s_fieldView;
     char line[48];
     if (!s_fieldReady || PbW2_FieldNotesState() != FIELD_NOTES_SHOW) return;
+    const u16 ink = 0xffff, muted = 0x9e37, accent = 0x7ff5, gold = 0xff4b;
     for (int eye = 0; eye < 2; ++eye) {
         if (eye && !gfxIs3D()) break;
         u16 stride, width;
         u16 *fb = (u16 *)gfxGetFramebuffer(GFX_TOP, eye ? GFX_RIGHT : GFX_LEFT, &stride, &width);
         if (!fb || stride != 240 || width != 400) continue;
+        const char *hint = "< > Page                        ZL/B Close";
         hunt_box(fb, 12, 46, 376, 180, 0x10e5);
         hunt_box(fb, 12, 46, 376, 23, 0x1b4d);
-        draw_text(fb, 240, 22, 54, titles[s_fieldTab], 0xffff);
-        snprintf(line, sizeof line, "%s   Zone %u   %u/4", f->season < 4 ? seasons[f->season] : "-",
-                 f->zone, s_fieldTab + 1);
-        draw_text(fb, 240, 176, 54, line, 0xbefb);
-        if (s_fieldTab == 0) {
-            if (!f->partyCount) draw_text(fb, 240, 24, 88, "No party members", 0x9e37);
+        draw_text(fb, 240, 22, 54, titles[s_fieldTab], ink);
+        snprintf(line, sizeof line, "%-24.24s %u/%u", note_zones(f->zone), s_fieldTab + 1, NOTES_TABS);
+        draw_text(fb, 240, 151, 54, line, 0xbefb);
+        for (unsigned i = 0; i < NOTES_TABS; ++i)
+            hunt_box(fb, 12 + i * (376 / NOTES_TABS), 68, 376 / NOTES_TABS - 1, 2, i == s_fieldTab ? accent : 0x21a8);
+        if (s_fieldTab <= NOTES_MOVES && !f->partyCount) {
+            draw_text(fb, 240, 23, 88, "No party members", muted);
+        } else if (s_fieldTab == NOTES_PARTY) {
+            hint = "< > Page   Up/Down Select   A Stats   B Exit";
             for (unsigned i = 0; i < f->partyCount; ++i) {
                 const FieldNoteMon *m = &f->party[i];
                 unsigned y = 78 + i * 20;
+                if (i == s_member) hunt_box(fb, 18, y - 4, 364, 16, 0x234b);
                 if (m->egg) snprintf(line, sizeof line, "%u  Egg          Cycles %u", i + 1, m->friendship);
                 else snprintf(line, sizeof line, "%u  %-10s Lv%3u  %3u/%3u", i + 1, m->name, m->level, m->hp, m->maxHp);
-                draw_text(fb, 240, 23, y, line, 0xffff);
+                draw_text(fb, 240, 23, y, line, m->shiny ? gold : ink);
                 if (m->egg || !m->maxHp) continue;
                 unsigned hp = m->hp > m->maxHp ? m->maxHp : m->hp;
                 hunt_box(fb, 266, y + 1, 108, 6, 0x21a8);
                 hunt_box(fb, 266, y + 1, hp * 108 / m->maxHp, 6,
                          hp * 5 <= m->maxHp ? 0xff4b : hp * 2 <= m->maxHp ? 0xff15 : 0x56f5);
             }
-        } else if (s_fieldTab == 1) {
-            if (!f->hasBag) draw_text(fb, 240, 23, 88, "Bag unavailable", 0x9e37);
-            else for (unsigned i = 0; i < FIELD_SUPPLIES; ++i) {
-                snprintf(line, sizeof line, "%-11s%3u", supplies[i], f->items[i]);
-                draw_text(fb, 240, 21 + 121 * (i / 6), 78 + 20 * (i % 6), line,
-                          f->items[i] ? 0xffff : 0x9e37);
+        } else if (s_fieldTab == NOTES_TRAINING || s_fieldTab == NOTES_MOVES) {
+            const FieldNoteMon *m = &f->party[s_member];
+            hint = "< > Page    Up/Down Member   A Next   B Exit";
+            if (m->egg) {
+                snprintf(line, sizeof line, "Egg   %u cycles remaining", m->friendship);
+                draw_text(fb, 240, 23, 90, line, accent);
+            } else {
+                snprintf(line, sizeof line, "%u/%u  %.10s   %.12s  Lv%u%s", s_member + 1, f->partyCount,
+                         m->name, note_species(m->species), m->level, m->shiny ? " *" : "");
+                draw_text(fb, 240, 23, 78, line, m->shiny ? gold : ink);
+                if (s_fieldTab == NOTES_TRAINING) {
+                    unsigned iv = 0, ev = 0;
+                    for (unsigned i = 0; i < 6; ++i) { iv += m->iv[i]; ev += m->ev[i]; }
+                    draw_text(fb, 240, 23, 96, "Stat      Now   IV   EV", muted);
+                    for (unsigned i = 0; i < 6; ++i) {
+                        snprintf(line, sizeof line, "%-8s %4u   %2u  %3u", stats[i], m->stats[i], m->iv[i], m->ev[i]);
+                        draw_text(fb, 240, 23, 111 + i * 15, line, m->iv[i] == 31 ? accent : ink);
+                    }
+                    hunt_box(fb, 218, 96, 1, 98, 0x32ac);
+                    draw_text(fb, 240, 233, 98, note_natures(m->nature), accent);
+                    snprintf(line, sizeof line, "IV total   %3u/186", iv);
+                    draw_text(fb, 240, 233, 120, line, ink);
+                    snprintf(line, sizeof line, "EV total   %3u/510", ev);
+                    draw_text(fb, 240, 233, 140, line, ink);
+                    snprintf(line, sizeof line, "EVs left   %3u", ev >= 510 ? 0 : 510 - ev);
+                    draw_text(fb, 240, 233, 160, line, muted);
+                    snprintf(line, sizeof line, "Friendship %3u", m->friendship);
+                    draw_text(fb, 240, 233, 180, line, muted);
+                } else {
+                    snprintf(line, sizeof line, "Ability  %.29s", note_abilities(m->ability));
+                    draw_text(fb, 240, 23, 97, line, accent);
+                    snprintf(line, sizeof line, "Holding  %.29s", m->item ? note_items(m->item) : "Nothing");
+                    draw_text(fb, 240, 23, 113, line, muted);
+                    for (unsigned i = 0; i < 4; ++i) {
+                        if (!m->moves[i]) continue;
+                        snprintf(line, sizeof line, "%u  %-23.23s   PP %2u", i + 1, note_moves(m->moves[i]), m->pp[i]);
+                        draw_text(fb, 240, 23, 134 + i * 17, line, m->pp[i] ? ink : gold);
+                    }
+                }
             }
-        } else if (s_fieldTab == 2) {
+        } else if (s_fieldTab == NOTES_BAG) {
+            hint = "< > Page  A Pocket  Up/Down List  Y Skip";
+            if (!f->hasBag) draw_text(fb, 240, 23, 88, "Bag unavailable", muted);
+            else if (!s_pocket) {
+                draw_text(fb, 240, 23, 77, "Supplies   /   A opens the five pockets", accent);
+                for (unsigned i = 0; i < FIELD_SUPPLIES; ++i) {
+                    snprintf(line, sizeof line, "%-11s%3u", supplies[i], f->items[i]);
+                    draw_text(fb, 240, 21 + 121 * (i / 6), 96 + 17 * (i % 6), line, f->items[i] ? ink : muted);
+                }
+            } else {
+                unsigned start = f->pocket[s_pocket - 1], count = f->pocket[s_pocket] - start;
+                unsigned pages = (count + NOTE_ROWS - 1) / NOTE_ROWS;
+                snprintf(line, sizeof line, "%-12s  %u stacks   %u/%u", pockets[s_pocket], count,
+                         count ? s_bagPage + 1 : 0, pages);
+                draw_text(fb, 240, 23, 77, line, accent);
+                if (!count) draw_text(fb, 240, 23, 107, "Empty pocket", muted);
+                for (unsigned i = 0; i < NOTE_ROWS && s_bagPage * NOTE_ROWS + i < count; ++i) {
+                    FieldItem entry = f->bag[start + s_bagPage * NOTE_ROWS + i];
+                    snprintf(line, sizeof line, "%-29.29s   x%3u", note_items(entry.item), entry.quantity);
+                    draw_text(fb, 240, 23, 96 + i * 17, line, ink);
+                }
+            }
+        } else if (s_fieldTab == NOTES_WILD) {
+            hint = f->hasDex ? "< > Page  Up/Down Area  A Filter  Y Odds" : "< > Page   Up/Down Habitat   Y Odds   B Exit";
             const FieldNoteHabitat *h = &f->habitats[s_habitat];
-            if (!h->count) draw_text(fb, 240, 23, 85, "No local encounter tables", 0x9e37);
-            else {
-                snprintf(line, sizeof line, "%-17s Level range / Base odds", habitats[s_habitat]);
-                draw_text(fb, 240, 23, 76, line, 0x9e37);
-                for (unsigned i = 0; i < h->count; ++i) {
-                    const FieldNoteSlot *m = &h->slots[i];
-                    char form[6] = "";
+            unsigned order[FIELD_SLOTS], count = FieldNotes_List(h, s_missing, order);
+            snprintf(line, sizeof line, "%-16s  %-8s %s", habitats[s_habitat], s_missing ? "Missing" : "All",
+                     s_detail ? "Form / Base odds" : "C Caught  S Seen");
+            draw_text(fb, 240, 23, 77, line, accent);
+            if (!count) draw_text(fb, 240, 23, 106, h->count ? "All species caught here" : "No local encounter tables", muted);
+            for (unsigned i = 0; i < count; ++i) {
+                const FieldNoteSlot *m = &h->slots[order[i]];
+                char marker = !f->hasDex ? ' ' : m->caught ? 'C' : m->seen ? 'S' : '-';
+                if (s_detail) {
+                    char form[6] = "-";
                     if (m->form == 31) snprintf(form, sizeof form, "Any");
                     else if (m->form) snprintf(form, sizeof form, "F%u", m->form);
                     snprintf(line, sizeof line, "#%03u %-3s %u-%u %3u%%", m->species, form, m->low, m->high, m->percent);
-                    draw_text(fb, 240, 23 + 181 * (i / 6), 94 + 17 * (i % 6), line, 0xffff);
-                }
+                } else snprintf(line, sizeof line, "%c %-11.11s %3u%%", marker, note_species(m->species), m->percent);
+                draw_text(fb, 240, 23 + 181 * (i / 6), 96 + 17 * (i % 6), line, m->caught ? muted : ink);
             }
-        } else {
+        } else if (s_fieldTab == NOTES_CARE) {
             if (f->hasDaycare) {
-                snprintf(line, sizeof line, "Deposited   %u / 2", f->daycareCount);
-                draw_text(fb, 240, 23, 81, line, 0xffff);
-                draw_text(fb, 240, 208, 81, f->eggReady ? "Egg ready" : "No egg waiting",
-                          f->eggReady ? 0x7ff5 : 0x9e37);
-            } else draw_text(fb, 240, 23, 81, "Day care unavailable", 0x9e37);
-            draw_text(fb, 240, 23, 106, "Party        Friendship / Egg cycles", 0x9e37);
+                snprintf(line, sizeof line, "Deposited  %u/2      %s", f->daycareCount, f->eggReady ? "Egg ready" : "No egg waiting");
+                draw_text(fb, 240, 23, 77, line, f->eggReady ? accent : ink);
+                for (unsigned i = 0; i < 2; ++i) {
+                    if (!f->parents[i].species) continue;
+                    snprintf(line, sizeof line, "%-14.14s %u steps", note_species(f->parents[i].species), f->parents[i].steps);
+                    draw_text(fb, 240, 23, 94 + i * 14, line, ink);
+                }
+            } else draw_text(fb, 240, 23, 81, "Day care unavailable", muted);
+            draw_text(fb, 240, 23, 129, "Party        Friendship / Egg cycles", muted);
             for (unsigned i = 0; i < f->partyCount; ++i) {
                 const FieldNoteMon *m = &f->party[i];
                 snprintf(line, sizeof line, "%-10s  %3u", m->egg ? "Egg" : m->name, m->friendship);
-                draw_text(fb, 240, 23 + 182 * (i / 3), 126 + 22 * (i % 3), line, 0xffff);
+                draw_text(fb, 240, 23 + 182 * (i / 3), 147 + 18 * (i % 3), line, ink);
+            }
+        } else if (s_fieldTab == NOTES_TRAINER) {
+            snprintf(line, sizeof line, "%s    Zone %u    Tile %d, %d", f->season < 4 ? seasons[f->season] : "-", f->zone, f->x, f->z);
+            draw_text(fb, 240, 23, 79, line, accent);
+            if (f->hasTrainer) {
+                snprintf(line, sizeof line, "Badges   %u / 8       Cash   %u", f->badges, f->cash);
+                draw_text(fb, 240, 23, 101, line, ink);
+            }
+            if (f->hasTime) {
+                snprintf(line, sizeof line, "Play time   %u h %02u min", f->hours, f->minutes);
+                draw_text(fb, 240, 23, 122, line, ink);
+            }
+            if (f->hasRepel) {
+                snprintf(line, sizeof line, "Repel       %u steps left", f->repel);
+                draw_text(fb, 240, 23, 143, line, ink);
+            }
+            if (f->hasDex) {
+                snprintf(line, sizeof line, "Pokedex     %u seen    %u caught", f->seen, f->caught);
+                draw_text(fb, 240, 23, 164, line, ink);
+                hunt_box(fb, 23, 184, 348, 6, 0x21a8);
+                hunt_box(fb, 23, 184, 348 * f->seen / 649, 6, 0x32ac);
+                hunt_box(fb, 23, 184, 348 * f->caught / 649, 6, accent);
+            }
+        } else if (s_fieldTab == NOTES_TODAY) {
+            static const char *const days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+            snprintf(line, sizeof line, "%s  %02u/%02u   %02u:%02u      %s",
+                     f->weekday < 7 ? days[f->weekday] : "-", f->month, f->day, f->hour, f->minute,
+                     f->season < 4 ? seasons[f->season] : "-");
+            draw_text(fb, 240, 23, 80, line, ink);
+            draw_text(fb, 240, 23, 103, "DAILY SWARM", muted);
+            if (f->swarmSpecies) {
+                snprintf(line, sizeof line, "%.14s    Lv %u-%u", note_species(f->swarmSpecies), f->swarmMin, f->swarmMax);
+                draw_text(fb, 240, 23, 121, line, accent);
+                snprintf(line, sizeof line, "%.39s", note_zones(f->swarmZone));
+                draw_text(fb, 240, 23, 138, line, ink);
+            } else draw_text(fb, 240, 23, 124, "No swarm report available", muted);
+            unsigned species[FIELD_HABITATS * FIELD_SLOTS], total = 0, caught = 0;
+            for (unsigned i = 0; i < FIELD_HABITATS; ++i) {
+                const FieldNoteHabitat *h = &f->habitats[i];
+                for (unsigned j = 0; j < h->count; ++j) {
+                    unsigned k = 0;
+                    while (k < total && species[k] != h->slots[j].species) ++k;
+                    if (k != total) continue;
+                    species[total++] = h->slots[j].species;
+                    caught += !!h->slots[j].caught;
+                }
+            }
+            draw_text(fb, 240, 23, 163, "LOCAL BASE ENCOUNTERS", muted);
+            if (f->hasDex && total) snprintf(line, sizeof line, "%u of %u caught     %u missing", caught, total, total - caught);
+            else snprintf(line, sizeof line, "%u species listed", total);
+            draw_text(fb, 240, 23, 182, line, ink);
+        } else if (s_showPath) {
+            hint = "< > Page     A Travel log     B Exit";
+            draw_text(fb, 240, 23, 77, "Recent path   /   gold marks your tile", muted);
+            hunt_box(fb, 22, 92, 356, 102, 0x0924);
+            for (int x = 40; x < 378; x += 20) hunt_box(fb, x, 92, 1, 102, 0x19a8);
+            for (int y = 103; y < 194; y += 20) hunt_box(fb, 22, y, 356, 1, 0x19a8);
+            for (unsigned i = 0; i < f->path.count; ++i) {
+                unsigned k = (f->path.next + NOTE_POINTS - f->path.count + i) % NOTE_POINTS;
+                int x = 200 + 5 * (f->path.tiles[k].x - f->x);
+                int y = 143 + 5 * (f->path.tiles[k].z - f->z);
+                if (x >= 25 && x <= 375 && y >= 95 && y <= 190)
+                    hunt_box(fb, x - 2, y - 2, 5, 5, i + 24 < f->path.count ? 0x32ac : accent);
+            }
+            hunt_box(fb, 196, 139, 9, 9, gold);
+        } else {
+            hint = "< > Page  Up/Down History  A Path  B Exit";
+            draw_text(fb, 240, 23, 77, "Recent areas                Entry tile", accent);
+            for (unsigned j = 0; j < NOTE_ROWS; ++j) {
+                unsigned i = s_trailPage * NOTE_ROWS + j;
+                if (i >= f->trail.count) break;
+                FieldVisit v = f->trail.visits[i];
+                snprintf(line, sizeof line, "%2u %-23.23s %6d,%6d", i + 1, note_zones(v.zone), v.x, v.z);
+                draw_text(fb, 240, 23, 96 + 17 * j, line, i ? ink : accent);
             }
         }
         hunt_box(fb, 20, 203, 360, 1, 0x32ac);
-        draw_text(fb, 240, 23, 211, s_fieldTab == 2 ? "< > Page   Up/Down Habitat   B Close" :
-                  "< > Page                    ZL/B Close", 0xbefb);
+        draw_text(fb, 240, 23, 211, hint, 0xbefb);
     }
 }
 
