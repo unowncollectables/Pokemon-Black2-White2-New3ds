@@ -28,7 +28,8 @@ static bool s_missing, s_detail, s_showPath;
 static FieldNotes s_fieldCopy, s_fieldView;
 static u64 s_fieldTick;
 static bool s_fieldReady, s_boxDetail;
-static unsigned s_boxSlot;
+static unsigned s_boxSlot, s_pcChoice;
+static bool s_pcMenu;
 static FieldRequest s_request;
 
 int PbW2_FieldNotesRequest(FieldRequest *request) {
@@ -38,6 +39,26 @@ int PbW2_FieldNotesRequest(FieldRequest *request) {
     if (active) *request = s_request;
     LightLock_Unlock(&s_notesLock);
     return active;
+}
+
+/* Consume once, including on rejection. A close or touch cancels a
+ * pending launch before the provider gets here. */
+int PbW2_FieldNotesTakePC(unsigned generation, unsigned zone, unsigned *mode) {
+    int ok = 0;
+    LightLock_Lock(&s_notesLock);
+    unsigned pending = FIELD_NOTES_REQUEST;
+    if (s_request.action == NOTE_PC &&
+        __atomic_compare_exchange_n(&s_fieldState, &pending, FIELD_NOTES_CLOSED, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        if (svcGetSystemTick() - s_fieldTick <= SYSCLOCK_ARM11 / 4 && s_fieldCopy.boxReady &&
+            FieldNotes_CanLaunchPC(s_request.index, s_fieldCopy.pcAccess, s_request.generation,
+                                   s_fieldCopy.zone, generation, zone)) {
+            *mode = s_request.index;
+            ok = 1;
+        }
+    }
+    LightLock_Unlock(&s_notesLock);
+    return ok;
 }
 
 /* Send only a slot identity and a map generation to the game thread.
@@ -91,7 +112,8 @@ static int field_input(uint32_t down, uint32_t held) {
         s_member = s_pocket = s_bagPage = s_trailPage = 0;
         s_missing = s_detail = s_showPath = false;
         s_boxSlot = 0;
-        s_boxDetail = false;
+        s_pcMenu = s_boxDetail = false;
+        s_pcChoice = PC_MOVE;
         s_page = PAGE_FIELD;
         field_request(NOTE_OPEN, 0, NULL);
         return 1;
@@ -110,7 +132,7 @@ static int field_input(uint32_t down, uint32_t held) {
         s_fieldReady = true;
     }
     LightLock_Unlock(&s_notesLock);
-    bool dismiss = (down & (KEY_ZL | KEY_B)) != 0;
+    bool dismiss = (down & KEY_ZL) || ((down & KEY_B) && (!s_pcMenu || !s_fieldReady));
     if (dismiss || state == FIELD_NOTES_CLOSED || (held & KEY_TOUCH) ||
         PbW2_G3RasterInBattle() || age > SYSCLOCK_ARM11 / 4) {
         PbW2_FieldNotesClose();
@@ -120,12 +142,21 @@ static int field_input(uint32_t down, uint32_t held) {
     if (!s_fieldReady) return 1;
     int horizontal = (down & (KEY_DRIGHT | KEY_R)) ? 1 : (down & (KEY_DLEFT | KEY_L)) ? -1 : 0;
     int vertical = (down & KEY_DDOWN) ? 1 : (down & KEY_DUP) ? -1 : 0;
-    if (horizontal) {
+    if (s_pcMenu) {
+        if (down & (KEY_B | KEY_START)) s_pcMenu = false;
+        else if (s_fieldView.pcAccess == PC_READY) {
+            if (vertical) s_pcChoice = FieldNotes_Cycle(s_pcChoice, vertical, PC_MODES);
+            else if (down & KEY_A) field_request(NOTE_PC, s_pcChoice, NULL);
+        }
+    } else if (horizontal) {
         s_fieldTab = FieldNotes_Cycle(s_fieldTab, horizontal, NOTES_TABS);
         if (s_fieldTab == NOTES_BOX && !s_fieldView.boxReady && s_fieldView.boxCount)
             field_request(NOTE_BOX, s_fieldView.boxIndex, NULL);
     } else if (s_fieldTab == NOTES_BOX && s_fieldView.boxReady) {
-        if (down & (KEY_A | KEY_Y)) {
+        if ((down & KEY_START) && s_fieldView.pcAccess != PC_OFF) {
+            s_pcMenu = true;
+            s_pcChoice = PC_MOVE;
+        } else if (down & (KEY_A | KEY_Y)) {
             int step = (down & KEY_A) ? 1 : -1;
             field_request(NOTE_BOX, FieldNotes_Cycle(s_fieldView.boxIndex, step, s_fieldView.boxCount), NULL);
         } else if (vertical) s_boxSlot = FieldNotes_Cycle(s_boxSlot, vertical, NOTE_BOX_SIZE);
@@ -716,10 +747,31 @@ static void draw_field_notes(void) {
             }
             draw_text(fb, 240, 23, 161, msg, ink);
         } else if (s_fieldTab == NOTES_BOX) {
-            if (!f->boxReady) {
+            if (s_pcMenu) {
+                static const char *const actions[PC_MODES] = {
+                    "Move Pokemon", "Move items", "Deposit Pokemon", "Withdraw Pokemon"
+                };
+                draw_text(fb, 240, 23, 78, "MOBILE PC", accent);
+                hint = "B Back to boxes                     ZL Exit";
+                if (f->pcAccess == PC_READY) {
+                    hint = "Up/Down Select    A Open PC    B Cancel";
+                    for (unsigned i = 0; i < PC_MODES; ++i) {
+                        unsigned y = 99 + 21 * i;
+                        if (i == s_pcChoice) hunt_box(fb, 18, y - 4, 364, 16, 0x234b);
+                        draw_text(fb, 240, 23, y, actions[i], i == s_pcChoice ? gold : ink);
+                    }
+                    draw_text(fb, 240, 23, 187, "Uses your live party. Save normally.", muted);
+                } else {
+                    draw_text(fb, 240, 23, 104, "Storage is unavailable here.", ink);
+                    draw_text(fb, 240, 23, 129, "Stand still on foot in an outdoor area", muted);
+                    draw_text(fb, 240, 23, 146, "where Fly is allowed. Stay out of link", muted);
+                    draw_text(fb, 240, 23, 163, "play, missions and partner events.", muted);
+                }
+            } else if (!f->boxReady) {
                 draw_text(fb, 240, 23, 100, "PC boxes unavailable.", muted);
             } else {
-                hint = "Y/A Box   Up/Down Slot   X View   B Exit";
+                hint = f->pcAccess == PC_OFF ? "Y/A Box   Up/Down Slot   X View   B Exit" :
+                       "Y/A Box  Up/Down Slot  X View  START PC";
                 snprintf(line, sizeof line, "BOX %02u/%02u     %02u/30 used     READ ONLY",
                          f->boxIndex + 1, f->boxCount, f->occupied);
                 draw_text(fb, 240, 23, 78, line, accent);

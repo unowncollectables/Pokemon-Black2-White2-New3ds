@@ -59,6 +59,7 @@
 #include "constants/pokemon.h"
 #include "pbw2_field_wild.h"
 #include "field_notes.h"
+#include "mobile_pc.h"
 #include "follower.h"
 #include "config.h"
 #include "save/box.h"
@@ -781,10 +782,13 @@ static void pbw2_field_notes(Field *field) {
         PbW2_FieldNotesClose();
         return;
     }
+    /* Only the grid event provider may start a native application. */
+    if (request.action == NOTE_PC) return;
     static FieldNotes notes;
     /* Browsing a different tray never needs a party, bag or Dex scan. */
     if (request.action == NOTE_BOX && notes.generation == feed->mapGeneration) {
         notes.ticket = request.ticket;
+        notes.pcAccess = PbW2_MobilePCAccess(field->gameSystem, field);
         pbw2_box_notes(&notes, field->gameData, &request);
         PbW2_FieldNotesPublish(&notes);
         return;
@@ -792,6 +796,7 @@ static void pbw2_field_notes(Field *field) {
     memset(&notes, 0, sizeof notes);
     notes.ticket = request.ticket;
     notes.generation = feed->mapGeneration;
+    notes.pcAccess = PbW2_MobilePCAccess(field->gameSystem, field);
     pbw2_box_notes(&notes, field->gameData, &request);
     notes.x = feed->gridX;
     notes.z = feed->gridZ;

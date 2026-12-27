@@ -7,6 +7,18 @@
 #include "types.h"
 #ifdef PBW2_N3DS
 #include "pbw2_field_wild.h"
+#include "pbw2_follower_feed.h"
+#include "config.h"
+#include "field_notes.h"
+#include "mobile_pc.h"
+#include "app/box/box2.h"
+#include "field/map/field_controller.h"
+#include "field/player/player_state.h"
+#include "gfl/heap.h"
+#include "save/box.h"
+#include "system/savedata/pokedex_savedata.h"
+#include "system/savedata/trainer_data_savedata.h"
+#include "system/savedata/save_control.h"
 #endif
 #include "app/c_gear/c_gear_sw.h"
 #include "app/ui/shortcut_menu.h"
@@ -241,6 +253,81 @@ static const SpecialTileScript SPECIAL_TILE_SCRIPTS[] = {
     { MapTile_IsVendingMachine, DIR_UP, SCRID_VENDING_MACHINE },
 };
 
+#ifdef PBW2_N3DS
+/* A PC session can edit the live party. Keep it in ordinary outdoor
+ * areas and out of scripted, linked, paired and mission play. */
+unsigned PbW2_MobilePCAccess(GameSystem *gsys, Field *field) {
+    if (PbW2_ConfigGetInt("mobile_pc", 0) != 1 || !PbW2_ConfigGetBool("field_notes", false)) return PC_OFF;
+    GameData *data = GSYS_GetGameData(gsys);
+    FieldSubscreen *screen = Field_GetSubscreen(field);
+    GameCommSys *comm = GSYS_GetGameCommSystem(gsys);
+    FieldPlayer *player = Field_GetPlayer(field);
+    if (!data || !screen || !player || !comm || !Field_CheckMapLoadFinished(field) || Field_GetFadeFlag(field) ||
+        !GFL_WipeIsFinished() || GSYS_IsNetErrorPending(gsys) || GameCommSys_IsTransitioning(comm) ||
+        GSYS_GetNowEvent(gsys) || GSYS_GetEventRunningFlag(gsys) || GameData_CheckEventsPaused(data) ||
+        !FieldSubscreen_IsReady(screen) || FieldSubscreen_GetScreenID(screen) != FLD_SUBSCREEN_ID_DEFAULT ||
+        Field_GetResolvedControllerTypeID(field) != FIELDMAP_CTRL_TYPE_GRID ||
+        FieldPlayer_GetExState(player) != FLD_PLAYER_EXSTATE_NONE || GameData_CheckPairFlag(data) ||
+        GameData_IsFunfestMission(data)) return PC_BLOCKED;
+    unsigned communication = GameCommSys_BootCheck(comm);
+    if (communication != GAME_COMM_NO_NULL && communication != GAME_COMM_NO_BEACON_SEARCH) return PC_BLOCKED;
+    u16 zone = Field_GetPlayerStateZoneID(field);
+    if (!IsZoneNormal(zone) || !GetZoneFlagsEnableFlyFrom(zone) || GetZoneIsEntralinkAny(zone) ||
+        IsZoneBlackTowerOrWhiteTreehollow(zone) || GetZoneIsPWTBattleStage(zone) || IsZone150Or151(zone))
+        return PC_BLOCKED;
+    PokeDexSave *dex = GameData_GetPokedex(data);
+    return dex && PokeDex_IsGiven(dex) ? PC_READY : PC_BLOCKED;
+}
+
+static GameEvent *PbW2_CreateMobilePC(FieldInteractWk *wk, unsigned choice) {
+    static const u8 modes[PC_MODES] = {
+        BOX2_MODE_MOVE_POKEMON, BOX2_MODE_MOVE_ITEMS, BOX2_MODE_DEPOSIT, BOX2_MODE_WITHDRAW
+    };
+    if (!wk->gameData || choice >= PC_MODES) return NULL;
+    GameData *data = wk->gameData;
+    SaveControl *save = GameData_GetSaveControl(data);
+    BoxSaveAccessor *boxes = GameData_GetBoxSaveAccessor(data);
+    PokeParty *party = GameData_GetParty(data);
+    if (!save || !boxes || !party || !PokeParty_GetPkmCount(party)) return NULL;
+    unsigned count = BoxSaveAccessor_GetAvailableBoxCount(boxes);
+    if (count != 8 && count != 16 && count != BOX_MAX_TRAY) return NULL;
+    Box2Param *param = GFL_HeapAllocate(HEAPID_GAMEEVENT, sizeof(*param), FALSE, "mobile_pc", 0);
+    if (!param) return NULL;
+    *param = (Box2Param){0};
+    param->gameData = data;
+    param->boxes = boxes;
+    param->party = party;
+    param->bag = GameData_GetBag(data);
+    param->playerInfo = GetGameDataPlayerInfo(data);
+    param->trainerData = getTrainerDataBlkAddress(save);
+    param->isNationalDex = PokeDex_IsNationalObtained(GameData_GetPokedex(data));
+    param->mode = modes[choice];
+    if (!param->bag || !param->playerInfo || !param->trainerData) {
+        GFL_HeapFree(param);
+        return NULL;
+    }
+    /* This variant owns its work pointer until the field has faded
+     * back in. Pass the parameter as work so it is freed exactly once. */
+    GameEvent *event = EventFieldSubprocessTransition_CreateWithCallback(
+        wk->gsys, wk->field, OVERLAY_BOX2, &BOX2_PROC_FUNCTIONS, param, NULL, param);
+    if (!event) GFL_HeapFree(param);
+    return event;
+}
+
+static GameEvent *PbW2_TryMobilePC(FieldInteractWk *wk) {
+    unsigned choice;
+    const PbW2FollowerFeed *feed = &g_PbW2FollowerFeed;
+    if (PbW2_FieldNotesState() != FIELD_NOTES_REQUEST ||
+        !PbW2_FieldNotesTakePC(feed->mapGeneration, wk->zoneId, &choice)) return NULL;
+    if (choice >= PC_MODES || !feed->valid || feed->scriptOwnsField || !wk->idle || !wk->canAct ||
+        wk->walking || wk->stepped || wk->stepStarted || wk->turning || wk->dirHeld || wk->reserveScript ||
+        wk->observeStatus != PLAYER_OBSERVE_NONE || PbW2_MobilePCAccess(wk->gsys, wk->field) != PC_READY)
+        return NULL;
+
+    return PbW2_CreateMobilePC(wk, choice);
+}
+#endif
+
 static GameEvent *FieldEventProvider_Grid_CheckForEvent(GameSystem *gsys, Field *field, BOOL *scriptCalled,
                                                         BOOL *menuOpened) {
     FieldInteractWk wk;
@@ -431,7 +518,14 @@ static GameEvent *FieldEventProvider_Grid_CheckForEvent(GameSystem *gsys, Field 
     if (event != NULL) {
         return event;
     }
+#ifdef PBW2_N3DS
+    /* All native events above have priority over the shortcut. */
+    event = PbW2_TryMobilePC(&wk);
+    if (event) *menuOpened = TRUE;
+    return event;
+#else
     return NULL;
+#endif
 }
 
 GameEvent *FieldEventProvider_Grid(GameSystem *gsys, void *data) {
@@ -443,6 +537,9 @@ GameEvent *FieldEventProvider_Grid(GameSystem *gsys, void *data) {
 
     EncountSystem_CancelPhenomenonIfActorHit(encounter);
     event = FieldEventProvider_Grid_CheckForEvent(gsys, data, &scriptCalled, &menuOpened);
+#ifdef PBW2_N3DS
+    if (event) PbW2_FieldNotesClose();
+#endif
     if (event != NULL) {
         CasteliaRush *rush;
 

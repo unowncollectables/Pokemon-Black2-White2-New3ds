@@ -70,7 +70,13 @@ typedef struct {
     FieldNoteSlot slots[FIELD_SLOTS];
 } FieldNoteHabitat;
 
-enum { NOTE_OPEN, NOTE_BOX, NOTE_WALK, NOTE_CALL };
+enum { NOTE_OPEN, NOTE_BOX, NOTE_WALK, NOTE_CALL, NOTE_PC };
+enum { PC_MOVE, PC_ITEMS, PC_DEPOSIT, PC_WITHDRAW, PC_MODES };
+enum { PC_OFF, PC_BLOCKED, PC_READY };
+static inline int FieldNotes_CanLaunchPC(unsigned mode, unsigned access, unsigned generation, unsigned zone,
+                                         unsigned currentGeneration, unsigned currentZone) {
+    return mode < PC_MODES && access == PC_READY && generation == currentGeneration && zone == currentZone;
+}
 enum { NOTE_BOX_SIZE = 30, NOTE_BOX_COUNT = 24 };
 typedef struct {
     unsigned ticket, action, index, generation, pid, species;
@@ -115,6 +121,7 @@ typedef struct {
     FieldNoteMon party[6];
     uint16_t items[FIELD_SUPPLIES];
     FieldNoteHabitat habitats[FIELD_HABITATS];
+    unsigned pcAccess;
 } FieldNotes;
 
 /* Merge repeat slots of one form within a habitat. These are the
@@ -163,6 +170,7 @@ static inline unsigned FieldNotes_List(const FieldNoteHabitat *habitat, int miss
 enum { FIELD_NOTES_CLOSED, FIELD_NOTES_REQUEST, FIELD_NOTES_SHOW };
 unsigned PbW2_FieldNotesState(void);
 int PbW2_FieldNotesRequest(FieldRequest *request);
+int PbW2_FieldNotesTakePC(unsigned generation, unsigned zone, unsigned *mode);
 const uint8_t *PbW2_FieldSlotOdds(unsigned habitat);
 void PbW2_FieldNotesClose(void);
 /* The game and LCD can be rebuilt independently. Require the producer's

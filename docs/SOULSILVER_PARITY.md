@@ -48,7 +48,7 @@ groups appear. Use the same save, display settings and route for comparisons.
    Yield touch and buttons to native screens, cutscenes and wireless flows.
 5. Expand follower interactions, visible encounters, residents and weather using Unova rules.
    Verify encounters match their field previews, including forms, shinies and season changes.
-6. Connect Mobile PC and Tap to Fly to the game's existing eligibility checks and transitions.
+6. Verify Mobile PC on hardware and connect Tap to Fly to the game's eligibility checks and transitions.
    No automatic saves, resets or relaunches.
 7. Verify Mystery Gift, GTS, local trades and battles separately with Gen 5 protocols.
    Test local exchanges on two New 3DS systems before claiming support.
@@ -166,12 +166,35 @@ the snapshot. The game continues running while the notes are open.
 
 Travel history lives in memory during this session. The path shows
 visited tiles only. It does not reveal unexplored terrain or provide
-fast travel. The PC viewer reads one tray at a time on demand. Moving Pokémon
-still requires the normal PC. The partner choice lives in RAM and clears if
+fast travel. The PC viewer reads one tray at a time on demand.
+The partner choice lives in RAM and clears if
 the chosen slot changes identity, faints or becomes ineligible. It leaves
 party order and the saved follower setting alone. Eggs hide stats and moves.
 Unsupported nickname glyphs display as ?. English labels come from the
 project's existing constant lists, with shortened names where needed.
+
+### Mobile PC
+
+Enable **PLAY > Mobile PC** as well as **Field notes (ZL)**. After getting the
+Pokédex, stand still on foot in an ordinary outdoor area that allows flying
+out. Open ZL, press Left twice for PC boxes, then press START. Use Up/Down
+to choose Move Pokémon, Move items, Deposit or Withdraw. A opens the native
+PC. B cancels. Opening storage uses the game's own last box. Browsing the
+read-only page leaves that selection unchanged.
+
+The PC works on the live party and storage. Save normally to keep changes.
+A script, warp, link session, story partner or mission takes priority over
+this shortcut. Touch and ZL cancel the selection. The Battle Box and Dream
+World modes stay outside the shortcut.
+
+For hardware verification, try cancelling before launch, backing out from
+each PC mode, moving a held item and returning the same Pokémon to its
+original slot. Check that the field, party, C-Gear and follower recover.
+Repeat after crossing Route 20 into Floccesy Ranch. Verify normal save and
+reload separately. ARM tests cover the request, launch arguments and failure
+paths with simulated game data.
+
+### Encounters
 
 Encounter odds use the loaded seasonal tables and the Lucky Encounter
 row. Swarms, roaming encounters, abilities and Repels can change them.
