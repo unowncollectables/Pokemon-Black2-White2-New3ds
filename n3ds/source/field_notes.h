@@ -70,7 +70,8 @@ typedef struct {
     FieldNoteSlot slots[FIELD_SLOTS];
 } FieldNoteHabitat;
 
-enum { NOTE_OPEN, NOTE_BOX, NOTE_WALK, NOTE_CALL, NOTE_PC };
+enum { NOTE_OPEN, NOTE_BOX, NOTE_WALK, NOTE_CALL, NOTE_PC, NOTE_FLY };
+enum { FLY_OFF, FLY_BLOCKED, FLY_READY };
 enum { PC_MOVE, PC_ITEMS, PC_DEPOSIT, PC_WITHDRAW, PC_MODES };
 enum { PC_OFF, PC_BLOCKED, PC_READY };
 static inline int FieldNotes_CanLaunchPC(unsigned mode, unsigned access, unsigned generation, unsigned zone,
@@ -121,8 +122,23 @@ typedef struct {
     FieldNoteMon party[6];
     uint16_t items[FIELD_SUPPLIES];
     FieldNoteHabitat habitats[FIELD_HABITATS];
-    unsigned pcAccess;
+    unsigned flyAccess, flyMask, pcAccess;
 } FieldNotes;
+
+/* Prefer the highlighted member, then the first eligible party row.
+ * The request carries the actual party slot even if a row was skipped. */
+static inline const FieldNoteMon *FieldNotes_Flyer(const FieldNotes *notes, unsigned selected) {
+    if (notes->flyAccess != FLY_READY || notes->partyCount > 6) return 0;
+    const FieldNoteMon *first = 0;
+    for (unsigned i = 0; i < notes->partyCount; ++i) {
+        const FieldNoteMon *mon = &notes->party[i];
+        if (!(notes->flyMask & (1u << i)) || mon->slot >= 6 || !mon->species || mon->species > 649 ||
+            mon->egg || !mon->hp) continue;
+        if (i == selected) return mon;
+        if (!first) first = mon;
+    }
+    return first;
+}
 
 /* Merge repeat slots of one form within a habitat. These are the
  * loaded base tables, before abilities, swarms, Repels and special rolls. */
@@ -170,6 +186,7 @@ static inline unsigned FieldNotes_List(const FieldNoteHabitat *habitat, int miss
 enum { FIELD_NOTES_CLOSED, FIELD_NOTES_REQUEST, FIELD_NOTES_SHOW };
 unsigned PbW2_FieldNotesState(void);
 int PbW2_FieldNotesRequest(FieldRequest *request);
+int PbW2_FieldNotesTakeFly(unsigned generation, unsigned zone, FieldRequest *request);
 int PbW2_FieldNotesTakePC(unsigned generation, unsigned zone, unsigned *mode);
 const uint8_t *PbW2_FieldSlotOdds(unsigned habitat);
 void PbW2_FieldNotesClose(void);

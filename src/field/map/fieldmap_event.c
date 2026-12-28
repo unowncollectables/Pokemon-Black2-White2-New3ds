@@ -12,6 +12,9 @@
 #include "field_notes.h"
 #include "mobile_pc.h"
 #include "app/box/box2.h"
+#include "app/pokelist/pokelist.h"
+#include "app/townmap/townmap.h"
+#include "field/event/hidden_event.h"
 #include "field/map/field_controller.h"
 #include "field/player/player_state.h"
 #include "gfl/heap.h"
@@ -254,10 +257,8 @@ static const SpecialTileScript SPECIAL_TILE_SCRIPTS[] = {
 };
 
 #ifdef PBW2_N3DS
-/* A PC session can edit the live party. Keep it in ordinary outdoor
- * areas and out of scripted, linked, paired and mission play. */
-unsigned PbW2_MobilePCAccess(GameSystem *gsys, Field *field) {
-    if (PbW2_ConfigGetInt("mobile_pc", 0) != 1 || !PbW2_ConfigGetBool("field_notes", false)) return PC_OFF;
+/* Only ordinary outdoor field sessions may start a notebook shortcut. */
+static BOOL PbW2_FieldShortcutReady(GameSystem *gsys, Field *field) {
     GameData *data = GSYS_GetGameData(gsys);
     FieldSubscreen *screen = Field_GetSubscreen(field);
     GameCommSys *comm = GSYS_GetGameCommSystem(gsys);
@@ -268,15 +269,106 @@ unsigned PbW2_MobilePCAccess(GameSystem *gsys, Field *field) {
         !FieldSubscreen_IsReady(screen) || FieldSubscreen_GetScreenID(screen) != FLD_SUBSCREEN_ID_DEFAULT ||
         Field_GetResolvedControllerTypeID(field) != FIELDMAP_CTRL_TYPE_GRID ||
         FieldPlayer_GetExState(player) != FLD_PLAYER_EXSTATE_NONE || GameData_CheckPairFlag(data) ||
-        GameData_IsFunfestMission(data)) return PC_BLOCKED;
+        GameData_IsFunfestMission(data)) return FALSE;
     unsigned communication = GameCommSys_BootCheck(comm);
-    if (communication != GAME_COMM_NO_NULL && communication != GAME_COMM_NO_BEACON_SEARCH) return PC_BLOCKED;
+    if (communication != GAME_COMM_NO_NULL && communication != GAME_COMM_NO_BEACON_SEARCH) return FALSE;
     u16 zone = Field_GetPlayerStateZoneID(field);
     if (!IsZoneNormal(zone) || !GetZoneFlagsEnableFlyFrom(zone) || GetZoneIsEntralinkAny(zone) ||
         IsZoneBlackTowerOrWhiteTreehollow(zone) || GetZoneIsPWTBattleStage(zone) || IsZone150Or151(zone))
-        return PC_BLOCKED;
+        return FALSE;
     PokeDexSave *dex = GameData_GetPokedex(data);
-    return dex && PokeDex_IsGiven(dex) ? PC_READY : PC_BLOCKED;
+    return dex && PokeDex_IsGiven(dex);
+}
+
+unsigned PbW2_MobilePCAccess(GameSystem *gsys, Field *field) {
+    if (PbW2_ConfigGetInt("mobile_pc", 0) != 1 || !PbW2_ConfigGetBool("field_notes", false)) return PC_OFF;
+    return PbW2_FieldShortcutReady(gsys, field) ? PC_READY : PC_BLOCKED;
+}
+
+static BOOL PbW2_CanFly(Field *field, PlayerActionPossibilities *action) {
+    CalcPlayerActionPossibilities(field, action);
+    return CheckAllowHMEvent(HM_EVENT_FLY, action) == POKELIST_HM_CHECK_ALLOWED;
+}
+
+unsigned PbW2_FieldFlyAccess(GameSystem *gsys, Field *field) {
+    if (PbW2_ConfigGetInt("tap_fly", 0) != 1 || !PbW2_ConfigGetBool("field_notes", false)) return FLY_OFF;
+    PlayerActionPossibilities action;
+    return PbW2_FieldShortcutReady(gsys, field) && PbW2_CanFly(field, &action) ? FLY_READY : FLY_BLOCKED;
+}
+
+typedef struct {
+    GameSystem *gsys;
+    TownMapParam map;
+    FieldRequest flyer;
+    u16 origin;
+} PbW2FlyWork;
+
+/* Never retain a party or field pointer across the Town Map subprocess. */
+static BOOL PbW2_CheckFlyer(GameData *data, const FieldRequest *request) {
+    PokeParty *party = GameData_GetParty(data);
+    if (!party || request->index >= 6 || request->index >= (unsigned)PokeParty_GetPkmCount(party)) return FALSE;
+    const PartyPkm *source = PokeParty_GetPkm(party, request->index);
+    if (!source) return FALSE;
+    PartyPkm copy = *source;
+    PokeParty_DecryptPkm(&copy);
+    if (PokeParty_GetParam(&copy, PKM_PARAM_EGG_OR_BAD_EGG, NULL) ||
+        !PokeParty_GetParam(&copy, PKM_PARAM_HP, NULL) ||
+        PokeParty_GetParam(&copy, PKM_PARAM_PID, NULL) != request->pid ||
+        PokeParty_GetParam(&copy, PKM_PARAM_SPECIES, NULL) != request->species) return FALSE;
+    for (unsigned i = 0; i < 4; i++)
+        if (PokeParty_GetParam(&copy, PKM_PARAM_MOVE1 + i, NULL) == MOVE_FLY) return TRUE;
+    return FALSE;
+}
+
+static GameEventReturnCode PbW2_FlyCallback(GameEvent *event, u32 *state, void *data) {
+    PbW2FlyWork *work = data;
+    Field *field = GSYS_GetField(work->gsys);
+    if (!field || Field_GetPlayerStateZoneID(field) != work->origin) return GAMEEVENT_DONE;
+    if (*state == 0) {
+        GameEvent *map = EventFieldSubprocessTransition_Create(work->gsys, field, OVERLAY_TOWNMAP,
+                                                              &TOWNMAP_PROC_FUNCTIONS, &work->map);
+        if (!map) return GAMEEVENT_DONE;
+        ++*state;
+        GameEvent_ChainNext(event, map);
+        return GAMEEVENT_CONTINUE;
+    }
+
+    /* Only the native, arrival-flag-aware picker supplies the destination.
+     * Its field was torn down and recreated, so resolve the HM again. */
+    if (*state != 1 || work->map.result != TOWNMAP_RESULT_FLY || work->map.zoneId >= ZONE_MAX)
+        return GAMEEVENT_DONE;
+    GameData *game = GSYS_GetGameData(work->gsys);
+    PlayerActionPossibilities action;
+    if (!game || GSYS_IsNetErrorPending(work->gsys) || GameData_IsFunfestMission(game) ||
+        !PbW2_CheckFlyer(game, &work->flyer) || !PbW2_CanFly(field, &action)) return GAMEEVENT_DONE;
+    HiddenEventArgs args;
+    HiddenEventArgs_Set(&args, work->flyer.index, HM_EVENT_FLY, work->map.zoneId);
+    GameEvent *next = CreateHMEvent(HM_EVENT_FLY, &args, &action);
+    if (!next) return GAMEEVENT_DONE;
+    /* Same Fly use record as FieldAppCall_GetTownMapResult. */
+    RecordAddOne(GameData_GetRecords(game), 0x2a);
+    GameEvent_Replace(event, next);
+    return GAMEEVENT_CONTINUE;
+}
+
+static GameEvent *PbW2_OpenFlyMap(FieldInteractWk *wk, const FieldRequest *request) {
+    if (PbW2_FieldFlyAccess(wk->gsys, wk->field) != FLY_READY || !PbW2_CheckFlyer(wk->gameData, request))
+        return NULL;
+    ZoneSpawnInfo *escape = GameData_GetEscapeRopeZone(wk->gameData);
+    if (!escape) return NULL;
+    GameEvent *event = GameEvent_Create(wk->gsys, NULL, PbW2_FlyCallback, sizeof(PbW2FlyWork));
+    if (!event) return NULL;
+    PbW2FlyWork *work = GameEvent_GetData(event);
+    *work = (PbW2FlyWork){0};
+    work->gsys = wk->gsys;
+    work->origin = wk->zoneId;
+    work->flyer = *request;
+    work->map.gsys = wk->gsys;
+    work->map.mode = TOWNMAP_MODE_FLY;
+    work->map.result = TOWNMAP_RESULT_RETURN;
+    work->map.zoneId = wk->zoneId;
+    work->map.escapeZoneId = escape->zoneId;
+    return event;
 }
 
 static GameEvent *PbW2_CreateMobilePC(FieldInteractWk *wk, unsigned choice) {
@@ -314,16 +406,18 @@ static GameEvent *PbW2_CreateMobilePC(FieldInteractWk *wk, unsigned choice) {
     return event;
 }
 
-static GameEvent *PbW2_TryMobilePC(FieldInteractWk *wk) {
+static GameEvent *PbW2_TryFieldShortcut(FieldInteractWk *wk) {
+    if (PbW2_FieldNotesState() != FIELD_NOTES_REQUEST) return NULL;
     unsigned choice;
+    FieldRequest request;
     const PbW2FollowerFeed *feed = &g_PbW2FollowerFeed;
-    if (PbW2_FieldNotesState() != FIELD_NOTES_REQUEST ||
-        !PbW2_FieldNotesTakePC(feed->mapGeneration, wk->zoneId, &choice)) return NULL;
-    if (choice >= PC_MODES || !feed->valid || feed->scriptOwnsField || !wk->idle || !wk->canAct ||
-        wk->walking || wk->stepped || wk->stepStarted || wk->turning || wk->dirHeld || wk->reserveScript ||
-        wk->observeStatus != PLAYER_OBSERVE_NONE || PbW2_MobilePCAccess(wk->gsys, wk->field) != PC_READY)
-        return NULL;
-
+    BOOL pc = PbW2_FieldNotesTakePC(feed->mapGeneration, wk->zoneId, &choice);
+    if (!pc && !PbW2_FieldNotesTakeFly(feed->mapGeneration, wk->zoneId, &request)) return NULL;
+    if (!feed->valid || feed->scriptOwnsField || !wk->idle || !wk->canAct || wk->walking ||
+        wk->stepped || wk->stepStarted || wk->turning || wk->dirHeld || wk->reserveScript ||
+        wk->observeStatus != PLAYER_OBSERVE_NONE) return NULL;
+    if (!pc) return PbW2_OpenFlyMap(wk, &request);
+    if (PbW2_MobilePCAccess(wk->gsys, wk->field) != PC_READY) return NULL;
     return PbW2_CreateMobilePC(wk, choice);
 }
 #endif
@@ -520,7 +614,7 @@ static GameEvent *FieldEventProvider_Grid_CheckForEvent(GameSystem *gsys, Field 
     }
 #ifdef PBW2_N3DS
     /* All native events above have priority over the shortcut. */
-    event = PbW2_TryMobilePC(&wk);
+    event = PbW2_TryFieldShortcut(&wk);
     if (event) *menuOpened = TRUE;
     return event;
 #else

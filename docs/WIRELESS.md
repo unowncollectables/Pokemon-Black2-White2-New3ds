@@ -37,16 +37,16 @@ not change while a stage is off.
 | Wi-Fi Club, Random Matchup (online battle and trade with a person) | community server | Maybe; GameSpy peer-to-peer and NAT negotiation are the hardest part | W6 |
 | Anything local with a real DS or cart (local Mystery Gift, Entralink with a DS, trade with a cart in the same room) | | No: the 3DS cannot speak the DS's local wireless protocol | — |
 | C-Gear infrared | | No: the DS cart's IR is not the 3DS's IR | — |
-| Game Sync / Dream World, voice chat, Download Play | | No (servers gone, no mic path, no DS radio) | — |
+| Game Sync / Dream World | [Dream World Reawakened](https://pkmnclassic-gl.net/) | Candidate for testing after online transport. Currently unavailable in this port. | W4b |
+| Voice chat, Download Play | | No (no mic path, no DS radio) | — |
 
-Online play with real carts works the other way round: the cart and the
-port meet on the same community server.
+For online play with real carts, both clients would need to reach the same compatible community server.
 
 ## Stages
 
-### W1. Online check (this pull request)
+### W1. Online check
 
-Setting `net_check` (SYSTEM > "Online check (test)", default OFF, takes
+Setting `net_check` (SYSTEM > "Online check (test)", default ON, takes
 effect at next launch). When on, one low-priority worker runs once at
 launch and writes a `[NET] online check:` block to log.txt:
 
@@ -123,6 +123,27 @@ Deposit, search, trade and receive. GTS writes the save on every step
 save, one Pokemon you can lose, with a backup made first. Before the
 first deposit, check which community server runs Gen 5 GTS and read its
 rules.
+
+### W4b. Game Sync and Dream World Reawakened
+
+The December 2026 [Global Link revival](https://pkmnclassic-gl.net/) makes
+Game Sync worth testing. Its [Poké Classic Network](https://pkmnclassic.net/)
+DNS matches the default in `n3ds/source/net_check.c`. The startup check
+does not establish a session for the game's network stack. A successful
+check alone does not demonstrate Game Sync compatibility.
+
+The original login, upload, wake and download code is in `src/wifi/gsync/`.
+The upload path sends 0x80000 bytes of save data. Keep online sync disabled
+by default. Before any test with a server, explain the transfer and obtain
+consent. Use a dedicated test save and keep a backup. Never log save bytes,
+identifiers or session credentials.
+
+1. Complete W2 and verify normal sign-in and cancellation before any tuck-in.
+2. Confirm that the server recognizes a Game Sync ID with a test account.
+3. Test one tuck-in, website registration, wake and receipt of an item or
+   Pokémon. Verify the result in the Entralink and after a normal reload.
+4. Check interrupted uploads and wake requests for clean recovery. Avoid
+   automatic retries that could duplicate transfers.
 
 ### W5. Local wireless between two 3DS (Union Room, C-Gear trade and battle)
 
