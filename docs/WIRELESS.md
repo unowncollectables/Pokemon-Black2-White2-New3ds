@@ -3,9 +3,8 @@
 Written 2026-12-02. Goal: Union Room, trades, GTS and Mystery Gift, at the
 SoulSilver port's level (`unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds`,
 `docs/WIRELESS.md`: local trade between two 3DS consoles, online GTS and
-Mystery Gift via WFC, all on hardware). 3DS only. Every stage is its own
-pull request behind its own setting, OFF by default, so offline play does
-not change while a stage is off.
+Mystery Gift via WFC, all on hardware). 3DS only. New online gameplay stages default
+to OFF. The existing W1 startup check and W1b radio stand-in default to ON.
 
 ## Where Black 2 stands
 
@@ -64,8 +63,14 @@ launch and writes a `[NET] online check:` block to log.txt:
 It then closes everything and frees its memory. It never touches the save
 or any game code. Off starts no thread, opens no service, takes no memory.
 
-New code: `n3ds/source/net_soc.c` (the raw soc:U layer W2 builds on) and
-`n3ds/source/net_check.c`.
+The check uses `NetSoc_ResolveWfc` in `n3ds/source/net_soc.c`. A connected
+UDP socket limits replies to the configured server on port 53. The parser
+in `net_dns.h` checks the transaction, question and answer names. It accepts
+up to eight aliases in one response, with no extra requests. The worker
+logs -13 for invalid replies, -14 for no matching address, -15 for no
+answers, -16 for timeout, -17 for receive failure, -18 for a server error
+and -19 for a truncated reply. Run `n3ds/tests/net_dns.c` offline to check
+packet handling.
 
 ### W1b. C-Gear radio stand-in (done)
 
@@ -82,7 +87,7 @@ W5 replaces the stand-in with 3DS local wireless and keeps it as the
 
 ### W2. Online transport
 
-Setting `wifi_online` (default OFF). Goal: the game's own "connect to
+Planned setting `wifi_online` (default OFF). Goal: the game's own "connect to
 Nintendo WFC" reaches the server and logs in.
 
 - **Sockets:** replace CPS's packet engine (its TCP/IP, ARP, DHCP and DNS
@@ -99,8 +104,9 @@ Nintendo WFC" reaches the server and logs in.
 - **WFC settings:** DWC checks the DS's stored connection settings
   (NVRAM, `NCFG`). The host answers with one fabricated "connection 1"
   that says "use the 3DS's network". Nothing is written to the 3DS.
-- **DNS redirect:** WFC host names resolve through `wifi_dns` (W1's
-  query), everything else through the console's DNS.
+- **DNS redirect:** The W1 worker now has a shared resolver for
+  `*.nintendowifi.net`. Other hosts and `wifi_dns=off` use console DNS.
+  Connecting the game's DNS calls to the worker is still pending.
 - **Threads:** `OS_SendMessage` / `OS_ReceiveMessage` need a thread-safe
   pass now that the network workers are real threads
   (`docs/wifi-stage1.md`).
