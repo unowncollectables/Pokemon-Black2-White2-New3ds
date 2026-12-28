@@ -61,6 +61,30 @@ int PbW2_FieldNotesTakePC(unsigned generation, unsigned zone, unsigned *mode) {
     return ok;
 }
 
+int PbW2_FieldNotesTakeFly(unsigned generation, unsigned zone, FieldRequest *request) {
+    int ok = 0;
+    LightLock_Lock(&s_notesLock);
+    unsigned pending = FIELD_NOTES_REQUEST;
+    if (s_request.action == NOTE_FLY &&
+        __atomic_compare_exchange_n(&s_fieldState, &pending, FIELD_NOTES_CLOSED, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        if (svcGetSystemTick() - s_fieldTick <= SYSCLOCK_ARM11 / 4 &&
+            s_fieldCopy.zone == zone && s_fieldCopy.generation == generation &&
+            s_fieldCopy.flyAccess == FLY_READY && s_fieldCopy.partyCount <= 6) {
+            for (unsigned i = 0; i < s_fieldCopy.partyCount; ++i) {
+                if ((s_fieldCopy.flyMask & (1u << i)) &&
+                    FieldNotes_Matches(&s_request, &s_fieldCopy.party[i], generation)) {
+                    *request = s_request;
+                    ok = 1;
+                    break;
+                }
+            }
+        }
+    }
+    LightLock_Unlock(&s_notesLock);
+    return ok;
+}
+
 /* Send only a slot identity and a map generation to the game thread.
  * A late reply must not replace the snapshot from a newer ZL press. */
 static void field_request(unsigned action, unsigned index, const FieldNoteMon *mon) {
@@ -176,6 +200,10 @@ static int field_input(uint32_t down, uint32_t held) {
     } else if (s_fieldTab <= NOTES_MOVES) {
         if (vertical) s_member = FieldNotes_Cycle(s_member, vertical, s_fieldView.partyCount);
         if (down & KEY_A) s_fieldTab = (s_fieldTab + 1) % (NOTES_MOVES + 1);
+        else if (s_fieldTab == NOTES_PARTY && (down & KEY_X)) {
+            const FieldNoteMon *flyer = FieldNotes_Flyer(&s_fieldView, s_member);
+            if (flyer) field_request(NOTE_FLY, flyer->slot, flyer);
+        }
     } else if (s_fieldTab == NOTES_BAG) {
         if (down & KEY_A) {
             s_pocket = (s_pocket + 1) % (NOTE_POCKETS + 1);
@@ -540,7 +568,7 @@ static void draw_field_notes(void) {
     static const char *const pockets[] = {"Supplies", "Items", "Medicine", "TMs / HMs", "Berries", "Key items"};
     static const char *const stats[] = {"HP", "Attack", "Defense", "Speed", "Sp. Atk", "Sp. Def"};
     const FieldNotes *f = &s_fieldView;
-    char line[48];
+    char line[48], flyHint[46];
     if (!s_fieldReady || PbW2_FieldNotesState() != FIELD_NOTES_SHOW) return;
     const u16 ink = 0xffff, muted = 0x9e37, accent = 0x7ff5, gold = 0xff4b;
     for (int eye = 0; eye < 2; ++eye) {
@@ -560,6 +588,12 @@ static void draw_field_notes(void) {
             draw_text(fb, 240, 23, 88, "No party members", muted);
         } else if (s_fieldTab == NOTES_PARTY) {
             hint = "< > Page   Up/Down Select   A Stats   B Exit";
+            const FieldNoteMon *flyer = FieldNotes_Flyer(f, s_member);
+            if (flyer) {
+                snprintf(flyHint, sizeof flyHint, "< > Page  A Stats  X Fly %-10.10s B Exit", flyer->name);
+                hint = flyHint;
+            } else if (f->flyAccess == FLY_BLOCKED) hint = "< > Page  A Stats   Can't fly here   B Exit";
+            else if (f->flyAccess == FLY_READY) hint = "< > Page  A Stats   Need a flyer    B Exit";
             for (unsigned i = 0; i < f->partyCount; ++i) {
                 const FieldNoteMon *m = &f->party[i];
                 unsigned y = 78 + i * 20;

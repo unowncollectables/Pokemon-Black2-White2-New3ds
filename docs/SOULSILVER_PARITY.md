@@ -48,7 +48,7 @@ groups appear. Use the same save, display settings and route for comparisons.
    Yield touch and buttons to native screens, cutscenes and wireless flows.
 5. Expand follower interactions, visible encounters, residents and weather using Unova rules.
    Verify encounters match their field previews, including forms, shinies and season changes.
-6. Verify Mobile PC on hardware and connect Tap to Fly to the game's eligibility checks and transitions.
+6. Verify Mobile PC and Tap to Fly on hardware, including cancellation and returning to the field.
    No automatic saves, resets or relaunches.
 7. Verify Mystery Gift, GTS, local trades and battles separately with Gen 5 protocols.
    Test local exchanges on two New 3DS systems before claiming support.
@@ -152,7 +152,7 @@ the snapshot. The game continues running while the notes are open.
 
 | Page | Controls and contents |
 | --- | --- |
-| Party | Up/Down selects a party member. See level, HP and egg cycles. A opens Training. |
+| Party | Up/Down selects a party member. See level, HP and egg cycles. A opens Training. With Tap to Fly enabled, X opens the native Fly map when eligible. |
 | Training | Compare current stats, IVs, EVs, remaining EV budget, nature and friendship. A opens Moves. |
 | Moves | Check the ability, held item, moves and remaining PP. A returns to Party. Up/Down works on all three party pages. |
 | Bag | Start with 18 supplies. A cycles through all five pockets. Up/Down pages by six stacks. Y skips five pages or returns to the start. |
@@ -172,6 +172,24 @@ the chosen slot changes identity, faints or becomes ineligible. It leaves
 party order and the saved follower setting alone. Eggs hide stats and moves.
 Unsupported nickname glyphs display as ?. English labels come from the
 project's existing constant lists, with shortened names where needed.
+
+### Tap to Fly
+
+Enable **PLAY > Field notes (ZL)** and **Tap to Fly**. Leave ZL/ZR remapping
+off. Stand still on foot outdoors after getting the Pokédex. Press ZL, then
+X on Party. The footer names the highlighted Pokémon if it can fly, otherwise
+the first conscious non-egg party member that knows Fly.
+
+Pick a destination on the normal Town Map by touch or with the controls.
+Only places the game marks as visited and flyable are available. Closing
+the map returns to the field. The game checks the HM and party again on
+return before starting the normal takeoff and landing event. The shortcut
+shares the field restrictions of Mobile PC and can be used independently.
+
+On hardware verify cancelling, tapping a visited town, using buttons, trying
+an unvisited town and crossing into a different area with the notebook open.
+The ARM fixtures exercise permissions, stale requests and the map result
+with simulated data. They do not measure the physical transition.
 
 ### Mobile PC
 

@@ -57,6 +57,7 @@
 #include "upd_prof.h"
 #include "constants/directions.h"
 #include "constants/pokemon.h"
+#include "constants/moves.h"
 #include "pbw2_field_wild.h"
 #include "field_notes.h"
 #include "mobile_pc.h"
@@ -783,7 +784,7 @@ static void pbw2_field_notes(Field *field) {
         return;
     }
     /* Only the grid event provider may start a native application. */
-    if (request.action == NOTE_PC) return;
+    if (request.action == NOTE_PC || request.action == NOTE_FLY) return;
     static FieldNotes notes;
     /* Browsing a different tray never needs a party, bag or Dex scan. */
     if (request.action == NOTE_BOX && notes.generation == feed->mapGeneration) {
@@ -796,6 +797,7 @@ static void pbw2_field_notes(Field *field) {
     memset(&notes, 0, sizeof notes);
     notes.ticket = request.ticket;
     notes.generation = feed->mapGeneration;
+    notes.flyAccess = PbW2_FieldFlyAccess(field->gameSystem, field);
     notes.pcAccess = PbW2_MobilePCAccess(field->gameSystem, field);
     pbw2_box_notes(&notes, field->gameData, &request);
     notes.x = feed->gridX;
@@ -874,6 +876,7 @@ static void pbw2_field_notes(Field *field) {
         for (unsigned j = 0; j < 4; ++j) {
             slot->moves[j] = PokeParty_GetParam(&copy, PKM_PARAM_MOVE1 + j, NULL);
             slot->pp[j] = PokeParty_GetParam(&copy, PKM_PARAM_MOVE1_PP + j, NULL);
+            if (slot->moves[j] == MOVE_FLY && slot->hp) notes.flyMask |= 1u << (notes.partyCount - 1);
         }
         u16 name[11] = {0};
         PokeParty_GetParam(&copy, PKM_PARAM_NICKNAME_RAW, name);

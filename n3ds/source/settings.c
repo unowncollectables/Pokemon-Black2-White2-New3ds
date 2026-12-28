@@ -255,6 +255,8 @@ static const RowDef s_playRows[] = {
      * presses, never presses of their own; both default OFF. */
     { "Field notes (ZL)", "field_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
       "Press ZL in the field to check party HP, supplies, local encounters and day care. Leave ZL / ZR buttons off. Touch returns to the C-Gear." },
+    { "Tap to Fly", "tap_fly", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
+      "With Field notes on, press ZL then X to pick a destination on the Town Map. Stand still outdoors with a healthy Pokemon that knows Fly." },
     { "Mobile PC", "mobile_pc", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
       "In Field notes, open PC Boxes and press START. Stand still outdoors on foot. Changes stay in your game until you save normally." },
     { "ZL / ZR buttons", "zlzr_mode", kZlzrLabels, 3, ROW_VALUE, ROW_SPECIAL_NONE, "Let ZL and ZR work as L and R, or as B (hold to run) and Y (registered item)." },

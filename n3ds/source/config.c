@@ -95,6 +95,7 @@ static const struct {
     { "catch_overlay", 1 },
     { "field_notes", 0 },
     { "mobile_pc", 0 },
+    { "tap_fly", 0 },
     { "battle_notes", 0 },
     { "damage_notes", 0 },
     { "net_check", 1 },

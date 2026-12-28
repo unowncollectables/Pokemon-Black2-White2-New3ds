@@ -82,5 +82,25 @@ int main(void) {
     assert(!FieldNotes_CanLaunchPC(PC_MOVE, PC_BLOCKED, 1, 446, 1, 446));
     assert(!FieldNotes_CanLaunchPC(PC_MOVE, PC_READY, 1, 446, 2, 446));
     assert(!FieldNotes_CanLaunchPC(PC_MOVE, PC_READY, 1, 446, 1, 444));
+    notes.partyCount = 2;
+    notes.party[0] = (FieldNoteMon){.slot = 0, .species = 519, .hp = 1};
+    notes.party[1] = (FieldNoteMon){.slot = 3, .species = 520, .hp = 3};
+    notes.flyMask = 3;
+    assert(!FieldNotes_Flyer(&notes, 0));
+    notes.flyAccess = FLY_BLOCKED;
+    assert(!FieldNotes_Flyer(&notes, 0));
+    notes.flyAccess = FLY_READY;
+    assert(FieldNotes_Flyer(&notes, 1)->slot == 3);
+    notes.party[1].egg = 1;
+    assert(FieldNotes_Flyer(&notes, 1)->slot == 0);
+    notes.party[0].hp = 0;
+    assert(!FieldNotes_Flyer(&notes, 0));
+    notes.party[1].egg = 0;
+    notes.flyMask = 1;
+    assert(!FieldNotes_Flyer(&notes, 1));
+    notes.flyMask = 2;
+    assert(FieldNotes_Flyer(&notes, 0)->slot == 3);
+    notes.partyCount = 7;
+    assert(!FieldNotes_Flyer(&notes, 0));
     return 0;
 }
