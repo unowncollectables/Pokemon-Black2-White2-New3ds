@@ -2322,7 +2322,7 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
             shaderMid = plan_mid_shader(wBuffer);
             accepted += shaderMid;
             if (++attempted == 240) {
-                Log_Line("PERF", "GPU halfway: %u/%u frames reused vertex data, %u CPU walks",
+                Log_Line("PERF", "GPU halfway: %u/%u frames reused vertex data, %u shader plans rejected",
                          accepted, attempted, attempted - accepted);
                 attempted = accepted = 0;
             }
@@ -2330,6 +2330,11 @@ static bool render_eye_with_pica(int eye, u16 *target, const PicaTextureKey *tex
                 PbW2_Fps60MidEnd(true);
                 mid = false;
             }
+        }
+        /* A late frame has no budget for a second CPU vertex walk. */
+        if (mid && PbW2_Fps60ShaderOnly()) {
+            PbW2_Fps60ShaderDeclined();
+            mid = false;
         }
     }
     u32 clear = s_fog.gpu ? fogged_clear(s_clearColor) : s_clearColor;
@@ -2689,9 +2694,9 @@ static bool render_with_pica(u32 swapFlags, bool afterVBlank) {
     /* 60 fps field and battles (fps60.c): a new field or battle frame
      * that the GPU compositor can carry gets an in-between picture
      * before it, when its scene's setting is on. */
-    s_fps60Frame = PbW2_Fps60Prepare(s_nativeFrame && !s_frameStereoActive && !s_frameCapture &&
-                                         __atomic_load_n(&s_publishedGc, __ATOMIC_RELAXED),
-                                     s_frameScene, s_width);
+    bool canCompose = s_nativeFrame && !s_frameStereoActive && !s_frameCapture &&
+                      __atomic_load_n(&s_publishedGc, __ATOMIC_RELAXED);
+    s_fps60Frame = PbW2_Fps60PrepareGpu(canCompose, s_frameScene, s_width, PbW2_PicaMidShader());
 
     bool wBuffer = (swapFlags & (GX_BUFFERMODE_W << 1)) != 0;
     /* The swap chose W after start_frame saw Z: fog by depth units the

@@ -298,11 +298,11 @@ static const RowDef s_audioRows[] = {
 };
 static const RowDef s_perfRows[] = {
     { "Frame pacing", "frame_pacing", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show each finished game frame exactly once, never a half-updated one. Smoother movement. Off presents on every LCD refresh, as before." },
-    { "60 fps battles (exp.)", "battle60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Battles run at the DS's full speed: the battle draws its 3D every second frame, like the field, so the rest keeps 60 a second. With the GPU compositor on DRAW a 3D picture halfway between fills the frames in between. Never touches the save." },
+    { "60 fps battles (exp.)", "battle60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Draw battle 3D every other game tick. For smoother motion in slower battles, enable Widescreen 3D and GPU halfway frames, set GPU compositor to DRAW and lower the 3D slider." },
 #ifdef PBW2_GPU_GEOMETRY
     { "GPU halfway frames (exp.)", "fps60_gpu", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
-      "Reuse 3D vertices for supported 60 fps field and battle frames. Falls back to CPU setup when needed." },
-    { "60 fps field (exp.)", "fps60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show a 3D picture halfway between each pair of field frames: smoother walking and camera. Needs the GPU compositor on DRAW. Rests by itself when the field runs slow." },
+      "Reuse vertices for field and battle frames. At slower speeds, skip the extra picture if the GPU cannot draw it." },
+    { "60 fps field (exp.)", "fps60", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Smooth walking and camera movement between field frames. Set GPU compositor to DRAW. Enable GPU halfway frames for steady movement at slower speeds." },
     { "GPU present (exp.)", "gpu_present", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Upscale the widescreen top picture on the GPU inside the game's own frame. Faster; the top screen shows a few frames late." },
 #endif
     { "Zone prefetch (exp.)", "zone_prefetch", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Learn each area's file reads and pre-stage the next area's blocks while the card is idle. Takes effect at next launch." },

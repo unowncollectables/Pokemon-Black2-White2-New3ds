@@ -278,6 +278,37 @@ int main(void) {
         if (first) { printf("FAIL first battle frame paired with the field\n"); ++fails; }
         if (prepared < 3) { printf("FAIL battle frames prepared %d of 6\n", prepared); ++fails; }
     }
+    /* Battle-only, including two/three-refresh mixes and recovery.
+     * A rejected GPU plan, changed viewport or disabled setting must
+     * break the streak and cannot fall back to CPU work at 50 ms. */
+    PbW2_Fps60Reset();
+    for (int f = 0; f < 150; ++f) {
+        if (f == 78) PbW2_Fps60SetBattle(0);
+        if (f == 80) PbW2_Fps60SetBattle(1);
+        if (f == 92) PbW2_Fps60Transition();
+        int scene = f == 106 ? 1 : 2;
+        double ms = f < 24 ? (f % 3 ? 50.0 : 33.33) : f < 40 ? 44.7 : f == 68 ? 66.67 : f >= 128 ? 33.33 : 50.0;
+        for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+        s_tick += (uint64_t)(ms * 268111.856);
+        bool ok = PbW2_Fps60PrepareGpu(f != 58, scene, f == 48 ? 256 : 320, f != 38);
+        bool extra = PbW2_Fps60ShaderOnly();
+        if ((f >= 16 && f < 38) || f == 46 || f == 56 || f == 66 || f == 76 ||
+            f == 90 || f == 104 || f == 116 || f == 126) {
+            if (!ok || !extra) { printf("FAIL missing battle pose %d\n", f); ++fails; }
+        }
+        if (f == 116) {
+            PbW2_Fps60ShaderDeclined();
+            if (PbW2_Fps60ShaderOnly()) ++fails;
+        }
+        if ((f == 38 || f == 39 || f == 48 || f == 49 || f == 58 || f == 59 ||
+             f == 68 || f == 69 || (f >= 78 && f <= 81) || f == 92 || f == 93 ||
+             f == 106 || f == 107 || f == 117) && ok) {
+            printf("FAIL unsafe battle pose %d\n", f);
+            ++fails;
+        }
+        if (f >= 136 && (!ok || extra)) ++fails;
+        PbW2_Fps60EndFrame(true, false);
+    }
     PbW2_Fps60SetBattle(0);
     any = 0;
     for (int f = 0; f < 4; ++f) {

@@ -2,7 +2,7 @@
 #pragma once
 #include <stdbool.h>
 
-/* One extra pose per moving field image. Accept a stable mix of two
+/* One extra pose per moving field or battle image. Accept a stable mix of two
  * and three refresh intervals, never a pause or an isolated late frame.
  * The ordinary two-refresh path remains independent. */
 typedef struct {

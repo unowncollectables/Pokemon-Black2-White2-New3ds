@@ -35,7 +35,7 @@ uint16_t PbW2_Fps60Run(const void *clipFx, uint32_t viewport, const int16_t xyz[
  * with the previous frame's and returns true when the in-between
  * picture is drawn. */
 bool PbW2_Fps60Prepare(bool gc, int scene, unsigned width);
-/* The adaptive field path requires the GPU matrix shader. If its
+/* Adaptive field and battle poses require the GPU matrix shader. If its
  * preflight fails, draw the real picture alone. */
 bool PbW2_Fps60PrepareGpu(bool gc, int scene, unsigned width, bool shader);
 bool PbW2_Fps60ShaderOnly(void);
