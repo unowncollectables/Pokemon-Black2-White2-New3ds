@@ -121,7 +121,8 @@ SHELL_SRC += source/game_thread.c source/follower.c source/follower_behaviour.c 
 	nitro/g3_intercept.c nitro/g3_gecom_host.c nitro/g3_raster.c nitro/g3_replay.c nitro/game_text.c nitro/wide_layout.c nitro/gc_atlas.c
 GAME_RSP := $(CURDIR)/../build/n3ds/$(shell echo $(GAME) | tr A-Z a-z)/game_objects.rsp
 # DS interrupt masking cannot protect a queue shared by libctru workers.
-GAME_WRAPPED := OS_SendMessage OS_JamMessage OS_ReadMessage OS_ReceiveMessage
+GAME_WRAPPED := OS_SendMessage OS_JamMessage OS_ReadMessage OS_ReceiveMessage \
+	OS_LockMutex OS_TryLockMutex OS_UnlockMutex OSi_UnlockAllMutex
 GAME_LDFLAGS := @$(GAME_RSP) $(foreach f,$(GAME_WRAPPED),-Wl,--wrap=$(f))
 # Setting audio_driver = ORIGINAL (nitro/snd_driver7.c). The NitroSDK ARM7
 # sound driver from pret/pokediamond's decompilation (nitro/snd7/src, see

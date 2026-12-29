@@ -102,3 +102,52 @@ BOOL __wrap_OS_ReadMessage(OSMessageQueue *q, OSMessage *msg, s32 flags) {
 BOOL __wrap_OS_ReceiveMessage(OSMessageQueue *q, OSMessage *msg, s32 flags) {
     return get(q, msg, flags, TRUE);
 }
+
+/* Each Wi-Fi worker now has a distinct OS_GetCurrentThread(). Keep the
+ * SDK's recursive owner, count and linked list accounting, but serialize
+ * try/unlock and use the same atomic wait as messages on contention. */
+extern BOOL __real_OS_TryLockMutex(OSMutex *mutex);
+extern void __real_OS_UnlockMutex(OSMutex *mutex);
+
+BOOL __wrap_OS_TryLockMutex(OSMutex *mutex) {
+    LightLock_Lock(&s_lock);
+    BOOL locked = __real_OS_TryLockMutex(mutex);
+    LightLock_Unlock(&s_lock);
+    return locked;
+}
+
+void __wrap_OS_LockMutex(OSMutex *mutex) {
+    LightLock_Lock(&s_lock);
+    while (!__real_OS_TryLockMutex(mutex)) {
+        OSThread *current = OS_GetCurrentThread();
+        current->mutex = mutex;
+        wait_on(&mutex->queue);
+        current->mutex = NULL;
+    }
+    LightLock_Unlock(&s_lock);
+}
+
+void __wrap_OS_UnlockMutex(OSMutex *mutex) {
+    LightLock_Lock(&s_lock);
+    __real_OS_UnlockMutex(mutex);
+    if (!mutex->thread)
+        wake_all(&mutex->queue);
+    LightLock_Unlock(&s_lock);
+}
+
+/* The DS scheduler's list-removal routine is a stub on the host. Drain
+ * the worker's list before its OSThread can be reused by another request. */
+void __wrap_OSi_UnlockAllMutex(OSThread *thread) {
+    LightLock_Lock(&s_lock);
+    OSMutex *mutex = thread->mutexQueue.head;
+    while (mutex) {
+        OSMutex *next = mutex->link.next;
+        mutex->thread = NULL;
+        mutex->count = 0;
+        mutex->link.prev = mutex->link.next = NULL;
+        wake_all(&mutex->queue);
+        mutex = next;
+    }
+    thread->mutexQueue.head = thread->mutexQueue.tail = NULL;
+    LightLock_Unlock(&s_lock);
+}

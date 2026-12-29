@@ -116,6 +116,15 @@ Nintendo WFC" reaches the server and logs in.
   With Unicorn and devkitARM installed, run
   `python n3ds/tests/message_queue.py <black2.elf> <white2.elf>` on
   unstripped game builds to exercise the command and reply paths offline.
+- **Worker ownership:** On 3DS each Nitro worker has its own current thread.
+  NHTTP checks the caller against that identity and CPS stores the active
+  socket on that thread. Mutex waits use the same lock as the message
+  queues, retain recursive ownership and release held mutexes at worker
+  exit. Both polling and joining release completed handles. New starts
+  also reclaim completed workers that were never polled or joined.
+  The offline test above covers these paths with simulated kernel calls.
+  Rebuild game objects after changing the Nitro OS header. The raw DS
+  radio, direct thread wakeups and a live WFC login remain unimplemented.
 - **Save:** the first successful login makes the game create its WFC user
   ID and write it into the save. That is the game's own code and the
   cart's format. **Back up black2.sav before the first online test.**
