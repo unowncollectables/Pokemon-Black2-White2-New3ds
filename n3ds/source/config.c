@@ -99,6 +99,7 @@ static const struct {
     { "battle_notes", 0 },
     { "damage_notes", 0 },
     { "net_check", 1 },
+    { "wfc_socket_test", 0 },
     { "cgear_radio", 1 },
     { "stereo_parallax", 1 },
     { "stereo_2d", 2 },

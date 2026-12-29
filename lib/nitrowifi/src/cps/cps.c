@@ -4,6 +4,9 @@
 #include "nitro/math.h"
 #include "nitro/mi.h"
 #include "nitro/os.h"
+#ifdef PBW2_N3DS
+#include "net_cps.h"
+#endif
 
 // NitroWiFi's CPS, the TCP/IP stack under the socket layer (SOCL) in overlay 11: ARP, IP with its fragments, ICMP's
 // echo, UDP, TCP, the DHCP client and DNS lookups. The ROM names neither the file nor its
@@ -1921,6 +1924,12 @@ void CPS_SocBind(u16 localPort, u16 remotePort, CPSInAddr remoteIp) {
         }
         soc->remote_port = soc->remote_port_bound = remotePort;
         soc->remote_ip = soc->remote_ip_bound = remoteIp;
+#ifdef PBW2_N3DS
+        if (NetCps_Attached(soc)) {
+            soc->local_port = localPort; // soc:U assigns the ephemeral port
+            return;
+        }
+#endif
         if (localPort == 0) {
             soc->local_port = CPS_SocGetEport();
         } else {
@@ -1948,6 +1957,10 @@ void CPS_SocUse(void) {
 // CPS_SocRelease
 void CPS_SocRelease(void) {
     CPSSoc *soc = CPS_CURRENT_SOC();
+#ifdef PBW2_N3DS
+    if (NetCps_Attached(soc))
+        NetCps_Close(soc);
+#endif
 
     if (soc != NULL) {
         soc->thread = NULL;
@@ -1970,6 +1983,10 @@ void CPS_SetUdpCallback(BOOL (*callback)(u8 *data, u32 len, CPSSoc *soc)) {
 
 // CPSi_TcpConnectRaw: sends the SYN up to three times, returning 0 once connected
 u32 CPSi_TcpConnectRaw(CPSSoc *soc) {
+#ifdef PBW2_N3DS
+    if (NetCps_Attached(soc))
+        return NetCps_Connect(soc);
+#endif
     u32 seqno = get_seqno();
     u32 i;
 
@@ -2011,6 +2028,12 @@ u32 CPS_TcpConnect(void) {
 
 // CPSi_TcpShutdownRaw
 static void CPSi_TcpShutdownRaw(CPSSoc *soc) {
+#ifdef PBW2_N3DS
+    if (NetCps_Attached(soc)) {
+        NetCps_Close(soc);
+        return;
+    }
+#endif
     u32 enabled;
 
     OS_YieldThread();
@@ -2052,6 +2075,12 @@ void CPS_TcpClose(void) {
     if (soc->ssl) {
         CPSi_SslClose(soc);
     }
+#ifdef PBW2_N3DS
+    if (NetCps_Attached(soc)) {
+        NetCps_Close(soc);
+        return;
+    }
+#endif
     start = CPSi_GetTick();
     while (sLinkIsOn() && soc->state != CPS_STT_CLOSED && (int)(CPSi_GetTick() - start) < 39) {
         yield_thread();
@@ -2076,6 +2105,10 @@ static u8 *udp_read_raw(u32 *len, CPSSoc *soc) {
 
 // CPSi_TcpReadRaw
 u8 *CPSi_TcpReadRaw(u32 *len, CPSSoc *soc) {
+#ifdef PBW2_N3DS
+    if (NetCps_Attached(soc))
+        return NetCps_Read(soc, len);
+#endif
     if (soc->state == CPS_STT_ESTABLISHED) {
         tcp_send_ack(soc, CPS_ACK_PENDING);
     }
@@ -2115,6 +2148,12 @@ u8 *CPS_SocRead(u32 *len) {
 
 // CPSi_SocConsumeRaw: drops data from the front of the receive buffer, moving the runs after it along
 void CPSi_SocConsumeRaw(u32 len, CPSSoc *soc) {
+#ifdef PBW2_N3DS
+    if (NetCps_Attached(soc)) {
+        NetCps_Consume(soc, len);
+        return;
+    }
+#endif
     u32 enabled = OS_DisableInterrupts();
     u32 received = soc->rcvbuf_len;
     BOOL wasFull = FALSE;
@@ -2226,6 +2265,10 @@ static u32 tcp_write_do2(u8 *data, u32 len, u8 *data2, u32 len2, CPSSoc *soc, BO
 
 // CPSi_TcpWrite2Raw: sends both pieces of data and waits for their ACKs, returning how much of it was acknowledged
 u32 CPSi_TcpWrite2Raw(u8 *data, u32 len, u8 *data2, u32 len2, CPSSoc *soc) {
+#ifdef PBW2_N3DS
+    if (NetCps_Attached(soc))
+        return NetCps_Write(soc, data, len, data2, len2);
+#endif
     u32 total = 0;
     BOOL probe;
     u32 base;
@@ -2312,6 +2355,10 @@ static u32 CPSi_SocWrite2(u8 *data, u32 len, u8 *data2, u32 len2) {
         } else {
             sent = CPSi_TcpWrite2Raw(data, len, data2, len2, soc);
         }
+#ifdef PBW2_N3DS
+        if (NetCps_Attached(soc))
+            return sent; // The native send result is independent of the DS radio.
+#endif
         if (!sSendFailed) {
             return sent;
         }
@@ -2346,6 +2393,10 @@ u32 CPS_SocWrite(u8 *data, u32 len) {
 // CPS_SocGetLength
 s32 CPS_SocGetLength(void) {
     CPSSoc *soc = CPS_CURRENT_SOC();
+#ifdef PBW2_N3DS
+    if (NetCps_Attached(soc))
+        return NetCps_Length(soc);
+#endif
 
     if (soc != NULL) {
         if (soc->state == CPS_STT_ESTABLISHED) {
@@ -2995,6 +3046,10 @@ static s32 resolve_sub(u8 *name, CPSInAddr server, u16 id) {
 
 // CPS_Resolve: the address of a name, or of a dotted address, or 0
 CPSInAddr CPS_Resolve(const char *name) {
+#ifdef PBW2_N3DS
+    if (OS_GetCurrentThread() && NetCps_Attached(CPS_CURRENT_SOC()))
+        return NetCps_Resolve(name);
+#endif
     s32 result = 0;
     u16 id[2];
     u8 usable[2];

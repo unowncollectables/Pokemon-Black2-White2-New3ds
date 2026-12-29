@@ -5,6 +5,7 @@
  * n3ds/THIRD_PARTY.md). */
 #include "net_soc.h"
 #include "net_dns.h"
+#include "workers.h"
 #include <3ds.h>
 #include <malloc.h>
 #include <stdio.h>
@@ -178,7 +179,7 @@ int NetSoc_Poll(int sock, int events, int timeoutMs) {
     return ret == 0 ? 0 : fd.revents;
 }
 
-static int soc_connect_start(int sock, u32 ipBe, u16 port, bool datagram) {
+static int soc_connect_start(int sock, u32 ipBe, u16 port) {
     if (!s_soc)
         return -1;
     int ret = NetSoc_SetNonBlocking(sock, true);
@@ -198,23 +199,28 @@ static int soc_connect_start(int sock, u32 ipBe, u16 port, bool datagram) {
         return (int)ipc;
     if ((int)cmdbuf[1] != 0)
         return (int)cmdbuf[1];
-    /* A connected UDP socket only accepts packets from the chosen
-     * server and port. Unlike TCP it must complete immediately. */
-    return datagram ? (int)cmdbuf[2] : 0;
+    return (int)cmdbuf[2];
+}
+
+int NetSoc_ConnectStart(int sock, u32 ipBe, u16 port) {
+    /* soc:U index 26 maps to EINPROGRESS in libctru's soc_common.
+     * An immediate refusal must not be turned into a successful poll. */
+    int result = soc_connect_start(sock, ipBe, port);
+    if (result == -26)
+        return 1;
+    return result > 0 ? -1 : result;
 }
 
 int NetSoc_Connect(int sock, u32 ipBe, u16 port, int timeoutMs) {
-    int ret = soc_connect_start(sock, ipBe, port, false);
-    if (ret < 0)
+    int ret = NetSoc_ConnectStart(sock, ipBe, port);
+    if (ret <= 0)
         return ret;
-    /* A non-blocking connect answers "in progress" (or 0 on an
-     * instant local connect); either way the poll decides. */
     int revents = NetSoc_Poll(sock, NETSOC_POLL_OUT, timeoutMs);
     if (revents < 0)
         return revents;
     if (revents == 0)
         return -2; /* timed out */
-    if (revents & (NETSOC_POLL_ERR | NETSOC_POLL_HUP | NETSOC_POLL_NVAL))
+    if (!(revents & NETSOC_POLL_OUT) || (revents & (NETSOC_POLL_ERR | NETSOC_POLL_HUP | NETSOC_POLL_NVAL)))
         return -3;
     return 0;
 }
@@ -255,6 +261,12 @@ int NetSoc_Recv(int sock, void *buf, size_t len, int timeoutMs) {
     int revents = NetSoc_Poll(sock, NETSOC_POLL_IN, timeoutMs);
     if (revents <= 0)
         return revents;
+    return NetSoc_RecvReady(sock, buf, len);
+}
+
+int NetSoc_RecvReady(int sock, void *buf, size_t len) {
+    if (!s_soc)
+        return -1;
     if (len >= SOC_SMALL_IO)
         len = SOC_SMALL_IO - 1;
     u8 addr[0x1C];
@@ -314,6 +326,10 @@ int NetSoc_Resolve(const char *name, u32 *ipBe) {
 }
 
 int NetSoc_ResolveWfc(u32 server, const char *name, u32 *ipBe) {
+    return NetSoc_ResolveWfcWorker(server, name, ipBe, NULL);
+}
+
+int NetSoc_ResolveWfcWorker(u32 server, const char *name, u32 *ipBe, Worker *worker) {
     if (!name || !*name || !ipBe)
         return DNS_BAD_NAME;
     if (!server || !dns_wfc_host(name))
@@ -327,9 +343,22 @@ int NetSoc_ResolveWfc(u32 server, const char *name, u32 *ipBe) {
     if (sock < 0)
         return DNS_SOCKET;
     int result = DNS_SEND;
-    if (soc_connect_start(sock, server, 53, true) == 0 && NetSoc_Send(sock, query, n) == n) {
+    if (soc_connect_start(sock, server, 53) == 0 && NetSoc_Send(sock, query, n) == n) {
         /* The extra byte distinguishes oversized packets from full replies. */
-        int got = NetSoc_Recv(sock, reply, sizeof reply, 3000);
+        int got = 0;
+        int slice = worker ? 100 : 3000;
+        for (int left = 3000; left > 0; left -= slice) {
+            if (worker && !Worker_Run(worker)) {
+                got = -1;
+                break;
+            }
+            int events = NetSoc_Poll(sock, NETSOC_POLL_IN, slice);
+            if (!events)
+                continue;
+            got = events > 0 && (events & NETSOC_POLL_IN)
+                      ? NetSoc_RecvReady(sock, reply, sizeof reply) : -1;
+            break;
+        }
         if (got <= 0) {
             result = got ? DNS_RECEIVE : DNS_TIMEOUT;
         } else {
