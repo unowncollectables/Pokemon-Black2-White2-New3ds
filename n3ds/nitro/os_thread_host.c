@@ -22,10 +22,25 @@ static PbW2QueueHost s_queue_hosts[PBW2_MAX_QUEUE_HOST];
 static OSThread s_main_thread;
 static int s_thread_ready;
 
+#ifdef PBW2_N3DS
+static OSThreadInfo s_launcher_info;
+#if defined(__3DS__)
+static __thread OSThreadInfo s_worker_info;
+#endif
+
+OSThreadInfo *PbW2_GetThreadInfo(void) {
+#if defined(__3DS__)
+    if (s_worker_info.current)
+        return &s_worker_info;
+#endif
+    return &s_launcher_info;
+}
+#else
 OSThreadInfo OSi_ThreadInfo;
+#endif
 BOOL OSi_IsThreadInitialized;
 
-static PbW2QueueHost *queue_host(OSThreadQueue *queue) {
+static PbW2QueueHost *queue_host(OSThreadQueue *queue, BOOL create) {
     int i;
     if (!queue) {
         return NULL;
@@ -35,6 +50,8 @@ static PbW2QueueHost *queue_host(OSThreadQueue *queue) {
             return &s_queue_hosts[i];
         }
     }
+    if (!create)
+        return NULL;
     for (i = 0; i < PBW2_MAX_QUEUE_HOST; i++) {
         if (s_queue_hosts[i].queue == NULL) {
             s_queue_hosts[i].queue = queue;
@@ -74,7 +91,7 @@ void OS_SleepThread(OSThreadQueue *queue) {
 #endif
         return;
     }
-    host = queue_host(queue);
+    host = queue_host(queue, TRUE);
     if (!host) {
         return;
     }
@@ -96,7 +113,7 @@ void OS_WakeupThread(OSThreadQueue *queue) {
     if (!queue) {
         return;
     }
-    host = queue_host(queue);
+    host = queue_host(queue, FALSE);
     if (!host) {
         return;
     }
@@ -121,20 +138,38 @@ void OS_WakeupThreadDirect(OSThread *thread) {
  * allocation size, with a floor). DS priorities (0 highest .. 31
  * lowest) map below the game thread's 3DS priority 0x30 so a network
  * worker never preempts the game. Threads are joinable, never
- * detached: OS_JoinThread joins and frees, matching the DS contract. */
+ * detached. DWC can poll for completion instead of joining, so both
+ * paths reclaim the handle and subsequent starts reap finished slots. */
 #define PBW2_MAX_WORKER_THREADS 24
 
 typedef struct Pbw2Worker {
     OSThread *thread;
     void (*func)(void *);
     void *arg;
-    volatile int done;
+    int done;
+    unsigned joining;
 #if defined(__3DS__)
     Thread handle;
 #endif
 } Pbw2Worker;
 
 static Pbw2Worker s_workers[PBW2_MAX_WORKER_THREADS];
+
+#if defined(__3DS__)
+static LightLock s_worker_lock = 1;
+
+/* All table operations hold the lock. Once done is published the entry
+ * point no longer touches the slot or calls into the game. Never wait for
+ * a running callback with the lock held. */
+static void reap_completed(Pbw2Worker *worker) {
+    if (worker->thread && !worker->joining && __atomic_load_n(&worker->done, __ATOMIC_ACQUIRE)) {
+        if (R_SUCCEEDED(threadJoin(worker->handle, UINT64_MAX))) {
+            threadFree(worker->handle);
+            memset(worker, 0, sizeof *worker);
+        }
+    }
+}
+#endif
 
 static Pbw2Worker *worker_for(const OSThread *thread, int create) {
     int i;
@@ -161,8 +196,15 @@ static Pbw2Worker *worker_for(const OSThread *thread, int create) {
 #if defined(__3DS__)
 static void pbw2_worker_entry(void *arg) {
     Pbw2Worker *worker = (Pbw2Worker *)arg;
+#ifdef PBW2_N3DS
+    s_worker_info.current = worker->thread;
+#endif
     worker->func(worker->arg);
-    worker->done = 1;
+    OSi_UnlockAllMutex(worker->thread);
+#ifdef PBW2_N3DS
+    s_worker_info.current = NULL;
+#endif
+    __atomic_store_n(&worker->done, 1, __ATOMIC_RELEASE);
 }
 #endif
 
@@ -181,34 +223,47 @@ void *Pbw2_NetBottomSpawn(void (*entry)(void *), void *arg, u32 stack_size) {
 }
 
 void OS_CreateThread(OSThread *thread, void (*func)(void *), void *arg, void *stack, u32 stackSize, u32 prio) {
-    Pbw2Worker *worker;
-    (void)stack; /* libctru allocates its own stack; see note above */
+    (void)stack;
+#if defined(__3DS__)
+    LightLock_Lock(&s_worker_lock);
+    for (int i = 0; i < PBW2_MAX_WORKER_THREADS; ++i)
+        reap_completed(&s_workers[i]);
+    if (worker_for(thread, 0)) {
+        LightLock_Unlock(&s_worker_lock);
+        PBW2_STUB_LOG("OS_CreateThread", "thread already active");
+        return;
+    }
+#endif
     memset(thread, 0, sizeof *thread);
-    thread->id = (u32)prio + 16u;
     thread->priority = prio;
-    worker = worker_for(thread, 1);
+#if defined(__3DS__)
+    Pbw2Worker *worker = worker_for(thread, 1);
     if (!worker) {
+        LightLock_Unlock(&s_worker_lock);
         PBW2_STUB_LOG("OS_CreateThread", "worker table full (no worker)");
         return;
     }
+    thread->id = 16u + (u32)(worker - s_workers);
     worker->func = func;
     worker->arg = arg;
-    worker->done = 0;
-#if defined(__3DS__)
-    {
-        u32 size = stackSize < 0x1000 ? 0x8000 : stackSize;
-        int ctr_prio = 0x30 + (prio > 16 ? (int)(prio - 16) : 1);
-        if (ctr_prio > 0x3f) {
-            ctr_prio = 0x3f;
-        }
-        worker->handle = threadCreate(pbw2_worker_entry, worker, size, ctr_prio, -2, false);
-        if (!worker->handle) {
-            PBW2_STUB_LOG("OS_CreateThread", "threadCreate failed (no worker)");
-            worker->done = 1;
-        }
+    /* DWC often supplies exactly 4 or 8 KiB. The host stack also holds
+     * libctru frames, TLS calls and the socket layer's packet buffers. */
+    u32 size = stackSize < 0x8000 ? 0x8000 : stackSize;
+    int ctr_prio = prio >= 31 ? 0x3f : 0x30 + (prio > 16 ? (int)prio - 16 : 1);
+    worker->handle = threadCreate(pbw2_worker_entry, worker, size, ctr_prio, -2, false);
+    if (!worker->handle) {
+        memset(worker, 0, sizeof *worker);
+        thread->id = 0;
+        LightLock_Unlock(&s_worker_lock);
+        PBW2_STUB_LOG("OS_CreateThread", "threadCreate failed (no worker)");
+        return;
     }
+    LightLock_Unlock(&s_worker_lock);
 #else
-    worker->done = 1;
+    (void)func;
+    (void)arg;
+    (void)stackSize;
+    thread->id = prio + 16u;
 #endif
 }
 
@@ -220,11 +275,18 @@ BOOL OS_SetThreadPriority(OSThread *thread, u32 prio) {
 }
 
 BOOL OS_IsThreadTerminated(const OSThread *thread) {
+#if defined(__3DS__)
+    LightLock_Lock(&s_worker_lock);
     Pbw2Worker *worker = worker_for(thread, 0);
-    if (!worker) {
-        return TRUE;
-    }
-    return worker->done ? TRUE : FALSE;
+    if (worker)
+        reap_completed(worker);
+    BOOL done = !worker || !worker->thread;
+    LightLock_Unlock(&s_worker_lock);
+    return done;
+#else
+    (void)thread;
+    return TRUE;
+#endif
 }
 
 void OS_SleepThreadDirect(OSThread *thread, OSThreadQueue *queue) {
@@ -233,19 +295,25 @@ void OS_SleepThreadDirect(OSThread *thread, OSThreadQueue *queue) {
 }
 
 void OS_JoinThread(OSThread *thread) {
+#if defined(__3DS__)
+    LightLock_Lock(&s_worker_lock);
     Pbw2Worker *worker = worker_for(thread, 0);
-    if (!worker) {
+    if (!worker || worker->handle == threadGetCurrent()) {
+        LightLock_Unlock(&s_worker_lock);
         return;
     }
-#if defined(__3DS__)
-    if (worker->handle) {
-        threadJoin(worker->handle, UINT64_MAX);
+    ++worker->joining;
+    LightLock_Unlock(&s_worker_lock);
+    Result result = threadJoin(worker->handle, UINT64_MAX);
+    LightLock_Lock(&s_worker_lock);
+    if (!--worker->joining && R_SUCCEEDED(result)) {
         threadFree(worker->handle);
-        worker->handle = NULL;
+        memset(worker, 0, sizeof *worker);
     }
+    LightLock_Unlock(&s_worker_lock);
+#else
+    (void)thread;
 #endif
-    worker->done = 1;
-    worker->thread = NULL;
 }
 
 void OS_RescheduleThread(void) {

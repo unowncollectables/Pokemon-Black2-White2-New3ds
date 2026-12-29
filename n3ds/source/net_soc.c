@@ -4,6 +4,7 @@
  * libctru's source/services/soc/ (zlib licence, credited in
  * n3ds/THIRD_PARTY.md). */
 #include "net_soc.h"
+#include "net_dns.h"
 #include <3ds.h>
 #include <malloc.h>
 #include <stdio.h>
@@ -177,7 +178,7 @@ int NetSoc_Poll(int sock, int events, int timeoutMs) {
     return ret == 0 ? 0 : fd.revents;
 }
 
-int NetSoc_Connect(int sock, u32 ipBe, u16 port, int timeoutMs) {
+static int soc_connect_start(int sock, u32 ipBe, u16 port, bool datagram) {
     if (!s_soc)
         return -1;
     int ret = NetSoc_SetNonBlocking(sock, true);
@@ -197,6 +198,15 @@ int NetSoc_Connect(int sock, u32 ipBe, u16 port, int timeoutMs) {
         return (int)ipc;
     if ((int)cmdbuf[1] != 0)
         return (int)cmdbuf[1];
+    /* A connected UDP socket only accepts packets from the chosen
+     * server and port. Unlike TCP it must complete immediately. */
+    return datagram ? (int)cmdbuf[2] : 0;
+}
+
+int NetSoc_Connect(int sock, u32 ipBe, u16 port, int timeoutMs) {
+    int ret = soc_connect_start(sock, ipBe, port, false);
+    if (ret < 0)
+        return ret;
     /* A non-blocking connect answers "in progress" (or 0 on an
      * instant local connect); either way the poll decides. */
     int revents = NetSoc_Poll(sock, NETSOC_POLL_OUT, timeoutMs);
@@ -301,6 +311,36 @@ int NetSoc_Resolve(const char *name, u32 *ipBe) {
     }
     LightLock_Unlock(&lock);
     return ret;
+}
+
+int NetSoc_ResolveWfc(u32 server, const char *name, u32 *ipBe) {
+    if (!name || !*name || !ipBe)
+        return DNS_BAD_NAME;
+    if (!server || !dns_wfc_host(name))
+        return NetSoc_Resolve(name, ipBe);
+
+    u8 query[DNS_PACKET], reply[DNS_PACKET + 1];
+    int n = dns_question(query, name, (u16)(svcGetSystemTick() ^ 0x5157));
+    if (n < 0)
+        return n;
+    int sock = NetSoc_Socket(NETSOC_UDP);
+    if (sock < 0)
+        return DNS_SOCKET;
+    int result = DNS_SEND;
+    if (soc_connect_start(sock, server, 53, true) == 0 && NetSoc_Send(sock, query, n) == n) {
+        /* The extra byte distinguishes oversized packets from full replies. */
+        int got = NetSoc_Recv(sock, reply, sizeof reply, 3000);
+        if (got <= 0) {
+            result = got ? DNS_RECEIVE : DNS_TIMEOUT;
+        } else {
+            uint32_t address;
+            result = dns_answer(query, reply, (size_t)got, &address);
+            if (!result)
+                *ipBe = address;
+        }
+    }
+    NetSoc_Close(sock);
+    return result;
 }
 
 void NetSoc_FormatIp(u32 ipBe, char out[16]) {

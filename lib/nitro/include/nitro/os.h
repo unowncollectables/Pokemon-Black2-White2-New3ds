@@ -701,7 +701,14 @@ typedef struct OSThreadInfo {
     OSSwitchThreadCallback switchCallback;
 } OSThreadInfo;
 
+#ifdef PBW2_N3DS
+// NitroWiFi uses OS_GetCurrentThread(), while NHTTP reads .current directly.
+// Both must see the same native worker, including its socket-specific data.
+OSThreadInfo *PbW2_GetThreadInfo(void);
+#define OSi_ThreadInfo (*PbW2_GetThreadInfo())
+#else
 extern OSThreadInfo OSi_ThreadInfo; // swan's g_IsThreadSwitchRequested
+#endif
 
 // NitroSDK's OS_GetCurrentThread
 static inline OSThread *OS_GetCurrentThread(void) {

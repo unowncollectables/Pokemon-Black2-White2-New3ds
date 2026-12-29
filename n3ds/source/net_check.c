@@ -53,79 +53,6 @@ static u64 ms_now(void) {
     return osGetTime();
 }
 
-/* One DNS A query over UDP to `server`. Returns 0 and the first
- * address, or a negative step code. */
-static int dns_query(u32 server, const char *name, u32 *ipBe) {
-    u8 pkt[512];
-    size_t n = 0;
-    u16 id = (u16)(svcGetSystemTick() ^ 0x5157);
-    pkt[n++] = (u8)(id >> 8);
-    pkt[n++] = (u8)id;
-    pkt[n++] = 0x01; /* recursion desired */
-    pkt[n++] = 0x00;
-    pkt[n++] = 0;
-    pkt[n++] = 1; /* one question */
-    memset(pkt + n, 0, 6);
-    n += 6;
-    for (const char *label = name; *label;) {
-        const char *dot = strchr(label, '.');
-        size_t len = dot ? (size_t)(dot - label) : strlen(label);
-        if (len == 0 || len > 63 || n + len + 6 > sizeof pkt)
-            return -10;
-        pkt[n++] = (u8)len;
-        memcpy(pkt + n, label, len);
-        n += len;
-        label += len + (dot ? 1 : 0);
-    }
-    pkt[n++] = 0;
-    pkt[n++] = 0;
-    pkt[n++] = 1; /* type A */
-    pkt[n++] = 0;
-    pkt[n++] = 1; /* class IN */
-
-    int sock = NetSoc_Socket(NETSOC_UDP);
-    if (sock < 0)
-        return -11;
-    int ret = -12;
-    if (NetSoc_SendTo(sock, pkt, n, server, 53) == (int)n) {
-        int got = NetSoc_Recv(sock, pkt, sizeof pkt, 3000);
-        ret = -13;
-        if (got >= 12 && pkt[0] == (u8)(id >> 8) && pkt[1] == (u8)id) {
-            unsigned answers = (unsigned)pkt[6] << 8 | pkt[7];
-            size_t p = 12;
-            /* Skip the question: its name, then type and class. */
-            while (p < (size_t)got && pkt[p])
-                p += (pkt[p] & 0xC0) ? 1 : (size_t)pkt[p] + 1;
-            p += 5;
-            ret = answers ? -14 : -15;
-            for (unsigned a = 0; a < answers && p + 12 <= (size_t)got; ++a) {
-                if (pkt[p] & 0xC0) {
-                    p += 2;
-                } else {
-                    while (p < (size_t)got && pkt[p])
-                        p += (size_t)pkt[p] + 1;
-                    p += 1;
-                }
-                if (p + 10 > (size_t)got)
-                    break;
-                unsigned type = (unsigned)pkt[p] << 8 | pkt[p + 1];
-                unsigned rdlen = (unsigned)pkt[p + 8] << 8 | pkt[p + 9];
-                p += 10;
-                if (p + rdlen > (size_t)got)
-                    break;
-                if (type == 1 && rdlen == 4) {
-                    memcpy(ipBe, pkt + p, 4);
-                    ret = 0;
-                    break;
-                }
-                p += rdlen;
-            }
-        }
-    }
-    NetSoc_Close(sock);
-    return ret;
-}
-
 /* GET / from conntest. Returns the HTTP status, or a negative step. */
 static int http_conntest(u32 ip, bool *nintendoHeader) {
     int sock = NetSoc_Socket(NETSOC_TCP);
@@ -221,7 +148,7 @@ static void NetCheck_Thread(void *arg) {
         for (unsigned i = 0; i < HOST_COUNT && Worker_Run(worker); ++i) {
             u32 addr = 0;
             u64 t0 = ms_now();
-            int r = dns_query(dnsServer, kHosts[i], &addr);
+            int r = NetSoc_ResolveWfc(dnsServer, kHosts[i], &addr);
             char ip[16] = "-";
             if (r == 0) {
                 NetSoc_FormatIp(addr, ip);

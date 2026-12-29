@@ -54,6 +54,10 @@ int NetSoc_Recv(int sock, void *buf, size_t len, int timeoutMs);
 /* Resolve a host name with the console's own DNS. */
 int NetSoc_Resolve(const char *name, u32 *ipBe);
 
+/* On the worker, resolve *.nintendowifi.net through server (network
+ * byte order, 0 disables). Other names always use console DNS. */
+int NetSoc_ResolveWfc(u32 server, const char *name, u32 *ipBe);
+
 enum {
     NETSOC_POLL_IN = 0x01,
     NETSOC_POLL_HUP = 0x04,

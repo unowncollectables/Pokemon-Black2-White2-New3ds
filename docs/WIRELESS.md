@@ -3,9 +3,8 @@
 Written 2026-12-02. Goal: Union Room, trades, GTS and Mystery Gift, at the
 SoulSilver port's level (`unowncollectables/Pokemon-HeartGold-SoulSilver-New3ds`,
 `docs/WIRELESS.md`: local trade between two 3DS consoles, online GTS and
-Mystery Gift via WFC, all on hardware). 3DS only. Every stage is its own
-pull request behind its own setting, OFF by default, so offline play does
-not change while a stage is off.
+Mystery Gift via WFC, all on hardware). 3DS only. New online gameplay stages default
+to OFF. The existing W1 startup check and W1b radio stand-in default to ON.
 
 ## Where Black 2 stands
 
@@ -64,8 +63,14 @@ launch and writes a `[NET] online check:` block to log.txt:
 It then closes everything and frees its memory. It never touches the save
 or any game code. Off starts no thread, opens no service, takes no memory.
 
-New code: `n3ds/source/net_soc.c` (the raw soc:U layer W2 builds on) and
-`n3ds/source/net_check.c`.
+The check uses `NetSoc_ResolveWfc` in `n3ds/source/net_soc.c`. A connected
+UDP socket limits replies to the configured server on port 53. The parser
+in `net_dns.h` checks the transaction, question and answer names. It accepts
+up to eight aliases in one response, with no extra requests. The worker
+logs -13 for invalid replies, -14 for no matching address, -15 for no
+answers, -16 for timeout, -17 for receive failure, -18 for a server error
+and -19 for a truncated reply. Run `n3ds/tests/net_dns.c` offline to check
+packet handling.
 
 ### W1b. C-Gear radio stand-in (done)
 
@@ -82,7 +87,7 @@ W5 replaces the stand-in with 3DS local wireless and keeps it as the
 
 ### W2. Online transport
 
-Setting `wifi_online` (default OFF). Goal: the game's own "connect to
+Planned setting `wifi_online` (default OFF). Goal: the game's own "connect to
 Nintendo WFC" reaches the server and logs in.
 
 - **Sockets:** replace CPS's packet engine (its TCP/IP, ARP, DHCP and DNS
@@ -99,11 +104,27 @@ Nintendo WFC" reaches the server and logs in.
 - **WFC settings:** DWC checks the DS's stored connection settings
   (NVRAM, `NCFG`). The host answers with one fabricated "connection 1"
   that says "use the 3DS's network". Nothing is written to the 3DS.
-- **DNS redirect:** WFC host names resolve through `wifi_dns` (W1's
-  query), everything else through the console's DNS.
-- **Threads:** `OS_SendMessage` / `OS_ReceiveMessage` need a thread-safe
-  pass now that the network workers are real threads
-  (`docs/wifi-stage1.md`).
+- **DNS redirect:** The W1 worker now has a shared resolver for
+  `*.nintendowifi.net`. Other hosts and `wifi_dns=off` use console DNS.
+  Connecting the game's DNS calls to the worker is still pending.
+- **Message queues:** The 3DS link wraps send, front insert, peek and
+  receive in `n3ds/nitro/os_message_host.c`. A lock and condition variables
+  make waiting atomic with checking the queue, including SOCL's one-use
+  reply queues. The original DS initializer and the separate ARM7 audio
+  queues are unchanged. This runs without an online setting and never
+  opens a socket. It does not implement the rest of the DS scheduler.
+  With Unicorn and devkitARM installed, run
+  `python n3ds/tests/message_queue.py <black2.elf> <white2.elf>` on
+  unstripped game builds to exercise the command and reply paths offline.
+- **Worker ownership:** On 3DS each Nitro worker has its own current thread.
+  NHTTP checks the caller against that identity and CPS stores the active
+  socket on that thread. Mutex waits use the same lock as the message
+  queues, retain recursive ownership and release held mutexes at worker
+  exit. Both polling and joining release completed handles. New starts
+  also reclaim completed workers that were never polled or joined.
+  The offline test above covers these paths with simulated kernel calls.
+  Rebuild game objects after changing the Nitro OS header. The raw DS
+  radio, direct thread wakeups and a live WFC login remain unimplemented.
 - **Save:** the first successful login makes the game create its WFC user
   ID and write it into the save. That is the game's own code and the
   cart's format. **Back up black2.sav before the first online test.**
