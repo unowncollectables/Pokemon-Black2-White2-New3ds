@@ -26,6 +26,20 @@ static int s_thread_ready;
 static OSThreadInfo s_launcher_info;
 #if defined(__3DS__)
 static __thread OSThreadInfo s_worker_info;
+
+/* A platform worker can call into Nitro without borrowing the game's
+ * launcher thread or overwriting another Nitro worker's socket. */
+BOOL PbW2_EnterServiceThread(OSThread *thread) {
+    if (!thread || s_worker_info.current)
+        return FALSE;
+    s_worker_info.current = thread;
+    return TRUE;
+}
+
+void PbW2_LeaveServiceThread(OSThread *thread) {
+    if (s_worker_info.current == thread)
+        s_worker_info.current = NULL;
+}
 #endif
 
 OSThreadInfo *PbW2_GetThreadInfo(void) {

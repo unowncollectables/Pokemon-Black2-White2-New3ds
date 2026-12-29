@@ -44,6 +44,9 @@ int NetSoc_SetNonBlocking(int sock, bool on);
 /* Non-blocking connect, bounded by timeoutMs. ipBe is in network byte
  * order, port in host order. */
 int NetSoc_Connect(int sock, u32 ipBe, u16 port, int timeoutMs);
+/* Start a nonblocking connection. 0 means connected, 1 means wait for
+ * NETSOC_POLL_OUT and check for error/hangup, negative means failure. */
+int NetSoc_ConnectStart(int sock, u32 ipBe, u16 port);
 /* Waits for `events` (NETSOC_POLL_*); returns the revents, 0 on timeout. */
 int NetSoc_Poll(int sock, int events, int timeoutMs);
 int NetSoc_Send(int sock, const void *buf, size_t len);
@@ -51,12 +54,18 @@ int NetSoc_SendTo(int sock, const void *buf, size_t len, u32 ipBe, u16 port);
 /* Waits up to timeoutMs for data, then reads what is there (0 = closed
  * by the peer or timed out; NetSoc_Poll tells them apart). */
 int NetSoc_Recv(int sock, void *buf, size_t len, int timeoutMs);
+/* Nonblocking sockets after poll. 0 is EOF, not a timeout. */
+int NetSoc_RecvReady(int sock, void *buf, size_t len);
+enum { NETSOC_WOULD_BLOCK = -6 }; /* raw soc:U EAGAIN */
 /* Resolve a host name with the console's own DNS. */
 int NetSoc_Resolve(const char *name, u32 *ipBe);
 
 /* On the worker, resolve *.nintendowifi.net through server (network
  * byte order, 0 disables). Other names always use console DNS. */
 int NetSoc_ResolveWfc(u32 server, const char *name, u32 *ipBe);
+struct Worker;
+/* As above, checking for cancellation during the custom DNS wait. */
+int NetSoc_ResolveWfcWorker(u32 server, const char *name, u32 *ipBe, struct Worker *worker);
 
 enum {
     NETSOC_POLL_IN = 0x01,

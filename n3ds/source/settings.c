@@ -6,6 +6,7 @@
 #include "config.h"
 #include "input.h"
 #include "log.h"
+#include "net_check.h"
 #include "pbw2_port.h"
 #if defined(PBW2_LINK_GAME)
 #include "system/gf_font.h"
@@ -277,6 +278,7 @@ static const RowDef s_systemRows[] = {
     { "Soft reset", "soft_reset", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "L+R+START+SELECT relaunches the game, as on the DS. Off keeps the old hang. This does not add SELECT=reset or skip the intro." },
     { "C-Gear wireless", "cgear_radio", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "ON: the game sees wireless as allowed and the DS radio as there with nobody in range, so the C-Gear turns on and searches quietly instead of showing a wireless error. Playing with other 3DS consoles comes later. Never touches the save." },
     { "Online check (test)", "net_check", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "At launch, check the console's Wi-Fi and the Nintendo WFC host names, and write the result to log.txt. Only a test: no online play yet, never touches the save. Takes effect at next launch." },
+    { "WFC socket test", "wfc_socket_test", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Needs Online check. Test sockets next launch. No login or upload." },
     { "Low battery warning", "battery_warn", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE, "Show LOW BATTERY on the top screen when the battery is nearly empty and not charging." },
 };
 static const RowDef s_audioRows[] = {
@@ -1442,7 +1444,8 @@ void Settings_DrawTop(void) {
     snprintf(breadcrumb, sizeof breadcrumb, "%s   %u / %u", s_tabNames[s_tab], s_row + 1, count);
     cv_text(20, 81, breadcrumb, COL_TAB_ON_EDGE);
     cv_text(20, 98, row->label, COL_TAB_TEXT);
-    describe_row(20, 114, row->description);
+    const char *status = row->key && !strcmp(row->key, "wfc_socket_test") ? NetCheck_TestStatus() : NULL;
+    describe_row(20, 114, status ? status : row->description);
 
     cv_fill(LEFT + 2, 153, RIGHT - 2, BOTTOM - 2, COL_BG_BOT);
     cv_text(20, 157, s_stage[s_tab][s_row] != s_openVal[s_tab][s_row]

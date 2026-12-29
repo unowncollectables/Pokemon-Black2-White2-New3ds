@@ -47,7 +47,7 @@ For online play with real carts, both clients would need to reach the same compa
 
 Setting `net_check` (SYSTEM > "Online check (test)", default ON, takes
 effect at next launch). When on, one low-priority worker runs once at
-launch and writes a `[NET] online check:` block to log.txt:
+launch. Verbose mode writes a `[NET] online check:` block to log.txt.
 
 1. Is the console on Wi-Fi (ac:u)? Does soc:U open for this build?
 2. Does the console have an address?
@@ -60,8 +60,8 @@ launch and writes a `[NET] online check:` block to log.txt:
 5. Whether conntest answers over HTTP (the DS's own first step), and
    whether the login server accepts a TCP connection on port 443.
 
-It then closes everything and frees its memory. It never touches the save
-or any game code. Off starts no thread, opens no service, takes no memory.
+It then closes everything and frees its memory. It never touches the save.
+Off starts no thread, opens no service and takes no memory.
 
 The check uses `NetSoc_ResolveWfc` in `n3ds/source/net_soc.c`. A connected
 UDP socket limits replies to the configured server on port 53. The parser
@@ -90,12 +90,37 @@ W5 replaces the stand-in with 3DS local wireless and keeps it as the
 Planned setting `wifi_online` (default OFF). Goal: the game's own "connect to
 Nintendo WFC" reaches the server and logs in.
 
-- **Sockets:** replace CPS's packet engine (its TCP/IP, ARP, DHCP and DNS
-  over raw frames) with soc:U sockets, keeping CPS's socket API, so SOCL,
-  the game's SSL code and everything above it run unchanged. A host CPS
-  file in `n3ds/nitro/`, the real `cps.c` left out of the link when the
-  setting is on (link-time choice, or a runtime switch inside the host
-  file). The SoulSilver port proved the same shape with its socket backend.
+#### WFC socket test (implemented, default off)
+
+Open L+R+Y, go to SYSTEM and enable both **Online check (test)** and
+**WFC socket test**. Apply with B and launch again. Highlight **WFC socket
+test** to read the result on the top screen. The setting is
+`wfc_socket_test`. If Online check is off, no worker or socket starts.
+A pass means the two required hostnames resolved, the connection test
+returned HTTP 200 with the expected organization header, and the login
+server accepted a TCP connection. It says nothing about signing in.
+
+The test substitutes the game's CPS calls for the existing worker's DNS
+lookups, HTTP request and port 443 check. It does not send an extra set
+of requests, sign in, initiate TLS, or access a save. With a DNS override
+the test reports failure if either required name fails there, even if
+the console resolver has a different answer. The default startup probe
+still allows that fallback. An immediate TCP error fails in either mode.
+
+`n3ds/source/net_cps.c` binds a single TCP socket to the test worker's
+own Nitro thread. Only this socket takes the 3DS hooks in `cps.c`.
+The other threads retain the DS path. The transport handles partial
+writes, buffering, consumption and close. It checks cancellation during
+TCP and custom DNS waits. The console's own name lookup is synchronous.
+Run `python n3ds/tests/wfc_transport.py <black2.elf> <white2.elf>` with
+Unicorn and devkitARM to test the linked game against simulated services.
+
+#### Remaining online work
+
+- **Sockets:** extend the scoped transport to the game's concurrent SOCL
+  send and receive workers. Handle nonblocking reads, polling, shared
+  socket lifetime and cancellation before allowing gameplay connections.
+  The startup worker currently closes its service after the test.
 - **SSL:** the game's own SSL (`lib/nitrowifi/src/ssl`) keeps running on top
   of the host sockets, as in SoulSilver. The 3DS's `ssl:C` is the fallback
   if the community servers' certificates need it.
@@ -106,7 +131,7 @@ Nintendo WFC" reaches the server and logs in.
   that says "use the 3DS's network". Nothing is written to the 3DS.
 - **DNS redirect:** The W1 worker now has a shared resolver for
   `*.nintendowifi.net`. Other hosts and `wifi_dns=off` use console DNS.
-  Connecting the game's DNS calls to the worker is still pending.
+  The socket test uses CPS_Resolve. Gameplay calls still need routing.
 - **Message queues:** The 3DS link wraps send, front insert, peek and
   receive in `n3ds/nitro/os_message_host.c`. A lock and condition variables
   make waiting atomic with checking the queue, including SOCL's one-use
