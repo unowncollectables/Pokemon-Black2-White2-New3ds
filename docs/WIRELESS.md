@@ -107,9 +107,15 @@ Nintendo WFC" reaches the server and logs in.
 - **DNS redirect:** The W1 worker now has a shared resolver for
   `*.nintendowifi.net`. Other hosts and `wifi_dns=off` use console DNS.
   Connecting the game's DNS calls to the worker is still pending.
-- **Threads:** `OS_SendMessage` / `OS_ReceiveMessage` need a thread-safe
-  pass now that the network workers are real threads
-  (`docs/wifi-stage1.md`).
+- **Message queues:** The 3DS link wraps send, front insert, peek and
+  receive in `n3ds/nitro/os_message_host.c`. A lock and condition variables
+  make waiting atomic with checking the queue, including SOCL's one-use
+  reply queues. The original DS initializer and the separate ARM7 audio
+  queues are unchanged. This runs without an online setting and never
+  opens a socket. It does not implement the rest of the DS scheduler.
+  With Unicorn and devkitARM installed, run
+  `python n3ds/tests/message_queue.py <black2.elf> <white2.elf>` on
+  unstripped game builds to exercise the command and reply paths offline.
 - **Save:** the first successful login makes the game create its WFC user
   ID and write it into the save. That is the game's own code and the
   cart's format. **Back up black2.sav before the first online test.**
