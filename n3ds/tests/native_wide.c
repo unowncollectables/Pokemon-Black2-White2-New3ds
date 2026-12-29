@@ -4,9 +4,11 @@
 
 int main(void) {
     for (int mode = 0; mode <= 3; ++mode) {
+        assert(!NativeWide_UsesUnit(mode, true, false, true));
+        assert(!NativeWide_UsesUnit(mode, false, false, true));
         for (unsigned field = 0; field < 2; ++field) {
-            assert(!NativeWide_UsesUnit(mode, false, field));
-            assert(NativeWide_UsesUnit(mode, true, field) == (mode == 2 || (mode == 1 && field)));
+            assert(!NativeWide_UsesUnit(mode, false, field, false));
+            assert(NativeWide_UsesUnit(mode, true, field, false) == (mode == 2 || (mode == 1 && field)));
         }
     }
     /* Check every LCD position against both the original scaled mapping

@@ -35,6 +35,9 @@ uint32_t Settings_DisplayFlags(void);
 void Settings_ApplyDisplay(void);
 struct Font;
 void Settings_CacheGameFont(struct Font *font);
+/* Native, centred label from the game-thread glyph cache. False if unavailable. */
+bool Settings_DrawCaption(uint16_t *fb, unsigned width, unsigned x, unsigned y,
+                          unsigned span, const char *text, uint16_t color);
 void Settings_Draw(void);
 void Settings_DrawTop(void);
 

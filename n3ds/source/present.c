@@ -13,6 +13,7 @@ void Pbw2_GspVblank(void) {
 #include "config.h"
 #include "present_sharp.h"
 #include "settings.h"
+#include "companion.h"
 #if defined(PBW2_LINK_GAME)
 #include "ds2d_compose.h"
 #include "gpu_compose.h"
@@ -765,7 +766,8 @@ void GxShim_Present(uint32_t flags) {
         /* Readiness gates the first game frame. Later frames can intentionally blank the LCDs. */
         if (PbW2_GameHasPresented() || PbW2_GameDisplayReady()) {
             u16 *top = (flags & PBW2_SCREEN_TOP) ? s_top : NULL;
-            u16 *bottom = (flags & PBW2_SCREEN_BOTTOM) && !Settings_Open() ? s_bottom : NULL;
+            u16 *bottom = (flags & PBW2_SCREEN_BOTTOM) && !Settings_Open() &&
+                          !Companion_FieldPanelOpen() ? s_bottom : NULL;
             uint32_t options = Settings_DisplayFlags();
             /* Bottom size (setting bottom_fill, LOOK
              * tab, default on): the bottom LCD is 4:3 like the DS
@@ -778,9 +780,11 @@ void GxShim_Present(uint32_t flags) {
             uint32_t bottomOptions = bottomFill ? (options | DISPLAY_LCD_FIT) : (options & ~DISPLAY_LCD_FIT);
             /* Sample once for both eyes. A 1:1 glyph is already at its final
              * size and must not get the 5:4 sharp-text overlay. */
+            int scene = PbW2_G3PublishedScene();
             bool unitTop = NativeWide_UsesUnit(PbW2_ConfigGetInt("native_wide", 0),
                                                (options & DISPLAY_WIDE_FIELD) != 0,
-                                               PbW2_G3PublishedScene() == PBW2_G3_SCENE_FIELD);
+                                               scene == PBW2_G3_SCENE_FIELD,
+                                               scene == PBW2_G3_SCENE_BATTLE);
             bool sharpText = (options & DISPLAY_SHARP_TEXT) != 0;
             u32 *topInk = top && !unitTop && sharpText && (options & (DISPLAY_TOP_FIT | DISPLAY_LCD_FIT | DISPLAY_WIDE_FIELD))
                              ? s_topInk : NULL;

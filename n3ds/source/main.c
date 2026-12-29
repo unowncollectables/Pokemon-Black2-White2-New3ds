@@ -562,6 +562,8 @@ int main(int argc, char **argv) {
         if ((flags & PBW2_SCREEN_TOP) && !Settings_Open() && PbW2_GameHasPresented()) {
             Companion_Draw();
         }
+        if ((flags & PBW2_SCREEN_BOTTOM) && !Settings_Open() && Companion_FieldPanelOpen())
+            Companion_DrawFieldPanel();
         u64 flushStart = svcGetSystemTick();
 #endif
 

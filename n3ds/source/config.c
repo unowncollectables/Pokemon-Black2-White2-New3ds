@@ -39,6 +39,7 @@ static const struct {
 } kCfgDefaults[] = {
     { "lcd_fit", 1 },      { "top_fit", 0 },   { "sharp_pixels", 1 },
     { "gpu_geometry", 1 }, { "gpu_no_edges", 1 }, { "wide_field", 1 },
+    { "native_wide", 0 }, { "wide_menu_edges", 0 }, { "audio_adaptive", 0 },
     { "gpu_async", 1 },
     { "sharp_text", 1 },
     { "present_tiled", 1 },

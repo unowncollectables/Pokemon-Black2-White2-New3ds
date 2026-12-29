@@ -2,8 +2,11 @@
 #pragma once
 #include <stdbool.h>
 
-static inline bool NativeWide_UsesUnit(int mode, bool wide, bool field) {
-    return wide && (mode == 2 || (mode == 1 && field));
+/* A battle uses the original wide camera. Its geometry ends at 320x192,
+ * so a second 0.8 projection would letterbox it on all four sides.
+ * Use the full 400x240 target, including the matching HUD and masks. */
+static inline bool NativeWide_UsesUnit(int mode, bool wide, bool field, bool battle) {
+    return wide && !battle && (mode == 2 || (mode == 1 && field));
 }
 
 static inline unsigned NativeWide_Row(bool unit, unsigned y) {

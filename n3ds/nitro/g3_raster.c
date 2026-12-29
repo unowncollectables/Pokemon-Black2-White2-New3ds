@@ -978,7 +978,8 @@ static void start_frame(void) {
         }
     }
     s_unitTop = NativeWide_UsesUnit(__atomic_load_n(&s_nativeWide, __ATOMIC_RELAXED),
-                                    r->wide && !s_frameCapture, s_frameScene == PBW2_G3_SCENE_FIELD);
+                                    r->wide && !s_frameCapture, s_frameScene == PBW2_G3_SCENE_FIELD,
+                                    s_frameScene == PBW2_G3_SCENE_BATTLE);
     s_expandField = s_unitTop && s_frameScene == PBW2_G3_SCENE_FIELD && !s_frameStereoActive;
     /* Sample once before either eye. Scene changes and the slider
      * reset the samples before the next field can consume them. */

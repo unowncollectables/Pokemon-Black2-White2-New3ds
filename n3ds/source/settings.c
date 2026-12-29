@@ -255,7 +255,7 @@ static const RowDef s_playRows[] = {
     /* Button modes (grok/mega-perf-3): renames of buttons the player
      * presses, never presses of their own; both default OFF. */
     { "Field notes (ZL)", "field_notes", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
-      "Press ZL in the field to check party HP, supplies, local encounters and day care. Leave ZL / ZR buttons off. Touch returns to the C-Gear." },
+      "Press ZL in the field. Tap a page on the touch screen or use Left and Right. B or Close returns to the C-Gear. Leave ZL / ZR buttons off." },
     { "Tap to Fly", "tap_fly", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
       "With Field notes on, press ZL then X to pick a destination on the Town Map. Stand still outdoors with a healthy Pokemon that knows Fly." },
     { "Mobile PC", "mobile_pc", kBoolLabels, 2, ROW_VALUE, ROW_SPECIAL_NONE,
@@ -556,7 +556,7 @@ static bool load_display(const char *path, uint32_t *flags) {
 void Settings_Init(const char *dir) {
     /* Reuse bottom_fill so existing cards retain the stored option. */
     s_lookRows[0] = (RowDef){"Native wide", "native_wide", kNativeWide, 3, ROW_VALUE, ROW_SPECIAL_NONE,
-        "Needs Widescreen 3D. FIELD shows more scenery at 400x240 in supported flat views. ALL adds 1:1 menus and battles. Fixed pictures can have borders."};
+        "Needs Widescreen 3D. FIELD shows more scenery. ALL also keeps menus at 1:1. Both fill the top screen during 3D battles."};
     s_lookRows[1] = (RowDef){"Bottom size", "bottom_fill", kBottomSize, 2, ROW_VALUE, ROW_SPECIAL_NONE,
         "FULL fills the touch LCD. 1:1 centres the game at 256x192 and ignores taps outside. Settings keep full-size controls."};
     /* The remaining LOOK rows follow the two size controls,
@@ -1151,6 +1151,36 @@ static unsigned glyph_index(unsigned c) {
     for (unsigned i = 0; i < s_glyphCount; ++i)
         if (s_glyphs[i].code == '?') return i;
     return 0;
+}
+
+bool Settings_DrawCaption(u16 *fb, unsigned width, unsigned x, unsigned y,
+                          unsigned span, const char *text, u16 color) {
+    if (!__atomic_load_n(&s_fontReady, __ATOMIC_ACQUIRE) || x + span > width || y + CELL_SIZE > 240)
+        return false;
+    unsigned size = 0;
+    for (const char *c = text; *c; ++c) {
+        if (*c < 32 || *c > 126) return false;
+        size += s_glyphs[*c - 32].info.advance;
+    }
+    if (!size || size > span) return false;
+    unsigned end = x + span;
+    x += (span - size) / 2;
+    for (const char *c = text; *c; ++c) {
+        unsigned index = *c - 32; /* ASCII is the first contiguous cached range. */
+        const GlyphInfo *info = &s_glyphs[index].info;
+        const u8 *glyph = s_glyphs[index].pixels;
+        for (unsigned gy = 0; gy < info->height && gy < CELL_SIZE; ++gy) {
+            for (unsigned gx = 0; gx < info->width && gx < CELL_SIZE; ++gx) {
+                unsigned tile = (gy / 8) * 2 + gx / 8;
+                unsigned data = glyph[tile * 32 + (gy & 7) * 4 + (gx & 7) / 2];
+                unsigned ink = (data >> ((gx & 1) * 4)) & 15;
+                unsigned px = x + info->x + gx;
+                if (px < end && ink == s_letterIndex) fb[px * 240 + 239 - y - gy] = color;
+            }
+        }
+        x += info->advance;
+    }
+    return true;
 }
 
 static void draw_labels(u16 *fb, unsigned stride, unsigned width, int offset) {

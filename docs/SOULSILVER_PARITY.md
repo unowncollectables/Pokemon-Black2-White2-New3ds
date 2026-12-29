@@ -13,7 +13,7 @@ you opened Settings. SELECT toggles the DEBUG tab.
 
 | Option | How to use it |
 | --- | --- |
-| Field notes | Leave ZL/ZR remapping off. Press ZL on the normal C-Gear screen. Left and Right switch pages. B or ZL closes the notebook. See the eleven pages below. |
+| Field notes | Leave ZL/ZR remapping off. Press ZL on the normal C-Gear screen. Tap a tile or use Left and Right. Tap Close or press ZL to exit. See the eleven pages below. |
 | Hunt history | Leave ZL/ZR remapping off. Press ZR and use Left and Right to browse species. A returns to your target and B closes the page. |
 | Battle notebook | Turn on Battle Y info before entering an offline wild or trainer battle. Press Y to open, Left and Right to turn pages, Up and Down to select a Pokémon, and B to close. |
 | Damage estimates | Enable the notebook to compare move ranges for the active pair in singles. See the limitations below. |
@@ -146,9 +146,12 @@ and whether the target settles back down after streaming finishes.
 ## Field notes alongside the C-Gear
 
 Enable **PLAY > Field notes (ZL)** and leave ZL / ZR buttons off. Press ZL
-in the field. Switch pages with Left/Right or L/R. B or ZL closes the
-notes. Touch goes straight to the C-Gear. Close and reopen to refresh
-the snapshot. The game continues running while the notes are open.
+in the field. Touch any of the eleven icons on the lower LCD or use
+Left/Right or L/R. The page picker fills the LCD at either Bottom size.
+Tap Close or press ZL to return to the C-Gear. B backs out of the PC
+selector first. A held stylus cannot select another page or activate
+the C-Gear on close. Close and reopen to refresh the snapshot.
+The game continues running while the notes are open.
 
 | Page | Controls and contents |
 | --- | --- |
@@ -202,7 +205,7 @@ read-only page leaves that selection unchanged.
 
 The PC works on the live party and storage. Save normally to keep changes.
 A script, warp, link session, story partner or mission takes priority over
-this shortcut. Touch and ZL cancel the selection. The Battle Box and Dream
+this shortcut. B, changing pages or closing the panel cancels the selection. The Battle Box and Dream
 World modes stay outside the shortcut.
 
 For hardware verification, try cancelling before launch, backing out from
@@ -293,10 +296,21 @@ Native wide needs Widescreen 3D and defaults to OFF. FIELD maps a DS scene
 pixel to one LCD pixel on the 400x240 mono field target and extends
 full-viewport geometry clipping. Objects outside the game's own draw list
 can still disappear at the edges. ALL also centres fixed game screens
-at 1:1. Stereo and fallback pictures keep their available source pixels
+at 1:1. For a 3D battle both modes keep the wide battle camera and fill
+400x240, with matching HUD and window coordinates. The battle camera
+does not submit the extra scenery available in the field. Applying the
+field's 1:1 reduction a second time would leave a 320x192 image.
+Fixed artwork and capture transitions can still have borders. Stereo and fallback pictures keep their available source pixels
 and can have borders. Bottom size uses the existing bottom_fill key.
 FULL fills 320x240. At 1:1 the touch area is 256x192 at (32,24), even
 when LCD fit is enabled. Settings retain full-size touch controls.
+
+Run n3ds/tests/notes_panel.c to check the hit boxes and gaps. Exercise
+n3ds/tests/native_battle.py on each linked game ELF with Unicorn and
+devkitARM. In a wild battle use Y for the encounter summary, Left/Right
+for the notebook and B to resume. The HP and odds are turn-start
+snapshots. Verify the whole battle viewport, the message window, both
+eyes, attack effects and the return to the field on hardware.
 
 Run n3ds/tests/native_wide.c and n3ds/tests/fps60_host.c for the layout
 and halfway matrix checks. Check the field edges, dialogue, the Bag, battle

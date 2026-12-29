@@ -12,3 +12,5 @@ void Companion_Init(void);
 /* Returns true if the chord/page swallowed the buttons. */
 int Companion_Handle(uint32_t down, uint32_t held);
 void Companion_Draw(void);
+bool Companion_FieldPanelOpen(void);
+void Companion_DrawFieldPanel(void);
