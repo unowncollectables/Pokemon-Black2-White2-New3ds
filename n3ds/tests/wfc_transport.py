@@ -269,7 +269,97 @@ def run(path):
             assert not sent and waits <= 50
         if mode == "send":
             assert sent == b"GET / HTTP/"
-    print(path, len(cases), "WFC startup and CPS transport checks passed")
+
+    # Exercise the stream directly. The mock supplies seven bytes per receive.
+    mode, running = "instant", True
+    ports, open_fds, sent = [], set(), bytearray()
+    response = bytearray(b"abcdefghijklmn")
+    worker, session, address, length = 0x3100000, 0x3300000, 0x3302000, 0x3302800
+    put(symbols["s_soc"], 1)
+    assert call("NetCps_Begin", session, worker, 0) == 1
+    assert call("NetCps_Begin", session + 0x3000, worker, 0) == 0
+    cpu.mem_write(address, b"192.0.2.9\0")
+    ip = call("CPS_Resolve", address)
+    assert ip == 0xc0000209 and not ports
+    call("CPS_SocBind", 0, 80, ip)
+    assert call("CPS_TcpConnect") == 0 and ports == [80]
+    for expected, consume in ((b"abcdefg", 3), (b"defg", 4), (b"hijklmn", 8)):
+        # Repeated length checks must leave unread bytes intact.
+        assert call("CPS_SocGetLength") == len(expected)
+        assert call("CPS_SocGetLength") == len(expected)
+        buf = call("CPS_SocRead", length)
+        assert word(length) == len(expected) and cpu.mem_read(buf, len(expected)) == expected
+        call("CPS_SocConsume", consume)
+    assert call("CPS_SocRead", length) == 0 and word(length) == 0
+    assert call("CPS_SocGetLength") == 0xffffffff
+    call("CPS_TcpShutdown")
+    call("CPS_TcpClose")
+    call("NetCps_End", session)
+    assert not open_fds
+
+    # Run the linked command handler synchronously. Queue a stop marker after
+    # each request and check both the reply and the return to the free pool.
+    def dispatch(pipe, packet, handler):
+        pool = symbols["SOCLiCommandPacketQueue"]
+        reply, slots, out = 0x3390000, 0x3391000, 0x3392000
+        call("OS_InitMessageQueue", pool, slots, 1)
+        call("OS_InitMessageQueue", reply, slots + 8, 1)
+        call("OS_InitMessageQueue", pipe, slots + 16, 2)
+        put(packet, symbols[handler])
+        put(packet + 4, sock)
+        put(packet + 8, reply)
+        assert call("SOCLi_SendCommandPacket", pipe, packet) == 0
+        assert call("SOCLi_SendCommandPacket", pipe, 0) == 0
+        call("SOCLi_CommandPacketHandler", pipe)
+        assert call("__wrap_OS_ReceiveMessage", pool, out, 0) == 1 and word(out) == packet
+        assert call("__wrap_OS_ReceiveMessage", reply, out, 0) == 1
+        result = word(out)
+        assert result == word(sock + 0xa8)
+        assert call("__wrap_OS_ReceiveMessage", reply, out, 0) == 0
+        return result
+
+    ports, sent = [], bytearray()
+    payload = b"hello from a test socket"
+    response = bytearray(payload)
+    session, sock, rx, tx = 0x3350000, 0x3360000, 0x3370000, 0x3372000
+    msg, dest = 0x3380000, 0x3380400
+    assert call("NetCps_Begin", session, worker, 0) == 1
+    # SOCLSocket and SOCLiSocketRecvCommandPipe in socl_internal.h.
+    put(sock + 0xa0, rx)
+    put(sock + 0xa4, tx)
+    call("OS_InitMutex", rx + 0xe8)
+    put(rx + 0x104, 1)  # Consume after each read.
+    put(rx + 32 + 0xa8, word(session + 0xa8))  # Receive thread's CPS context.
+    put(msg + 16, 80 << 16)
+    put(msg + 20, ip)
+    assert dispatch(rx, msg, "SOCLi_BindCallBack") == 0 and ports == [80]
+
+    # A split ring write crosses the 24-byte TCP payload boundary. The
+    # mocked SOC service accepts at most eleven bytes per send.
+    put(sock + 0x54, 0x36 + 24)
+    put(sock + 0x58, 0x3374000)
+    first, second = b"test socket write sp", b"anning two buffers"
+    cpu.mem_write(msg + 0x300, first)
+    cpu.mem_write(msg + 0x500, second)
+    cpu.mem_write(msg + 16, struct.pack("<IIIII", msg + 0x300, len(first),
+                                        msg + 0x500, len(second), len(second)))
+    assert dispatch(tx, msg, "SOCLi_WriteCallBack") == len(first + second)
+    assert sent == first + second
+
+    cpu.mem_write(msg + 16, struct.pack("<IIIII", dest, 4, 0, 0, 0))
+    assembled = bytearray()
+    while True:
+        n = dispatch(rx, msg, "SOCLi_ReadCallBack")
+        if n == 0:
+            break
+        assert n <= 4 and len(assembled) + n <= len(payload)
+        assembled.extend(cpu.mem_read(dest, n))
+    assert assembled == payload
+    call("CPS_TcpClose")
+    call("NetCps_End", session)
+    assert not open_fds
+    put(symbols["s_soc"], 0)
+    print(path, len(cases), "WFC startup cases, CPS stream and SOCL command checks passed")
 
 
 if __name__ == "__main__":
