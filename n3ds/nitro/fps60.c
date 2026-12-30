@@ -53,7 +53,7 @@
  * Already smooth content, still images and long pauses stay untouched.
  *
  * Step down on sustained pressure, never a single loading spike. The
- * last twelve moving intervals decide when to stop. Six healthy ones
+ * last twelve moving intervals decide when to stop. Five healthy ones
  * in succession are enough to resume, regardless of earlier slowdowns.
  * Each picture still has to pass the cadence and pairing gates.
  *
@@ -84,7 +84,9 @@ enum {
     RUNS = 1536,
     HASH_SLOTS = 4096,
     RING = 12,
-    RECOVER = 6,
+    /* One three-refresh update every six leaves only five clean ones.
+     * Requiring six here can leave the ordinary path resting forever. */
+    RECOVER = 5,
     WIDTH = 256,
     HEIGHT = 192,
 };
@@ -459,7 +461,9 @@ bool PbW2_Fps60PrepareGpu(bool gc, int scene, unsigned width, bool shader) {
         ++s_stats.skipGc;
         return false;
     }
-    bool extra = adaptive && (!cadence || s_resting);
+    /* While resting, a timely update can use the shader even as the
+     * previous late sample ages out. A lone late update still cannot. */
+    bool extra = (adaptive && !cadence) || (s_resting && (adaptive || FieldCadence_Timely(&s_fieldCadence)));
     if (!cadence && !extra) {
         ++s_stats.skipInterval;
         return false;

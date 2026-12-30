@@ -318,6 +318,39 @@ int main(void) {
         PbW2_Fps60EndFrame(true, false);
     }
     if (any) { printf("FAIL battle frames prepared with battle60 off\n"); ++fails; }
+    /* Start in sustained pressure, then repeat one three-refresh frame
+     * every four, five or six updates. Compare both scene settings. */
+    for (int scene = 1; scene <= 2; ++scene) {
+        PbW2_Fps60SetMode(scene == 1);
+        PbW2_Fps60SetBattle(scene == 2);
+        for (int period = 4; period <= 6; ++period) {
+            for (int shader = 0; shader <= 1; ++shader) {
+                PbW2_Fps60Reset();
+                for (int f = -36; f < 96; ++f) {
+                    bool late = f < 0 || f % period == 0;
+                    for (int i = 0; i < 4; ++i) PbW2_Fps60Run((f & 1) ? a : b, vp, verts[i]);
+                    /* One overrun must skip only its own picture. */
+                    bool overrun = period == 4 && shader && f == 70;
+                    double ms = overrun ? 56.0 : late ? 50.0 : 33.33;
+                    s_tick += (uint64_t)(ms * 268111.856);
+                    bool ok = PbW2_Fps60PrepareGpu(true, scene, 320, shader);
+                    bool gpuOnly = PbW2_Fps60ShaderOnly();
+                    if (f >= 12) {
+                        /* Five steady intervals restore ordinary pictures.
+                         * Shorter runs still need the shader under pressure. */
+                        bool expected = !overrun && (period == 6 ? !late : shader != 0);
+                        if (ok != expected || gpuOnly != (expected && period < 6)) {
+                            printf("FAIL recovery scene %d period %d shader %d frame %d\n",
+                                   scene, period, shader, f);
+                            ++fails;
+                        }
+                    }
+                    PbW2_Fps60EndFrame(true, false);
+                }
+            }
+        }
+    }
+    PbW2_Fps60SetBattle(0);
     printf(fails ? "%d failures\n" : "all passed\n", fails);
     return fails != 0;
 }

@@ -288,15 +288,18 @@ counter alone cannot show that the game is keeping up. Repeat on both editions.
 Field and battle each use their own 60 fps setting. For either scene,
 enable Widescreen 3D and GPU halfway frames, set GPU compositor to DRAW
 and lower the 3D slider. The ordinary path accepts 24–45 ms updates.
-After sustained slow updates, six consecutive 24–36 ms intervals can
-restart it.
+After sustained slow updates, five consecutive 24–36 ms intervals can
+restart it. This allows recovery when every sixth update takes 50 ms.
+An isolated 50 ms update still skips its halfway picture.
 
-A slower scene can still add a halfway picture when the last six moving
-intervals fall within 28–54 ms and at least two exceed 36 ms. It requires
-a camera match and at least 90% of vertices paired. A single 54–60 ms
-overrun skips its own picture while locked. A stall, scene switch, reuse
-or rejected GPU plan clears that timing history. If the shader cannot
-handle a slow frame, the renderer draws only the real picture.
+While the ordinary path rests, the GPU can fill in a timely update
+after six eligible 28–54 ms intervals. To add a picture on a late
+update, at least two of the six intervals must exceed 36 ms. Both
+cases require a camera match and at least 90% of vertices paired.
+A single overrun above 54 ms and up to 60 ms skips its own picture
+while locked. A stall, scene switch, reuse or rejected GPU plan clears
+that timing history. If the shader cannot handle a slow frame, the
+renderer draws only the real picture.
 
 For a device check, leave field 60 fps off and turn battle 60 fps on.
 Enter a wild battle, use an attack with a moving camera, exit and enter

@@ -26,3 +26,9 @@ static inline bool FieldCadence_Admit(FieldCadence *c, bool eligible, float ms) 
     c->late = ((c->late << 1) | (ms > 36.f)) & 63u;
     return c->count == 6 && (c->late & (c->late - 1)) != 0;
 }
+
+/* Read after Admit. Check only the low bits: a skipped overrun sets
+ * jitter without shifting late, then ages out on subsequent updates. */
+static inline bool FieldCadence_Timely(const FieldCadence *c) {
+    return c->count == 6 && !((c->jitter | c->late) & 1u);
+}
