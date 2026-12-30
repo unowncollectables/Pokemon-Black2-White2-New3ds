@@ -516,6 +516,7 @@ void PbW2_PicaInvalidate(void) {
  * a full re-upload of every texture shared between zones (field
  * tilesets, actor sprites) on every crossing. */
 void PbW2_PicaDropPending(void) {
+    PbW2_PicaDiscardMid();
     drop_pending();
     s_pairStage.staged = false;
 }
@@ -2543,7 +2544,7 @@ enum {
     GC_HELD_W = 512,
     GC_HELD_H = 256,
 };
-enum { GCR_FREE = 0, GCR_QUEUED, GCR_DONE };
+enum { GCR_FREE = 0, GCR_QUEUED, GCR_DONE, GCR_MID };
 static struct {
     bool init, failed;
     C3D_Tex atlas;
@@ -2577,7 +2578,7 @@ static struct {
          * layout as out (out holds the left eye). */
         u16 *outRight;
         bool stereo;
-        bool mid; /* a 60 fps field in-between picture (fps60.c) */
+        bool mid; /* halfway picture still eligible across the current scene */
     } set[GCR_SETS];
     int queued;  /* set riding in the open or last unfenced frame */
     int queuedMid; /* the in-between set riding with it, -1 none */
@@ -2646,8 +2647,22 @@ static bool gc_stereo_left_wait(void) {
     return true;
 }
 
+/* Retire both completed and in-flight halfway pictures. Leave ownership
+ * and GPU fences alone: a reader may still be copying one of these. */
+void PbW2_PicaDiscardMid(void) {
+    for (int i = 0; i < GCR_SETS; ++i)
+        __atomic_store_n(&s_gcr.set[i].mid, false, __ATOMIC_RELEASE);
+}
+
 static void gc_fenced(void) {
-    if (s_gcr.queuedMid >= 0) __atomic_store_n(&s_gcr.set[s_gcr.queuedMid].state, GCR_DONE, __ATOMIC_RELEASE);
+    int mid = s_gcr.queuedMid;
+    if (mid >= 0) {
+        /* An interrupted pair must never promote a halfway picture to
+         * the newest real frame. Publish the real frame last. */
+        if (s_gcr.queued == mid) s_gcr.queued = -1;
+        bool paired = s_gcr.queued >= 0 && !s_gcr.set[s_gcr.queued].stereo;
+        __atomic_store_n(&s_gcr.set[mid].state, paired ? GCR_MID : GCR_FREE, __ATOMIC_RELEASE);
+    }
     s_gcr.queuedMid = -1;
     if (s_gcr.queued < 0) return;
     __atomic_store_n(&s_gcr.set[s_gcr.queued].state, GCR_DONE, __ATOMIC_RELEASE);
@@ -3104,22 +3119,27 @@ static void gc_emit_bottom(const GcFrame *bottom, int set) {
     s_gcr.set[set].hasBottom = true;
 }
 
+static uint32_t gcr_seq(int i) {
+    return __atomic_load_n(&s_gcr.set[i].seq, __ATOMIC_RELAXED);
+}
+
 static int gcr_newest_done(void) {
     int best = -1;
     for (int i = 0; i < GCR_SETS; ++i) {
         if (__atomic_load_n(&s_gcr.set[i].state, __ATOMIC_ACQUIRE) != GCR_DONE) continue;
-        if (best < 0 || (int32_t)(s_gcr.set[i].seq - s_gcr.set[best].seq) > 0) best = i;
+        if (best < 0 || (int32_t)(gcr_seq(i) - gcr_seq(best)) > 0) best = i;
     }
     return best;
 }
 
-/* 60 fps field: a finished in-between set the present has not shown
- * yet, among the last few emitted (an older one is stale). */
-static bool gcr_unshown_mid(int i) {
-    if (!s_gcr.set[i].mid || __atomic_load_n(&s_gcr.set[i].state, __ATOMIC_ACQUIRE) != GCR_DONE) return false;
-    uint32_t seq = s_gcr.set[i].seq;
-    return (int32_t)(seq - __atomic_load_n(&s_gcr.shownSeq, __ATOMIC_ACQUIRE)) > 0 &&
-           (int32_t)(__atomic_load_n(&s_gcr.seq, __ATOMIC_ACQUIRE) - seq) <= 3;
+/* The two transfers of a pair are consecutive, including at uint32 wrap.
+ * A newer real picture supersedes any older unshown midpoint. */
+static bool gcr_unshown_mid(int i, int newest) {
+    if (newest < 0 || __atomic_load_n(&s_gcr.set[i].state, __ATOMIC_ACQUIRE) != GCR_MID ||
+        !__atomic_load_n(&s_gcr.set[i].mid, __ATOMIC_ACQUIRE)) return false;
+    uint32_t seq = gcr_seq(i);
+    return seq + 1u == gcr_seq(newest) &&
+           (int32_t)(seq - __atomic_load_n(&s_gcr.shownSeq, __ATOMIC_ACQUIRE)) > 0;
 }
 
 /* Game thread: a set to write - not queued, not the newest finished
@@ -3129,7 +3149,7 @@ static int gcr_claim(void) {
     int newest = gcr_newest_done();
     for (int i = 0; i < GCR_SETS; ++i) {
         if (i == newest || i == s_gcr.queued || i == s_gcr.queuedMid || i == s_gcr.claimed || i == s_gcr.stereoSet ||
-            !s_gcr.set[i].out || gcr_unshown_mid(i))
+            !s_gcr.set[i].out || gcr_unshown_mid(i, newest))
             continue;
         __atomic_store_n(&s_gcr.set[i].state, GCR_FREE, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&s_gcr.reading, __ATOMIC_SEQ_CST) == i) continue;
@@ -3297,7 +3317,7 @@ static void gc_queue_output(int set) {
         return;
     }
     s_gcr.stereoSet = -1;
-    s_gcr.set[set].seq = ++s_gcr.seq;
+    __atomic_store_n(&s_gcr.set[set].seq, ++s_gcr.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&s_gcr.set[set].state, GCR_QUEUED, __ATOMIC_RELEASE);
     s_gcr.queued = set;
     ++s_gcr.emitted;
@@ -3493,7 +3513,7 @@ static bool gc_emit(const GcFrame *frame) {
     if (s_gcr.takenEye != 1) {
         s_gcr.set[set].bright = frame->bright;
         s_gcr.set[set].text = frame->text;
-        s_gcr.set[set].mid = false;
+        __atomic_store_n(&s_gcr.set[set].mid, false, __ATOMIC_RELAXED);
         s_gcr.set[set].stereo = s_gcr.takenEye == 0;
         gc_emit_bottom(frame->bottom, set);
         gc_fill_atlas(&frame->atlas, &s_gc.atlas);
@@ -3553,7 +3573,7 @@ static void gcr_extra_ensure(void) {
     }
     s_gcr.set[i].bottomOut = bottom;
     s_gcr.set[i].hasBottom = false;
-    s_gcr.set[i].mid = false;
+    __atomic_store_n(&s_gcr.set[i].mid, false, __ATOMIC_RELAXED);
     __atomic_store_n(&s_gcr.set[i].state, GCR_FREE, __ATOMIC_RELEASE);
     s_gcr.set[i].out = out;
 }
@@ -3575,7 +3595,7 @@ static void gc_emit_mid(const GcFrame *frame, C3D_RenderTarget *target, uint32_t
     emit_eye(target, clearColor, clearDepth, LCD_WIDTH, height, 0, batches);
     s_gcr.claimed = set;
     if (gc_emit(frame)) {
-        s_gcr.set[set].mid = true;
+        __atomic_store_n(&s_gcr.set[set].mid, true, __ATOMIC_RELEASE);
         s_gcr.queuedMid = set;
     }
     s_gcr.claimed = realSet;
@@ -3668,26 +3688,32 @@ int PbW2_GcNewestDone(uint32_t *seq) {
     if (__atomic_load_n(&s_gcr.ready, __ATOMIC_ACQUIRE) != 1) return -1;
     int set = gcr_newest_done();
     if (set < 0) return set;
-    int mid = -1;
     for (int i = 0; i < GCR_SETS; ++i) {
-        if (i != set && gcr_unshown_mid(i) && (mid < 0 || (int32_t)(s_gcr.set[i].seq - s_gcr.set[mid].seq) > 0))
-            mid = i;
+        if (gcr_unshown_mid(i, set)) {
+            set = i;
+            break;
+        }
     }
-    if (mid >= 0) set = mid;
-    *seq = s_gcr.set[set].seq;
+    *seq = gcr_seq(set);
     return set;
 }
 
-const uint16_t *PbW2_GcAcquire(int set, uint32_t seq) {
+const uint16_t *PbW2_GcAcquire(int set, uint32_t seq, bool stereo) {
     if (set < 0 || set >= GCR_SETS) return NULL;
     __atomic_store_n(&s_gcr.reading, set, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&s_gcr.set[set].state, __ATOMIC_SEQ_CST) != GCR_DONE || s_gcr.set[set].seq != seq) {
+    /* A fence or scene change can land between selection and acquire.
+     * Validate the pair and both eyes before counting anything shown. */
+    int state = __atomic_load_n(&s_gcr.set[set].state, __ATOMIC_SEQ_CST);
+    bool mid = state == GCR_MID;
+    if ((state != GCR_DONE && !mid) || gcr_seq(set) != seq ||
+        (mid && !gcr_unshown_mid(set, gcr_newest_done())) ||
+        s_gcr.set[set].stereo != stereo || (stereo && !s_gcr.set[set].outRight)) {
         __atomic_store_n(&s_gcr.reading, -1, __ATOMIC_SEQ_CST);
         return NULL;
     }
     if ((int32_t)(seq - s_gcr.shownSeq) > 0) {
         __atomic_store_n(&s_gcr.shownSeq, seq, __ATOMIC_RELEASE);
-        if (s_gcr.set[set].mid) PbW2_Fps60NoteShown();
+        if (mid) PbW2_Fps60NoteShown();
     }
     GSPGPU_InvalidateDataCache(s_gcr.set[set].out, GCR_FB_W * GCR_FB_H * sizeof(u16));
     return s_gcr.set[set].out;

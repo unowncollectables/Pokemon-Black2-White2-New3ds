@@ -70,6 +70,8 @@ void PbW2_PicaInvalidate(void);
  * resident entries self-validate against the recomputed key and
  * stale ones age out via the LRU (see g3_pica.c). */
 void PbW2_PicaDropPending(void);
+/* Scene boundary: invalidate halfway pictures without disturbing a fence. */
+void PbW2_PicaDiscardMid(void);
 int PbW2_PicaUpload(const PicaTexture *texture);
 /* Upload split (setting upload_split): between Begin and End, a
  * cache miss reserves its slot at once and its conversion waits for
@@ -295,7 +297,7 @@ void PbW2_PicaGcStereoCancel(void);
  * meanwhile; retry NewestDone) and Release it after the copy. The
  * picture is 240x400 RGB5A1 in top-framebuffer layout. */
 int PbW2_GcNewestDone(uint32_t *seq);
-const uint16_t *PbW2_GcAcquire(int set, uint32_t seq);
+const uint16_t *PbW2_GcAcquire(int set, uint32_t seq, bool stereo);
 /* The MASTER_BRIGHT value the set's frame was built with (read after a
  * successful acquire). */
 uint16_t PbW2_GcBright(int set);

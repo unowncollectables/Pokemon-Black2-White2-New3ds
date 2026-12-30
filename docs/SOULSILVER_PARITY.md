@@ -301,6 +301,18 @@ while locked. A stall, scene switch, reuse or rejected GPU plan clears
 that timing history. If the shader cannot handle a slow frame, the
 renderer draws only the real picture.
 
+The display queue offers a halfway picture only with its matching
+completed frame. Changing scenes or unloading a zone retires waiting
+halfway pictures. The FPS60 shown count advances when the display
+thread accepts a halfway picture in the requested mode. A rejected
+flat picture during a switch to stereo does not count.
+
+Run `python n3ds/tests/display_queue.py <game.elf>` with devkitARM and
+Unicorn. It checks scene changes, late GPU completions, missing right
+eyes, interrupted pairs and sequence wrap. On hardware, raise the
+3D slider during a battle and lower it again when leaving the battle.
+Watch for an old field picture or a flash at either change.
+
 For a device check, leave field 60 fps off and turn battle 60 fps on.
 Enter a wild battle, use an attack with a moving camera, exit and enter
 another battle. Compare the FPS60 adaptive battle plans and declines

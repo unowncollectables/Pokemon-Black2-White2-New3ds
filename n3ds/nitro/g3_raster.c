@@ -958,6 +958,7 @@ static void start_frame(void) {
      * projection; shifting them again would double the disparity).
      * The scene class is sampled unconditionally: it is published
      * with the frame for the compositor's stereo_2d gate. */
+    int previousScene = s_frameScene;
     s_frameBattle = r->battle;
     if (s_frameBattle) {
         s_frameScene = PBW2_G3_SCENE_BATTLE;
@@ -965,6 +966,11 @@ static void start_frame(void) {
         s_frameScene = PBW2_G3_SCENE_FIELD;
     } else {
         s_frameScene = PBW2_G3_SCENE_OTHER;
+    }
+    if (s_frameScene != previousScene) {
+#ifdef PBW2_GPU_GEOMETRY
+        PbW2_PicaDiscardMid();
+#endif
     }
     s_fieldNotesSeen = r->fieldNotes;
     s_frameStereo2d = r->stereo2d;

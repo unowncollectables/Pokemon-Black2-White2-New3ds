@@ -1239,15 +1239,10 @@ static bool take_gc_top(void) {
         uint32_t seq = 0;
         int set = PbW2_GcNewestDone(&seq);
         if (set < 0) break;
-        const u16 *pic = PbW2_GcAcquire(set, seq);
-        const u16 *right = pic && stereo ? PbW2_GcRight(set) : NULL;
-        if (pic && (PbW2_GcStereo(set) != stereo || (stereo && !right))) {
-            PbW2_GcRelease();
-            break;
-        }
+        const u16 *pic = PbW2_GcAcquire(set, seq, stereo);
         if (pic) {
             s_gcTop = pic;
-            s_gcTopRight = right;
+            s_gcTopRight = stereo ? PbW2_GcRight(set) : NULL;
             s_gcTopSeq = seq;
             s_gcTopBright = PbW2_GcBright(set);
             s_gcTopText = PbW2_GcText(set);
